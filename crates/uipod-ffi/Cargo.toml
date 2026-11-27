@@ -10,14 +10,18 @@ name = "uipod_ffi"
 crate-type = ["staticlib"]
 
 [dependencies]
+uipod-core = { path = "../uipod-core" }
+uipod-library = { path = "../uipod-library" }
 uipod-ui = { path = "../uipod-ui" }
 uipod-codecs = { path = "../uipod-codecs" }
 uipod-nsf = { path = "../uipod-nsf" }
 uipod-dj = { path = "../uipod-dj" }
 uipod-track-intel = { path = "../uipod-track-intel" }
+uipod-net = { path = "../uipod-net" }
 uipod-plugin-sdk = { path = "../uipod-plugin-sdk" }
 uipod-navidrome = { path = "../uipod-navidrome" }
 uipod-jellyfin = { path = "../uipod-jellyfin" }
 uipod-lastfm = { path = "../uipod-lastfm" }
 uipod-listenbrainz = { path = "../uipod-listenbrainz" }
 uipod-plugins = { path = "../uipod-plugins" }
+uipod-host-sdl = { path = "../uipod-host-sdl" }

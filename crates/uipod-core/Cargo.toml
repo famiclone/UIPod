@@ -1,0 +1,15 @@
+[package]
+name = "uipod-core"
+version = "0.1.0"
+edition = "2021"
+description = "Platform-agnostic shared domain models for UIPod (themes, settings/config.cfg, playlists, cuesheets/M4B chapters, and i18n)"
+license = "GPL-2.0-or-later"
+
+[lib]
+name = "uipod_core"
+crate-type = ["rlib"]
+
+[dependencies]
+uipod-ui = { path = "../uipod-ui" }
+uipod-plugin-sdk = { path = "../uipod-plugin-sdk" }
+uipod-nsf = { path = "../uipod-nsf" }

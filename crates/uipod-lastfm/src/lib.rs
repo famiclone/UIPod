@@ -28,28 +28,6 @@ const LASTFM_HEADERS: &str =
 
 #[repr(C)]
 #[derive(Clone, Copy)]
-pub struct TpLfmHttpVtable {
-    pub http_request: unsafe extern "C" fn(
-        is_https: u8,
-        host: *const c_char,
-        port: u16,
-        method: *const c_char,
-        path_and_query: *const c_char,
-        extra_headers: *const c_char,
-        req_body: *const u8,
-        req_body_len: usize,
-        timeout_ms: i32,
-        out_status: *mut i32,
-        out_data: *mut *mut u8,
-        out_len: *mut usize,
-        err_buf: *mut c_char,
-        err_cap: usize,
-    ) -> i32,
-    pub http_free: unsafe extern "C" fn(ptr: *mut u8),
-}
-
-#[repr(C)]
-#[derive(Clone, Copy)]
 pub struct TpLfmConfigC {
     pub enabled: u8,
     pub scrobble_streaming: u8,
@@ -71,12 +49,60 @@ struct PendingNowPlaying {
     duration_secs: u32,
 }
 
-struct Transport {
-    vt: TpLfmHttpVtable,
+pub trait LfmHttpTransport: Send + Sync + 'static {
+    fn post_form(
+        &self,
+        is_https: bool,
+        host: &str,
+        port: u16,
+        path: &str,
+        headers: &str,
+        body: &[u8],
+        timeout_ms: i32,
+    ) -> Result<(i32, Vec<u8>), String>;
 }
 
-unsafe impl Send for Transport {}
-unsafe impl Sync for Transport {}
+struct DefaultLfmTransport;
+
+impl LfmHttpTransport for DefaultLfmTransport {
+    fn post_form(
+        &self,
+        is_https: bool,
+        host: &str,
+        port: u16,
+        path: &str,
+        headers: &str,
+        body: &[u8],
+        timeout_ms: i32,
+    ) -> Result<(i32, Vec<u8>), String> {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let resp = uipod_net::request(
+                "POST",
+                is_https,
+                host,
+                port,
+                path,
+                headers,
+                Some(body),
+                false,
+                timeout_ms,
+                None,
+            )
+            .map_err(|e| e.to_string())?;
+            Ok((resp.status as i32, resp.body))
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = (is_https, host, port, path, headers, body, timeout_ms);
+            Err("HTTP unsupported on wasm32".to_string())
+        }
+    }
+}
+
+struct Transport {
+    inner: Box<dyn LfmHttpTransport>,
+}
 
 #[derive(Debug)]
 enum RequestFailure {
@@ -121,52 +147,18 @@ impl Transport {
         timeout_ms: i32,
     ) -> Result<Vec<u8>, RequestFailure> {
         let body = build_signed_post_body(params, api_secret);
-        let c_host = CString::new(LASTFM_API_HOST).unwrap();
-        let c_method = CString::new("POST").unwrap();
-        let c_pq = CString::new(LASTFM_API_PATH).unwrap();
-        let c_hdr = CString::new(LASTFM_HEADERS).unwrap();
-
-        let mut status: i32 = 0;
-        let mut out_ptr: *mut u8 = std::ptr::null_mut();
-        let mut out_len: usize = 0;
-        let mut err_buf = [0u8; 160];
-
-        let rc = unsafe {
-            (self.vt.http_request)(
-                1,
-                c_host.as_ptr(),
+        let (status, resp_bytes) = self
+            .inner
+            .post_form(
+                true,
+                LASTFM_API_HOST,
                 LASTFM_API_PORT,
-                c_method.as_ptr(),
-                c_pq.as_ptr(),
-                c_hdr.as_ptr(),
-                body.as_ptr(),
-                body.len(),
+                LASTFM_API_PATH,
+                LASTFM_HEADERS,
+                &body,
                 timeout_ms,
-                &mut status,
-                &mut out_ptr,
-                &mut out_len,
-                err_buf.as_mut_ptr() as *mut c_char,
-                err_buf.len(),
             )
-        };
-
-        let resp_bytes = if !out_ptr.is_null() && out_len > 0 {
-            let v = unsafe { std::slice::from_raw_parts(out_ptr, out_len) }.to_vec();
-            unsafe { (self.vt.http_free)(out_ptr) };
-            v
-        } else {
-            if !out_ptr.is_null() {
-                unsafe { (self.vt.http_free)(out_ptr) };
-            }
-            Vec::new()
-        };
-
-        if rc != 0 {
-            return Err(RequestFailure::Network(c_buf_to_string(
-                &err_buf,
-                "Connection failed",
-            )));
-        }
+            .map_err(RequestFailure::Network)?;
 
         if !resp_bytes.is_empty() {
             if let Err(api_err) = json::check_api_error(&resp_bytes) {
@@ -174,7 +166,7 @@ impl Transport {
             }
         }
 
-        if status < 200 || status >= 300 {
+        if !(200..300).contains(&status) {
             return Err(RequestFailure::HttpStatus(
                 status,
                 format!("HTTP {status}"),
@@ -210,16 +202,6 @@ fn c_str_to_string(ptr: *const c_char) -> String {
         .into_owned()
 }
 
-fn c_buf_to_string(buf: &[u8], fallback: &str) -> String {
-    let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
-    let s = String::from_utf8_lossy(&buf[..end]).trim().to_string();
-    if s.is_empty() {
-        fallback.to_string()
-    } else {
-        s
-    }
-}
-
 fn write_c_str(dst: *mut c_char, cap: usize, s: &str) -> usize {
     if dst.is_null() || cap == 0 {
         return 0;
@@ -245,13 +227,7 @@ fn read_fixed_c<const N: usize>(src: &[c_char; N]) -> String {
 // ---- C ABI (`tp_lastfm_*`) --------------------------------------------------
 
 #[no_mangle]
-pub unsafe extern "C" fn tp_lastfm_init(
-    queue_file_path: *const c_char,
-    vt: *const TpLfmHttpVtable,
-) -> bool {
-    if vt.is_null() {
-        return false;
-    }
+pub unsafe extern "C" fn tp_lastfm_init(queue_file_path: *const c_char) -> bool {
     let q_path = c_str_to_string(queue_file_path);
     let store_path = if q_path.trim().is_empty() {
         None
@@ -269,7 +245,9 @@ pub unsafe extern "C" fn tp_lastfm_init(
     }
 
     let _ = GLOBAL_LFM.set(GlobalLastFm {
-        transport: Transport { vt: unsafe { *vt } },
+        transport: Transport {
+            inner: Box::new(DefaultLfmTransport),
+        },
         state: Mutex::new(LastFmState {
             cfg: LastFmConfig::default(),
             queue: ScrobbleQueue::new(store_path),

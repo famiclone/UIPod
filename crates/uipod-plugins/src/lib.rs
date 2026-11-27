@@ -345,6 +345,85 @@ fn registry_slot() -> &'static Mutex<PluginRegistry> {
     REG.get_or_init(|| Mutex::new(PluginRegistry::new()))
 }
 
+pub fn init_plugin_registry(bundled_dir: &Path, sdcard_dir: &Path) -> usize {
+    let Ok(mut guard) = registry_slot().lock() else {
+        return 0;
+    };
+    if !bundled_dir.as_os_str().is_empty() {
+        guard.configure_dirs(bundled_dir, sdcard_dir);
+    }
+    guard.rescan()
+}
+
+pub fn rescan_plugin_registry() -> usize {
+    registry_slot()
+        .lock()
+        .map(|mut g| g.rescan())
+        .unwrap_or(0)
+}
+
+pub fn list_plugins_in_category(cat: PluginCategory) -> Vec<PluginMeta> {
+    registry_slot()
+        .lock()
+        .map(|g| g.by_category(cat))
+        .unwrap_or_default()
+}
+
+pub fn find_plugin_by_id(id: &str) -> Option<PluginMeta> {
+    registry_slot()
+        .lock()
+        .ok()
+        .and_then(|g| g.find_by_id(id))
+}
+
+pub fn find_viewer_plugin_for_path(path: &Path) -> Option<PluginMeta> {
+    registry_slot()
+        .lock()
+        .ok()
+        .and_then(|g| g.find_viewer_for_path(path))
+}
+
+pub fn is_plugin_menu_driven(plugin_id: Option<&str>, open_path: Option<&Path>) -> bool {
+    if let Some(id) = plugin_id.filter(|s| !s.is_empty()) {
+        return find_plugin_by_id(id)
+            .map(|m| m.kind == PluginKind::MenuDriven)
+            .unwrap_or(false);
+    }
+    if let Some(p) = open_path {
+        if is_plugin_binary_path(p) {
+            return probe_plugin_file(p, false)
+                .map(|m| m.kind == PluginKind::MenuDriven)
+                .unwrap_or(false);
+        }
+        return find_viewer_plugin_for_path(p)
+            .map(|m| m.kind == PluginKind::MenuDriven)
+            .unwrap_or(false);
+    }
+    false
+}
+
+pub fn run_plugin_by_id(
+    id: &str,
+    api: &UIPodPluginApi,
+    open_file: Option<&str>,
+) -> Result<i32, String> {
+    let lib_path = find_plugin_by_id(id)
+        .map(|m| m.lib_path)
+        .ok_or_else(|| "Plugin not found".to_string())?;
+    execute_library_path(&lib_path, api as *const UIPodPluginApi, open_file)
+}
+
+pub fn open_viewer_or_plugin_path(path: &Path, api: &UIPodPluginApi) -> Result<i32, String> {
+    if is_plugin_binary_path(path) {
+        return execute_library_path(path, api as *const UIPodPluginApi, None);
+    }
+    let lib_path = find_viewer_plugin_for_path(path)
+        .map(|m| m.lib_path)
+        .ok_or_else(|| "Viewer plugin not found".to_string())?;
+    let path_str = path.to_string_lossy();
+    execute_library_path(&lib_path, api as *const UIPodPluginApi, Some(&path_str))
+}
+
 fn execute_library_path(
     lib_path: &Path,
     api: *const UIPodPluginApi,

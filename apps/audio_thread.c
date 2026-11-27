@@ -30,7 +30,7 @@
 #include "appevents.h"
 #include "audio_thread.h"
 #include "codec_thread.h"
-#include "settings.h"
+#include "uipod_legacy_audio_bridge.h"
 
 /* Macros to enable logf for queues
    logging on SYS_TIMEOUT can be disabled */

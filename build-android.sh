@@ -136,29 +136,9 @@ chmod +x "$BIN_WRAPPERS/sdl2-config"
 
 export PATH="$BIN_WRAPPERS:$PATH"
 
-# 3. Build static OpenSSL 3.0.15 (`libssl.a` + `libcrypto.a`, `-fPIC`) once
-if [ ! -f "$ANDROID_DEPS_DIR/lib/libssl.a" ] || [ ! -f "$ANDROID_DEPS_DIR/lib/libcrypto.a" ]; then
-  echo ">> [Toolchain 3/4] Building static OpenSSL 3.0.15 for android-arm64 ..."
-  rm -rf "$TC_DIR/src-openssl"
-  mkdir -p "$TC_DIR/src-openssl"
-  curl -fsSL https://github.com/openssl/openssl/releases/download/openssl-3.0.15/openssl-3.0.15.tar.gz \
-    | tar -xz -C "$TC_DIR/src-openssl"
-  (
-    cd "$TC_DIR/src-openssl/openssl-3.0.15"
-    ANDROID_NDK_ROOT="$ANDROID_NDK_HOME" PATH="$NDK_BIN:$PATH" \
-      ./Configure android-arm64 -D__ANDROID_API__=26 no-shared no-tests -fPIC \
-      --prefix="$ANDROID_DEPS_DIR" --openssldir="$ANDROID_DEPS_DIR/ssl"
-    ANDROID_NDK_ROOT="$ANDROID_NDK_HOME" PATH="$NDK_BIN:$PATH" \
-      make -j"$JOBS" build_libs
-    ANDROID_NDK_ROOT="$ANDROID_NDK_HOME" PATH="$NDK_BIN:$PATH" \
-      make install_dev
-  )
-  rm -rf "$TC_DIR/src-openssl"
-fi
-
-# 4. Build SDL2 2.30.9 (`libSDL2.so` + Java glue `org/libsdl/app/*`) once
+# 3. Build SDL2 2.30.9 (`libSDL2.so` + Java glue `org/libsdl/app/*`) once
 if [ ! -f "$ANDROID_DEPS_DIR/lib/libSDL2.so" ] || [ ! -d "$SDL2_JAVA_DIR/org" ]; then
-  echo ">> [Toolchain 4/4] Building SDL2 2.30.9 for arm64-v8a ..."
+  echo ">> [Toolchain 3/3] Building SDL2 2.30.9 for arm64-v8a ..."
   rm -rf "$TC_DIR/src-sdl" "$SDL2_JAVA_DIR"
   mkdir -p "$TC_DIR/src-sdl" "$ANDROID_DEPS_DIR/include/SDL2" "$SDL2_JAVA_DIR"
   curl -fsSL https://github.com/libsdl-org/SDL/releases/download/release-2.30.9/SDL2-2.30.9.tar.gz \
@@ -194,22 +174,14 @@ echo ">> [1/4] Building pure-Rust crates & native .uipod plugins (aarch64-linux-
   cargo build --locked --release --workspace --target aarch64-linux-android -j "$JOBS"
 )
 
-# Clean host helper binaries if they were built inside a Linux container on macOS (or vice versa)
-if [ -f "$ROOT/tools/bmp2rb" ]; then
-  BMP_INFO="$(file "$ROOT/tools/bmp2rb" 2>/dev/null || true)"
-  if { [ "$HOST_OS" = "Darwin" ] && ! printf '%s' "$BMP_INFO" | grep -q "Mach-O"; } || \
-     { [ "$HOST_OS" = "Linux" ]  && ! printf '%s' "$BMP_INFO" | grep -q "ELF"; }; then
-    rm -f "$ROOT/tools/bmp2rb" "$ROOT/tools/codepages" "$ROOT/tools/rdf2binary" \
-          "$ROOT/tools/convbdf" "$ROOT/tools/scramble" "$ROOT/tools/mkboot" \
-          "$ROOT/tools/"*.o
-  fi
-fi
-
-echo ">> [2/4] Building Rockbox C core, DSP, OpenGL ES presenter & audio codecs (libmain.so) ..."
+echo ">> [2/4] Building C audio/DSP core & audio codecs (libmain.so) ..."
 if [ ! -f "$BUILD_DIR/Makefile" ] || \
    ! grep -q "aarch64-linux-android/release/libuipod_ffi.a" "$BUILD_DIR/Makefile" || \
+   ! grep -q -- "-Wl,-u,SDL_main" "$BUILD_DIR/Makefile" || \
+   grep -q "recorder:gui" "$BUILD_DIR/Makefile" || \
+   grep -q "apps/main.o" "$BUILD_DIR/make.dep" 2>/dev/null || \
    ! grep -q "$ANDROID_DEPS_DIR" "$BUILD_DIR/Makefile"; then
-  rm -rf "$BUILD_DIR/apps" "$BUILD_DIR/firmware" "$BUILD_DIR/Makefile" "$BUILD_DIR/autoconf.h" "$BUILD_DIR/make.dep"
+  rm -rf "$BUILD_DIR/apps" "$BUILD_DIR/firmware" "$BUILD_DIR/lang" "$BUILD_DIR/bitmaps" "$BUILD_DIR/lib/skin_parser" "$BUILD_DIR/Makefile" "$BUILD_DIR/autoconf.h" "$BUILD_DIR/make.dep"
   (
     cd "$BUILD_DIR"
     "$ROOT/tools/configure" --target="$TARGET_ID" --type=N
@@ -222,39 +194,37 @@ if [ -f "$BUILD_DIR/libmain.so" ] && [ "$ROOT/target/aarch64-linux-android/relea
 fi
 
 make -C "$BUILD_DIR" -j"$JOBS" VERSION="$UIPOD_VERSION"
-make -C "$BUILD_DIR" fullzip VERSION="$UIPOD_VERSION"
 
 echo ">> [3/4] Staging Android runtime assets & arm64-v8a native libraries ..."
 APK_WORK="$BUILD_DIR/apk-stage"
 rm -rf "$APK_WORK"
-mkdir -p "$APK_WORK/assets/uipod" "$APK_WORK/lib/arm64-v8a" "$APK_WORK/res/values" "$APK_WORK/res/mipmap-xxxhdpi"
+mkdir -p "$APK_WORK/assets/uipod/codecs" "$APK_WORK/assets/uipod/fonts" \
+         "$APK_WORK/assets/uipod/autoeq" "$APK_WORK/assets/uipod/eqs" \
+         "$APK_WORK/lib/arm64-v8a" "$APK_WORK/res/values" "$APK_WORK/res/mipmap-xxxhdpi"
 
-TMP_UNZIP="$(mktemp -d)"
-unzip -q "$BUILD_DIR/uipod-full.zip" -d "$TMP_UNZIP"
-cp -a "$TMP_UNZIP/data/data/dev.famiclone.uipod/files/uipod/." "$APK_WORK/assets/uipod/"
-rm -rf "$TMP_UNZIP"
+: > "$APK_WORK/assets/uipod/.nomedia"
+if [ -f "$BUILD_DIR/rockbox-info.txt" ]; then
+  cp "$BUILD_DIR/rockbox-info.txt" "$APK_WORK/assets/uipod/rockbox-info.txt"
+fi
+if [ -d "$ROOT/lib/rbcodec/dsp/eqs" ]; then
+  cp -a "$ROOT/lib/rbcodec/dsp/eqs/"*.cfg "$APK_WORK/assets/uipod/eqs/" 2>/dev/null || true
+fi
 
-rm -rf "$APK_WORK/assets/uipod/themes" "$APK_WORK/assets/uipod/wps" \
-       "$APK_WORK/assets/uipod/backdrops" "$APK_WORK/assets/uipod/icons" 2>/dev/null || true
-
-rm -f "$APK_WORK/assets/uipod/fonts/"*.fnt "$APK_WORK/assets/uipod/fonts/COPYING-fonts.txt" 2>/dev/null || true
-mkdir -p "$APK_WORK/assets/uipod/fonts"
 cp -a "$ROOT/assets/fonts/NotoSansCJK-Regular.ttf" "$APK_WORK/assets/uipod/fonts/"
 cp -a "$ROOT/assets/fonts/NotoSerifCJK-Regular.ttf" "$APK_WORK/assets/uipod/fonts/"
 cp "$ROOT/assets/fonts/COPYING" "$APK_WORK/assets/uipod/fonts/COPYING-fonts.txt"
 
-mkdir -p "$APK_WORK/assets/uipod/autoeq" "$APK_WORK/assets/uipod/eqs"
 cp -a "$ROOT/assets/autoeq/." "$APK_WORK/assets/uipod/autoeq/"
 cp -a "$ROOT/pak/uipod/." "$APK_WORK/assets/uipod/"
 rm -rf "$APK_WORK/assets/uipod/systems" "$APK_WORK/assets/uipod/libmain.so" 2>/dev/null || true
 find "$APK_WORK" -name '.DS_Store' -delete 2>/dev/null || true
 
-for codec_file in "$APK_WORK/assets/uipod/codecs/"*.codec; do
+for codec_file in "$BUILD_DIR/lib/rbcodec/codecs/"*.codec; do
   [ -f "$codec_file" ] || continue
   stem="$(basename "$codec_file" .codec)"
   cp "$codec_file" "$APK_WORK/lib/arm64-v8a/libcodec_${stem}.so"
   aarch64-linux-android-strip --strip-unneeded "$APK_WORK/lib/arm64-v8a/libcodec_${stem}.so"
-  printf '1' > "$codec_file"
+  printf '1' > "$APK_WORK/assets/uipod/codecs/${stem}.codec"
 done
 
 cp "$ANDROID_DEPS_DIR/lib/libSDL2.so" "$APK_WORK/lib/arm64-v8a/libSDL2.so"

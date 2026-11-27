@@ -23,8 +23,8 @@
 #include <SDL.h>
 #include <stdbool.h>
 #include "config.h"
-#include "lcd.h"
 #include "backlight-target.h"
+#include "uipod_legacy_audio_bridge.h"
 
 static void android_set_window_brightness(int step)
 {
@@ -92,10 +92,9 @@ void backlight_hw_complete_wake(void)
 #include <SDL.h>
 #include <SDL_thread.h>
 #include "config.h"
-#include "lcd.h"                /* lcd_set_panel_dark: stop presenting while dark */
 #include "backlight-target.h"
 #include "system-sdl.h"
-#include "window-sdl.h"
+#include "uipod_legacy_audio_bridge.h"
 #include "sysfs.h"
 #include "panic.h"
 

@@ -8,195 +8,52 @@
  *
  * Copyright (C) 2006 by Daniel Everton <dan@iocaine.org>
  *
- * This program is free software; you can redistribute it and/or
- * modify it under the terms of the GNU General Public License
- * as published by the Free Software Foundation; either version 2
- * of the License, or (at your option) any later version.
- *
- * This software is distributed on an "AS IS" basis, WITHOUT WARRANTY OF ANY
- * KIND, either express or implied.
- *
+ * Slimmed headless SDL timer + crash handler runtime (`uipod-host-sdl` owns
+ * SDL_INIT_VIDEO, the OpenGL ES 3.0 window, and SDL event polling).
  ****************************************************************************/
-
 #include <SDL.h>
-#include <SDL_thread.h>
-#include <stdlib.h>
-#include <stdio.h>
-#include <string.h>
 #include <inttypes.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
 #ifdef __unix__
-#include <unistd.h>
-#include <signal.h>
 #include <fcntl.h>
-#include <ucontext.h>
+#include <signal.h>
 #include <sys/syscall.h>
+#include <ucontext.h>
+#include <unistd.h>
 #endif
-#include "system.h"
-#include "kernel.h"
-#include "thread-sdl.h"
-#include "system-sdl.h"
-#include "sim-ui-defines.h"
-#if SDL_MAJOR_VERSION > 1
-#include "window-sdl.h"
-#endif
-#include "button-sdl.h"
-#include "lcd-bitmap.h"
-#include "panic.h"
-#include "debug.h"
 
+#include "debug.h"
+#include "kernel.h"
+#include "panic.h"
+#include "system-sdl.h"
+#include "system.h"
 
 #define SIMULATOR_DEFAULT_ROOT "simdisk"
 
-/* Trimpod: millisecond wall clock for smooth, present-paced animation timing
- * (the 10ms tick granularity is too coarse for a 0.3s tween). */
-unsigned long sdl_get_ms(void)
-{
-    return SDL_GetTicks();
-}
-
-#if SDL_MAJOR_VERSION == 1
-SDL_Surface *gui_surface;
-#endif
-
-bool            background = true;          /* use backgrounds by default */
-bool            mapping = false;
-const char      *audiodev = NULL;
-bool            debug_buttons = false;
-
-bool            sim_alarm_wakeup = false;
-const char     *sim_root_dir = SIMULATOR_DEFAULT_ROOT;
-
-static SDL_Thread *evt_thread = NULL;
-
-
-bool debug_wps = false;
-int wps_verbose_level = 3;
-
-#ifndef __APPLE__ /* MacOS requires events to be handled on main thread */
-/*
- * This thread will read the buttons in an interrupt like fashion, and
- * also initializes SDL_INIT_VIDEO and the surfaces
- *
- * it must be done in the same thread (at least on windows) because events only
- * work in the thread that called SDL_InitSubSystem(SDL_INIT_VIDEO)
- *
- * This is an SDL thread and relies on preemptive behavoir of the host
- **/
-static int sdl_event_thread(void * param)
-{
-#ifdef __WIN32 /* Fails on Linux and MacOS */
-    SDL_SetHint(SDL_HINT_WINDOWS_DPI_SCALING, "1");
-    SDL_InitSubSystem(SDL_INIT_VIDEO);
-    sdl_window_setup();
-#endif
-
-    /* Explicitly disable the cursor on non-touch targets */
-    SDL_ShowCursor(SDL_DISABLE);
-
-#if SDL_MAJOR_VERSION == 1
-    SDL_InitSubSystem(SDL_INIT_VIDEO);
-
-    SDL_Surface *picture_surface = NULL;
-    int depth;
-    Uint32 flags;
-
-    depth = LCD_DEPTH;
-    if (depth < 8)
-        depth = 16;
-
-    flags = SDL_HWSURFACE|SDL_DOUBLEBUF|SDL_FULLSCREEN;
-
-    if ((gui_surface = SDL_SetVideoMode(LCD_WIDTH, LCD_HEIGHT, depth, flags)) == NULL) {
-        panicf("%s", SDL_GetError());
-    }
-
-    if (background && picture_surface != NULL)
-        SDL_BlitSurface(picture_surface, NULL, gui_surface, NULL);
-#endif
-
-    /* let system_init proceed */
-    SDL_SemPost((SDL_sem *)param);
-
-    /* finally enter the button loop */
-    gui_message_loop();
-
-    return 0;
-}
-#endif
-
-static bool quitting;
+const char *audiodev     = NULL;
+const char *sim_root_dir = SIMULATOR_DEFAULT_ROOT;
+bool        sim_alarm_wakeup = false;
 
 void sdl_sys_quit(void)
 {
-    quitting = true;
     sys_poweroff();
-}
-
-void sdl_event_thread_stop(void)
-{
-#if !defined(__APPLE__) && !defined(__ANDROID__)
-    if (!evt_thread)
-        return;
-    SDL_Event event;
-    memset(&event, 0, sizeof(SDL_Event));
-    event.type = SDL_USEREVENT;
-    SDL_PushEvent(&event);
-    gui_message_loop_wake();
-    SDL_WaitThread(evt_thread, NULL);
-    evt_thread = NULL;
-#endif
-}
-
-bool sdl_event_thread_start(void)
-{
-#if !defined(__APPLE__) && !defined(__ANDROID__)
-    if (evt_thread)
-        return true;
-    SDL_sem *s = SDL_CreateSemaphore(0);
-    if (!s)
-        return false;
-    evt_thread = SDL_CreateThread(sdl_event_thread, NULL, s);
-    if (!evt_thread)
-    {
-        SDL_DestroySemaphore(s);
-        return false;
-    }
-    SDL_SemWait(s);
-    SDL_DestroySemaphore(s);
-    return true;
-#else
-    return true;
-#endif
 }
 
 void power_off(void)
 {
-    sdl_event_thread_stop();
     sim_do_exit();
 }
 
-void sim_do_exit()
+void sim_do_exit(void)
 {
-
     sim_kernel_shutdown();
-
-#if SDL_MAJOR_VERSION > 1
-    SDL_UnlockMutex(window_mutex);
-    SDL_DestroyMutex(window_mutex);
-#endif
-
     SDL_Quit();
     exit(EXIT_SUCCESS);
 }
 
-/* Trimpod: turn a crash into an answer.  stderr is trimpod.log, so a fault
- * leaves a symbolised stack there instead of a bare "Segmentation fault" that
- * can only be guessed at.  Re-raising with the handler reset gives the normal
- * exit status. */
-/* Report the faulting PC and the process map rather than a backtrace: unwinding
- * needs tables this binary does not carry and faulted again when tried, which
- * is why the log kept showing nothing.  PC plus maps says which library died,
- * using only reads that cannot themselves fault. */
+#ifdef __unix__
 static void crash_handler(int sig, siginfo_t *info, void *ctx)
 {
     unsigned long pc = 0;
@@ -212,9 +69,6 @@ static void crash_handler(int sig, siginfo_t *info, void *ctx)
     (void)ctx;
 #endif
 
-    /* si_code is the one field that says whether this was a real memory fault
-     * (SEGV_MAPERR 1 / SEGV_ACCERR 2, si_addr = the bad address) or a signal
-     * something sent us (SI_USER 0 / SI_TKILL -6, si_addr aliases si_pid). */
     static volatile sig_atomic_t depth;
 
     dprintf(STDERR_FILENO,
@@ -222,7 +76,7 @@ static void crash_handler(int sig, siginfo_t *info, void *ctx)
             sig, (int)++depth, info->si_code, info->si_addr, pc,
             (long)syscall(SYS_gettid));
 
-    if (depth > 1)              /* the real fault re-firing; maps already dumped */
+    if (depth > 1)
     {
         signal(sig, SIG_DFL);
         return;
@@ -239,23 +93,19 @@ static void crash_handler(int sig, siginfo_t *info, void *ctx)
         dprintf(STDERR_FILENO, "--- end maps ---\n");
     }
 
-    /* Deliberately no raise().  Re-raising made the log ambiguous: the kernel
-     * then reported OUR tgkill (si_code SI_TKILL, pc inside raise) instead of
-     * the original fault.  Restoring the default and RETURNING re-executes the
-     * faulting instruction, so the kernel logs the true pc/lr/sp -- and if the
-     * signal was sent rather than faulted, execution simply carries on, which
-     * is itself the answer. */
     signal(sig, SIG_DFL);
 }
+#endif
 
 uintptr_t *stackbegin;
 uintptr_t *stackend;
+
 void system_init(void)
 {
-    SDL_sem *s;
-    /* fake stack, OS manages size (and growth) */
-    stackbegin = stackend = (uintptr_t*)&s;
+    uintptr_t dummy_stack_anchor = 0;
+    stackbegin = stackend = &dummy_stack_anchor;
 
+#ifdef __unix__
     struct sigaction sa;
     memset(&sa, 0, sizeof sa);
     sa.sa_sigaction = crash_handler;
@@ -263,7 +113,7 @@ void system_init(void)
     sigaction(SIGSEGV, &sa, NULL);
     sigaction(SIGBUS,  &sa, NULL);
     sigaction(SIGABRT, &sa, NULL);
-
+#endif
 
 #ifdef __ANDROID__
     /* Keep audio playing when the handheld screen turns off or app backgrounds */
@@ -274,58 +124,20 @@ void system_init(void)
 
     if (SDL_InitSubSystem(SDL_INIT_TIMER))
         panicf("%s", SDL_GetError());
-
-
-#ifndef __WIN32  /* Fails on Windows */
-    SDL_InitSubSystem(SDL_INIT_VIDEO);
-
-#if SDL_MAJOR_VERSION > 1
-    sdl_window_setup();
-#endif
-#endif
-
-#if defined(__ANDROID__)
-    {
-        extern void sdl_android_input_init(void);
-        sdl_android_input_init();
-    }
-#elif !defined(__APPLE__) /* MacOS requires events to be handled on main thread */
-    s = SDL_CreateSemaphore(0); /* 0-count so it blocks */
-
-    #if SDL_MAJOR_VERSION > 1
-        evt_thread = SDL_CreateThread(sdl_event_thread, NULL, s);
-    #else
-        evt_thread = SDL_CreateThread(sdl_event_thread, s);
-    #endif /* SDL_MAJOR_VERSION */
-
-    SDL_SemWait(s);
-    /* cleanup */
-    SDL_DestroySemaphore(s);
-#else
-    SDL_AddEventWatch(sdl_event_filter, NULL);
-#endif
 }
-
 
 void system_reboot(void)
 {
-
     sim_do_exit();
 }
 
 void system_exception_wait(void)
 {
-    if (evt_thread)
-    {
-        while (!quitting)
-            SDL_Delay(10);
-    }
     system_reboot();
 }
 
 int hostfs_init(void)
 {
-    /* stub */
     return 0;
 }
 
@@ -337,91 +149,37 @@ int hostfs_flush(void)
 #endif
     return 0;
 }
-#endif /* HAVE_STORAGE_FLUSH */
+#endif
 
 void sys_handle_argv(int argc, char *argv[])
 {
-    if (argc >= 1)
+    if (argc <= 1 || !argv)
+        return;
+
+    for (int x = 1; x < argc; x++)
     {
-        int x;
-        for (x = 1; x < argc; x++)
+        if (!argv[x])
+            continue;
+
+        if (!strcmp("--zoom", argv[x]))
         {
-                if (!strcmp("--debugwps", argv[x]))
-            {
-                debug_wps = true;
-                printf("WPS debug mode enabled.\n");
-            }
-            else if (!strcmp("--nobackground", argv[x]))
-            {
-                background = false;
-                printf("Disabling background image.\n");
-            }
-#if SDL_MAJOR_VERSION > 1
-            else if (!strcmp("--zoom", argv[x]))
-            {
+            if (x + 1 < argc)
                 x++;
-                if(x < argc)
-                    display_zoom=atof(argv[x]);
-                else
-                    display_zoom = 2;
-                printf("Window zoom is %f\n", display_zoom);
-            }
-#endif
-            else if (!strcmp("--alarm", argv[x]))
-            {
-                sim_alarm_wakeup = true;
-                printf("Simulating alarm wakeup.\n");
-            }
-            else if (!strcmp("--root", argv[x]))
-            {
-                x++;
-                if (x < argc)
-                {
-                    sim_root_dir = argv[x];
-                    printf("Root directory: %s\n", sim_root_dir);
-                }
-            }
-            else if (!strcmp("--mapping", argv[x]))
-            {
-                    mapping = true;
-                    printf("Printing click coords with drag radii.\n");
-            }
-            else if (!strcmp("--debugbuttons", argv[x]))
-            {
-                    debug_buttons = true;
-                    printf("Printing background button clicks.\n");
-            }
-            else if (!strcmp("--daemon", argv[x]) || !strcmp("--client", argv[x]))
-            {
-                /* Handled by uipod_daemon_early_main() prior to init() */
-            }
-            else if (!strcmp("--audiodev", argv[x]))
-            {
-                x++;
-                if (x < argc)
-                {
-                    audiodev = argv[x];
-                    printf("Audio device: '%s'\n", audiodev);
-                }
-            }
-            else
-            {
-                printf("rockboxui\n");
-                printf("Arguments:\n");
-                printf("  --debugwps \t Print advanced WPS debug info\n");
-                printf("  --nobackground \t Disable the background image\n");
-                printf("  --zoom [VAL]\t Window zoom (will disable backgrounds)\n");
-                printf("  --alarm \t Simulate a wake-up on alarm\n");
-                printf("  --root [DIR]\t Set root directory\n");
-                printf("  --mapping \t Output coordinates and radius for mapping backgrounds\n");
-                printf("  --audiodev [NAME] \t Audio device name to use\n");
-                exit(0);
-            }
         }
+        else if (!strcmp("--alarm", argv[x]))
+        {
+            sim_alarm_wakeup = true;
+        }
+        else if (!strcmp("--root", argv[x]))
+        {
+            if (x + 1 < argc)
+                sim_root_dir = argv[++x];
+        }
+        else if (!strcmp("--audiodev", argv[x]))
+        {
+            if (x + 1 < argc)
+                audiodev = argv[++x];
+        }
+        /* Ignore `--daemon`, `--client`, and any Rust-owned CLI flags without exiting */
     }
-#if SDL_MAJOR_VERSION > 1
-    if (display_zoom != 1) {
-        background = false;
-    }
-#endif
 }

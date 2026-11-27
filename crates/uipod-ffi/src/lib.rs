@@ -1,22 +1,77 @@
 #![allow(clippy::missing_safety_doc)]
 
 pub use uipod_codecs as codecs;
+pub use uipod_core as shared_core;
 pub use uipod_dj as dj;
+pub use uipod_host_sdl as host_sdl;
 pub use uipod_jellyfin as jellyfin;
 pub use uipod_lastfm as lastfm;
+pub use uipod_library as library;
 pub use uipod_listenbrainz as listenbrainz;
 pub use uipod_navidrome as navidrome;
+pub use uipod_net as net;
 pub use uipod_nsf as nsf;
 pub use uipod_plugins as plugins;
 pub use uipod_track_intel as track_intel;
 pub use uipod_ui as ui;
 
+pub mod library_ffi;
+pub use library_ffi::*;
+
 use std::ffi::CStr;
-use std::os::raw::c_char;
+#[cfg_attr(
+    any(test, not(any(target_os = "linux", target_os = "android"))),
+    allow(unused_imports)
+)]
+use std::os::raw::{c_char, c_int};
 use std::path::PathBuf;
 use std::sync::atomic::{fence, AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
+
+#[cfg(all(not(test), any(target_os = "linux", target_os = "android")))]
+fn install_uipod_panic_hook() {
+    std::panic::set_hook(Box::new(|info| {
+        let msg = if let Some(s) = info.payload().downcast_ref::<&str>() {
+            *s
+        } else if let Some(s) = info.payload().downcast_ref::<String>() {
+            s.as_str()
+        } else {
+            "unknown panic payload"
+        };
+        if let Some(loc) = info.location() {
+            eprintln!(
+                "uipod panic at {}:{}:{}: {}",
+                loc.file(),
+                loc.line(),
+                loc.column(),
+                msg
+            );
+        } else {
+            eprintln!("uipod panic: {}", msg);
+        }
+    }));
+}
+
+#[cfg(all(not(test), target_os = "linux", not(target_os = "android")))]
+#[no_mangle]
+pub unsafe extern "C" fn main(argc: c_int, argv: *mut *mut c_char) -> c_int {
+    // Fork-Before-Threads Rule: `early_main_posix` performs `fork()` + `setsid()`
+    // for `--client` / `--daemon` using raw POSIX syscalls and MUST execute before
+    // installing panic hooks or touching any Rust std globals, mutexes, or thread pools.
+    if let Some(early_rc) = unsafe { uipod_host_sdl::daemon::early_main_posix(argc, argv) } {
+        return early_rc;
+    }
+    install_uipod_panic_hook();
+    unsafe { uipod_host_sdl::run_native_app(argc, argv) }
+}
+
+#[cfg(all(not(test), target_os = "android"))]
+#[no_mangle]
+pub unsafe extern "C" fn SDL_main(argc: c_int, argv: *mut *mut c_char) -> c_int {
+    install_uipod_panic_hook();
+    unsafe { uipod_host_sdl::run_native_app(argc, argv) }
+}
 
 use uipod_dj::{
     prepare_streaming_deck_track, register_opus_decoder_fns, should_respect_album_gapless,
@@ -344,26 +399,6 @@ pub unsafe extern "C" fn uipod_rs_dj_pop_safe_premix_a_s16(
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn uipod_rs_dj_push_deck_a(
-    stereo_s16: *const i16,
-    frames: usize,
-    spill_out: *mut i16,
-    spill_cap_frames: usize,
-) -> usize {
-    if stereo_s16.is_null() || frames == 0 {
-        return 0;
-    }
-    let src = unsafe { std::slice::from_raw_parts(stereo_s16, frames * 2) };
-    with_mixer(|m| m.push_deck_a_frames(src), ());
-    if spill_out.is_null() || spill_cap_frames == 0 {
-        return 0;
-    }
-    let dst = unsafe { std::slice::from_raw_parts_mut(spill_out, spill_cap_frames * 2) };
-    let (popped, _) = with_mixer(|m| m.pop_spill_s16(dst), (0, 0));
-    popped
-}
-
-#[no_mangle]
 pub unsafe extern "C" fn uipod_rs_dj_finish_deck_a_begin_deck_b(
     album_b: *const c_char,
     track_b: i32,
@@ -388,22 +423,6 @@ pub unsafe extern "C" fn uipod_rs_dj_push_deck_b(
         unsafe { std::slice::from_raw_parts(stereo_s16, frames * 2) }
     };
     i32::from(with_mixer(|m| m.push_deck_b_frames(src, is_eof != 0), false))
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn uipod_rs_dj_render_s16(
-    out_stereo_s16: *mut i16,
-    max_frames: usize,
-    out_midpoint_crossed: *mut i32,
-) -> usize {
-    unsafe {
-        uipod_rs_dj_render_s16_timed(
-            out_stereo_s16,
-            max_frames,
-            out_midpoint_crossed,
-            std::ptr::null_mut(),
-        )
-    }
 }
 
 #[no_mangle]
@@ -460,22 +479,6 @@ pub unsafe extern "C" fn uipod_rs_dj_get_telemetry(out_tel: *mut DjTelemetry) ->
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn uipod_rs_dj_get_telemetry_synced(
-    out_tel: *mut DjTelemetry,
-    downstream_frames: usize,
-) -> i32 {
-    if out_tel.is_null() {
-        return 0;
-    }
-    let mut ph = UipodRsDjPlayhead::default();
-    let _ = unsafe { uipod_rs_dj_get_playhead_synced(&mut ph, downstream_frames) };
-    unsafe {
-        *out_tel = ph.telemetry;
-    }
-    i32::from(ph.telemetry.active != 0)
-}
-
-#[no_mangle]
 pub unsafe extern "C" fn uipod_rs_dj_get_playhead_synced(
     out_ph: *mut UipodRsDjPlayhead,
     downstream_frames: usize,
@@ -505,16 +508,6 @@ pub unsafe extern "C" fn uipod_rs_dj_get_playhead_synced(
         *out_ph = ph;
     }
     i32::from(phase != 0 && (ph.audible_elapsed_ms > 0 || ph.audible_remaining_ms > 0 || ph.telemetry.active != 0))
-}
-
-#[no_mangle]
-pub extern "C" fn uipod_rs_dj_set_bpm_hints(
-    bpm_a: f32,
-    conf_a: f32,
-    bpm_b: f32,
-    conf_b: f32,
-) {
-    uipod_rs_dj_set_intel_hints(bpm_a, conf_a, -1, bpm_b, conf_b, -1);
 }
 
 #[no_mangle]
@@ -777,15 +770,6 @@ pub unsafe extern "C" fn uipod_rs_intel_ensure_current(
 pub extern "C" fn uipod_rs_intel_clear_active() {
     TrackIntelCoordinator::global().clear_active();
     audio_tap_clear();
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn uipod_rs_intel_lookup_bpm(
-    key_hash: u64,
-    out_bpm: *mut f32,
-    out_conf: *mut f32,
-) -> i32 {
-    unsafe { uipod_rs_intel_lookup_tempo(key_hash, out_bpm, out_conf, std::ptr::null_mut()) }
 }
 
 #[no_mangle]
@@ -1424,4 +1408,192 @@ pub unsafe extern "C" fn uipod_rs_manual_dj_get_telemetry(
         *out = snap;
     }
     true
+}
+
+// ============================================================================
+// Pure-Rust Networking (`uipod-net`) Transitional C-ABI Helpers
+// ============================================================================
+
+fn ffi_write_err(err_buf: *mut c_char, err_cap: usize, msg: &str) {
+    if err_buf.is_null() || err_cap == 0 {
+        return;
+    }
+    let bytes = msg.as_bytes();
+    let n = bytes.len().min(err_cap - 1);
+    unsafe {
+        std::ptr::copy_nonoverlapping(bytes.as_ptr(), err_buf as *mut u8, n);
+        *err_buf.add(n) = 0;
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn uipod_rs_net_register_coroutine_yield(
+    yield_fn: Option<unsafe extern "C" fn()>,
+) {
+    uipod_net::register_coroutine_yield(yield_fn);
+}
+
+/// Fetch `url_utf8` over HTTP/HTTPS into `out_buf` (NUL-terminated, max `out_cap - 1` bytes).
+///
+/// Returns:
+/// - `0`: HTTP 200 OK with non-empty body copied to `out_buf`.
+/// - `-2`: Network interface offline (`No Wi-Fi connection`), allowing mirror loops to stop early.
+/// - `-1`: DNS / TLS / timeout / non-200 HTTP error (concise reason written to `err_buf`).
+#[no_mangle]
+pub unsafe extern "C" fn uipod_rs_http_get_text(
+    url_utf8: *const c_char,
+    accept_utf8: *const c_char,
+    out_buf: *mut c_char,
+    out_cap: usize,
+    out_len: *mut usize,
+    err_buf: *mut c_char,
+    err_cap: usize,
+) -> i32 {
+    if !out_len.is_null() {
+        unsafe { *out_len = 0 };
+    }
+    if url_utf8.is_null() || out_buf.is_null() || out_cap < 2 {
+        ffi_write_err(err_buf, err_cap, "Invalid arguments");
+        return -1;
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let url = unsafe { CStr::from_ptr(url_utf8) }.to_string_lossy();
+        let accept_opt = if accept_utf8.is_null() {
+            String::new()
+        } else {
+            unsafe { CStr::from_ptr(accept_utf8) }
+                .to_string_lossy()
+                .into_owned()
+        };
+        let mut hdrs: Vec<(&str, &str)> = Vec::new();
+        if !accept_opt.trim().is_empty() {
+            hdrs.push(("Accept", accept_opt.trim()));
+        }
+
+        match uipod_net::request_url(
+            "GET",
+            &url,
+            &hdrs,
+            None,
+            false,
+            10_000,
+            (out_cap - 1) as u64,
+            None,
+        ) {
+            Ok(resp) => {
+                if resp.status != 200 {
+                    ffi_write_err(err_buf, err_cap, &format!("HTTP {}", resp.status));
+                    return -1;
+                }
+                if resp.body.is_empty() {
+                    ffi_write_err(err_buf, err_cap, "Empty response");
+                    return -1;
+                }
+                if resp.body.len() >= out_cap {
+                    ffi_write_err(err_buf, err_cap, "Response too large");
+                    return -1;
+                }
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        resp.body.as_ptr(),
+                        out_buf as *mut u8,
+                        resp.body.len(),
+                    );
+                    *out_buf.add(resp.body.len()) = 0;
+                    if !out_len.is_null() {
+                        *out_len = resp.body.len();
+                    }
+                }
+                0
+            }
+            Err(e) => {
+                let code = if e.is_offline() { -2 } else { -1 };
+                ffi_write_err(err_buf, err_cap, &e.to_string());
+                code
+            }
+        }
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = accept_utf8;
+        ffi_write_err(err_buf, err_cap, "HTTP unsupported on wasm32");
+        -1
+    }
+}
+
+/// Stream `url_utf8` over HTTP/HTTPS atomically to `dest_path_utf8` (up to `max_bytes`).
+///
+/// Returns:
+/// - `0`: HTTP 200 OK with non-empty file written to `dest_path_utf8`.
+/// - `-2`: Network interface offline (`No Wi-Fi connection`).
+/// - `-1`: DNS / TLS / timeout / disk / non-200 HTTP error (`err_buf` populated).
+#[no_mangle]
+pub unsafe extern "C" fn uipod_rs_http_download_file(
+    url_utf8: *const c_char,
+    accept_utf8: *const c_char,
+    dest_path_utf8: *const c_char,
+    max_bytes: usize,
+    err_buf: *mut c_char,
+    err_cap: usize,
+) -> i32 {
+    if url_utf8.is_null() || dest_path_utf8.is_null() || max_bytes == 0 {
+        ffi_write_err(err_buf, err_cap, "Invalid arguments");
+        return -1;
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let url = unsafe { CStr::from_ptr(url_utf8) }.to_string_lossy();
+        let dest_str = unsafe { CStr::from_ptr(dest_path_utf8) }
+            .to_string_lossy()
+            .into_owned();
+        if dest_str.is_empty() {
+            ffi_write_err(err_buf, err_cap, "Invalid destination path");
+            return -1;
+        }
+        let accept_opt = if accept_utf8.is_null() {
+            String::new()
+        } else {
+            unsafe { CStr::from_ptr(accept_utf8) }
+                .to_string_lossy()
+                .into_owned()
+        };
+        let mut hdrs: Vec<(&str, &str)> = Vec::new();
+        if !accept_opt.trim().is_empty() {
+            hdrs.push(("Accept", accept_opt.trim()));
+        }
+
+        match uipod_net::download_url_to_file(
+            &url,
+            &hdrs,
+            false,
+            std::path::Path::new(&dest_str),
+            15_000,
+            Some(max_bytes as u64),
+            None,
+            None,
+        ) {
+            Ok(written) if written > 0 => 0,
+            Ok(_) => {
+                let _ = std::fs::remove_file(&dest_str);
+                ffi_write_err(err_buf, err_cap, "Empty response");
+                -1
+            }
+            Err(e) => {
+                let code = if e.is_offline() { -2 } else { -1 };
+                ffi_write_err(err_buf, err_cap, &e.to_string());
+                code
+            }
+        }
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = accept_utf8;
+        ffi_write_err(err_buf, err_cap, "HTTP unsupported on wasm32");
+        -1
+    }
 }

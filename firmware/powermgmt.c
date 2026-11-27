@@ -32,17 +32,12 @@
 #include "audio.h"
 #include "usb.h"
 #include "powermgmt.h"
-#include "backlight.h"
-#include "lcd.h"
+#include "backlight-target.h"
 #include "rtc.h"
 #include "sound.h"
-#include "font.h"
 #include "logf.h"
 #include <time.h>
-#ifdef HAVE_SDL
-extern bool sdl_window_is_headless(void);
-#endif
-
+#include "uipod_legacy_audio_bridge.h"
 
 #if (BATTERY_CAPACITY_DEFAULT > 0)
 extern unsigned short power_history[POWER_HISTORY_LEN];
@@ -55,7 +50,6 @@ extern unsigned short percent_to_volt_charge[11];
 #endif
 
 #include "misc.h"
-#include "splash.h"
 
 struct battery_tables_t device_battery_tables =
 {
@@ -876,7 +870,12 @@ void init_battery_tables(void)
 error_loading:
     if (fd >= 0)
          close(fd);
-    splashf(HZ * 2, "Error line:(%d) loading %s", line_num, BATTERY_LEVELS_USER);
+    {
+        char toast_msg[128];
+        snprintf(toast_msg, sizeof(toast_msg),
+                 "Error line:(%d) loading %s", line_num, BATTERY_LEVELS_USER);
+        uipod_rs_host_toast(toast_msg);
+    }
     DEBUGF("Error line:(%d) loading %s\n", line_num, BATTERY_LEVELS_USER);
 #undef PWRELEMS
 #endif /* ndef BOOTLOADER*/
@@ -896,8 +895,6 @@ void shutdown_hw(enum shutdown_type sd_type)
     audio_stop();
 
     if (battery_level_safe()) { /* do not save on critical battery */
-        font_unload_all();
-
 /* Commit pending writes if needed. Even though we don't do write caching,
    things like flash translation layers may need this to commit scattered
    pages to their final locations. So far only used for iPod Nano 2G. */
@@ -1027,9 +1024,9 @@ static void handle_sleep_timer(void)
         DEBUGF("Sleep timer timeout. Deep sleeping...\n");
         audio_pause();
         set_sleep_timer(0);
-        backlight_off();
+        backlight_hw_off();
         trimui_deep_sleep();
-        backlight_on();
+        backlight_hw_on();
 #else
         if (usb_inserted()
 #if CONFIG_CHARGING
@@ -1039,7 +1036,7 @@ static void handle_sleep_timer(void)
             DEBUGF("Sleep timer timeout. Stopping...\n");
             audio_pause();
             set_sleep_timer(0);
-            backlight_off(); /* Nighty, nighty... */
+            backlight_hw_off(); /* Nighty, nighty... */
         }
         else {
             DEBUGF("Sleep timer timeout. Shutting off...\n");
@@ -1080,7 +1077,7 @@ void handle_auto_poweroff(void)
     }
 
     if (!shutdown_timeout && query_force_shutdown()) {
-        backlight_on();
+        backlight_hw_on();
         sys_poweroff();
     }
 

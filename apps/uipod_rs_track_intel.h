@@ -7,11 +7,132 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
-#include "uipod_rs_plugins.h"
 
 #ifdef __cplusplus
 extern "C" {
 #endif
+
+/* ---- Plain C ABI Telemetry & Manual DJ Structs (`ABI v11`) ---- */
+enum uipod_dj_track_source
+{
+    UIPOD_DJ_SRC_QUEUE      = 0,
+    UIPOD_DJ_SRC_FAVOURITES = 1,
+    UIPOD_DJ_SRC_LIBRARY    = 2,
+};
+
+struct UIPodPluginChannelState
+{
+    uint8_t active;
+    uint8_t muted;
+    uint8_t onset_trigger;
+    uint8_t duty_or_mode;
+    float   volume;
+    float   freq_hz;
+};
+
+struct UIPodPluginApuTelemetry
+{
+    uint8_t                        has_apu_telemetry;
+    uint8_t                        channel_count;
+    uint8_t                        chip_flags;
+    uint8_t                        reserved;
+    uint16_t                       mute_mask;
+    uint16_t                       pad;
+    struct UIPodPluginChannelState channels[8];
+};
+
+struct UIPodPluginTrackAnalysis
+{
+    uint64_t key_hash;
+    uint32_t record_crc32;
+    uint16_t subtrack_index;
+    uint8_t  channels;
+    uint8_t  analysis_flags;
+    uint32_t duration_ms;
+    uint32_t sample_rate;
+    float    bpm;
+    float    bpm_confidence;
+    uint32_t first_beat_offset_ms;
+    float    tag_tbpm;
+    float    tonal_balance[5];
+    float    avg_rms;
+    float    crest_factor;
+    float    kick_baseline;
+    float    snare_baseline;
+    uint8_t  title[64];
+    uint8_t  artist[56];
+    uint8_t  album[40];
+    uint8_t  genre[20];
+    uint8_t  energy_contour[256];
+};
+
+struct UIPodPluginLiveTelemetry
+{
+    uint64_t                       track_key_hash;
+    uint64_t                       beat_index;
+    uint32_t                       seq_generation;
+    uint8_t                        status;
+    uint8_t                        has_analysis;
+    uint8_t                        bar_beat;
+    uint8_t                        beat_flags;
+    uint32_t                       playhead_ms;
+    uint32_t                       duration_ms;
+    uint32_t                       sample_rate;
+    float                          output_latency_ms;
+    float                          bpm;
+    float                          bpm_confidence;
+    float                          beat_phase;
+    float                          bar_phase;
+    float                          kick_impulse;
+    float                          snare_impulse;
+    float                          structural_energy;
+    float                          vu_l;
+    float                          vu_r;
+    float                          vu_peak_l;
+    float                          vu_peak_r;
+    float                          bands_5[5];
+    uint8_t                        spectrum_64[64];
+    uint8_t                        spectrum_peak_64[64];
+    int8_t                         waveform_256[256];
+    uint8_t                        beat_substeps_16[16];
+    struct UIPodPluginApuTelemetry apu;
+};
+
+struct UIPodDjDeckTelemetry
+{
+    uint8_t  loaded;
+    uint8_t  playing;
+    uint8_t  loop_beats;
+    uint8_t  sync_locked;
+    uint32_t elapsed_ms;
+    uint32_t remaining_ms;
+    uint32_t duration_ms;
+    uint32_t cue_ms;
+    float    native_bpm;
+    float    effective_bpm;
+    float    beat_phase;
+    float    bar_phase;
+    float    filter_val;
+    uint8_t  bars_peak_24[24];
+    uint8_t  bars_kick_24[24];
+    uint8_t  title[96];
+    uint8_t  artist[80];
+};
+
+struct UIPodDjTelemetry
+{
+    uint32_t                    seq_generation;
+    uint8_t                     session_active;
+    uint8_t                     bass_swap_enabled;
+    uint8_t                     tempo_mode;
+    uint8_t                     reserved;
+    float                       crossfader;
+    int16_t                     analog_lx;
+    int16_t                     analog_ly;
+    int16_t                     analog_rx;
+    int16_t                     analog_ry;
+    struct UIPodDjDeckTelemetry decks[2];
+};
 
 typedef size_t (*uipod_intel_pcm_fallback_fn)(int16_t *out_stereo,
                                               size_t max_frames,
@@ -67,10 +188,6 @@ int32_t uipod_rs_intel_ensure_current(const char *raw_path,
 
 void uipod_rs_intel_clear_active(void);
 
-int32_t uipod_rs_intel_lookup_bpm(uint64_t key_hash,
-                                  float *out_bpm,
-                                  float *out_conf);
-
 int32_t uipod_rs_intel_lookup_tempo(uint64_t key_hash,
                                     float *out_bpm,
                                     float *out_conf,
@@ -92,7 +209,6 @@ void uipod_rs_intel_step_live(uint8_t status,
 bool uipod_rs_intel_get_active_analysis(struct UIPodPluginTrackAnalysis *out);
 bool uipod_rs_intel_get_live_telemetry(struct UIPodPluginLiveTelemetry *out);
 
-void uipod_rs_dj_set_bpm_hints(float bpm_a, float conf_a, float bpm_b, float conf_b);
 void uipod_rs_dj_set_intel_hints(float bpm_a,
                                  float conf_a,
                                  int32_t first_beat_a_ms,

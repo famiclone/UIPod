@@ -22,63 +22,9 @@ use url::{plan_video_stream, ParsedJellyfinUrl, VideoPlanInput};
 
 pub type TpJfCancelFn = Option<unsafe extern "C" fn(*mut c_void) -> u8>;
 
-#[repr(C)]
-#[derive(Clone, Copy)]
-pub struct TpJfHttpVtable {
-    pub http_request: unsafe extern "C" fn(
-        is_https: u8,
-        host: *const c_char,
-        port: u16,
-        method: *const c_char,
-        path_and_query: *const c_char,
-        extra_headers: *const c_char,
-        req_body: *const u8,
-        req_body_len: usize,
-        allow_self_signed: u8,
-        timeout_ms: i32,
-        out_status: *mut i32,
-        out_data: *mut *mut u8,
-        out_len: *mut usize,
-        err_buf: *mut c_char,
-        err_cap: usize,
-    ) -> i32,
-    pub http_free: unsafe extern "C" fn(ptr: *mut u8),
-    pub http_download_ex: unsafe extern "C" fn(
-        is_https: u8,
-        host: *const c_char,
-        port: u16,
-        path_and_query: *const c_char,
-        extra_headers: *const c_char,
-        allow_self_signed: u8,
-        dest_path: *const c_char,
-        timeout_ms: i32,
-        cancel_cb: TpJfCancelFn,
-        cancel_ctx: *mut c_void,
-        err_buf: *mut c_char,
-        err_cap: usize,
-    ) -> i32,
-}
+struct DefaultJfTransport;
 
-struct CJfTransport {
-    vt: TpJfHttpVtable,
-}
-
-unsafe impl Send for CJfTransport {}
-unsafe impl Sync for CJfTransport {}
-
-unsafe extern "C" fn rust_closure_cancel_trampoline(ctx: *mut c_void) -> u8 {
-    if ctx.is_null() {
-        return 0;
-    }
-    let cb_ref = unsafe { &*(ctx as *const &(dyn Fn() -> bool + Sync)) };
-    if cb_ref() {
-        1
-    } else {
-        0
-    }
-}
-
-impl JfHttpTransport for CJfTransport {
+impl JfHttpTransport for DefaultJfTransport {
     fn request(
         &self,
         is_https: bool,
@@ -91,68 +37,47 @@ impl JfHttpTransport for CJfTransport {
         allow_self_signed: bool,
         timeout_ms: i32,
     ) -> Result<HttpResponse, String> {
-        let c_host = CString::new(host).map_err(|_| "Invalid host".to_string())?;
-        let c_method = CString::new(method).map_err(|_| "Invalid method".to_string())?;
-        let c_pq = CString::new(path_and_query).map_err(|_| "Invalid path".to_string())?;
-        let c_hdr = CString::new(extra_headers).map_err(|_| "Invalid headers".to_string())?;
-
-        let (body_ptr, body_len) = match body {
-            Some(b) if !b.is_empty() => (b.as_ptr(), b.len()),
-            _ => (std::ptr::null(), 0usize),
-        };
-
-        let mut status: i32 = 0;
-        let mut out_ptr: *mut u8 = std::ptr::null_mut();
-        let mut out_len: usize = 0;
-        let mut err_buf = [0u8; 128];
-
-        let rc = unsafe {
-            (self.vt.http_request)(
-                if is_https { 1 } else { 0 },
-                c_host.as_ptr(),
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let resp = uipod_net::request(
+                method,
+                is_https,
+                host,
                 port,
-                c_method.as_ptr(),
-                c_pq.as_ptr(),
-                c_hdr.as_ptr(),
-                body_ptr,
-                body_len,
-                if allow_self_signed { 1 } else { 0 },
+                path_and_query,
+                extra_headers,
+                body,
+                allow_self_signed,
                 timeout_ms,
-                &mut status,
-                &mut out_ptr,
-                &mut out_len,
-                err_buf.as_mut_ptr() as *mut c_char,
-                err_buf.len(),
+                None,
             )
-        };
+            .map_err(|e| e.to_string())?;
 
-        let bytes = if !out_ptr.is_null() && out_len > 0 {
-            let slice = unsafe { std::slice::from_raw_parts(out_ptr, out_len) };
-            let vec = slice.to_vec();
-            unsafe { (self.vt.http_free)(out_ptr) };
-            vec
-        } else {
-            if !out_ptr.is_null() {
-                unsafe { (self.vt.http_free)(out_ptr) };
+            let status = resp.status as i32;
+            if (200..300).contains(&status) || status == 401 || status == 403 {
+                Ok(HttpResponse {
+                    status,
+                    body: resp.body,
+                })
+            } else {
+                Err(format!("HTTP {status}"))
             }
-            Vec::new()
-        };
-
-        if status == 401 || status == 403 {
-            return Ok(HttpResponse {
-                status,
-                body: bytes,
-            });
         }
-
-        if rc != 0 {
-            return Err(c_buf_to_string(&err_buf, "Connection failed"));
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = (
+                is_https,
+                host,
+                port,
+                method,
+                path_and_query,
+                extra_headers,
+                body,
+                allow_self_signed,
+                timeout_ms,
+            );
+            Err("HTTP unsupported on wasm32".to_string())
         }
-
-        Ok(HttpResponse {
-            status: if status == 0 { 200 } else { status },
-            body: bytes,
-        })
     }
 
     fn download_to_file(
@@ -167,45 +92,39 @@ impl JfHttpTransport for CJfTransport {
         timeout_ms: i32,
         cancel_fn: Option<&(dyn Fn() -> bool + Sync)>,
     ) -> Result<(), String> {
-        let c_host = CString::new(host).map_err(|_| "Invalid host".to_string())?;
-        let c_pq = CString::new(path_and_query).map_err(|_| "Invalid path".to_string())?;
-        let c_hdr = CString::new(extra_headers).map_err(|_| "Invalid headers".to_string())?;
-        let dest_str = dest_path
-            .to_str()
-            .ok_or_else(|| "Invalid dest path".to_string())?;
-        let c_dest = CString::new(dest_str).map_err(|_| "Invalid dest path".to_string())?;
-        let mut err_buf = [0u8; 128];
-
-        let (cb_ptr, cb_ctx): (TpJfCancelFn, *mut c_void) = if let Some(ref f) = cancel_fn {
-            (
-                Some(rust_closure_cancel_trampoline),
-                f as *const &(dyn Fn() -> bool + Sync) as *mut c_void,
-            )
-        } else {
-            (None, std::ptr::null_mut())
-        };
-
-        let rc = unsafe {
-            (self.vt.http_download_ex)(
-                if is_https { 1 } else { 0 },
-                c_host.as_ptr(),
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            uipod_net::download_to_file(
+                is_https,
+                host,
                 port,
-                c_pq.as_ptr(),
-                c_hdr.as_ptr(),
-                if allow_self_signed { 1 } else { 0 },
-                c_dest.as_ptr(),
+                path_and_query,
+                extra_headers,
+                allow_self_signed,
+                dest_path,
                 timeout_ms,
-                cb_ptr,
-                cb_ctx,
-                err_buf.as_mut_ptr() as *mut c_char,
-                err_buf.len(),
+                None,
+                None,
+                cancel_fn,
             )
-        };
-
-        if rc != 0 {
-            return Err(c_buf_to_string(&err_buf, "Download failed"));
+            .map(|_| ())
+            .map_err(|e| e.to_string())
         }
-        Ok(())
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = (
+                is_https,
+                host,
+                port,
+                path_and_query,
+                extra_headers,
+                allow_self_signed,
+                dest_path,
+                timeout_ms,
+                cancel_fn,
+            );
+            Err("HTTP unsupported on wasm32".to_string())
+        }
     }
 }
 
@@ -600,9 +519,8 @@ pub fn sync_jellyfin_catalog(
 pub unsafe extern "C" fn tp_jellyfin_init(
     video_root_utf8: *const c_char,
     audio_root_utf8: *const c_char,
-    vtable: *const TpJfHttpVtable,
 ) -> bool {
-    if video_root_utf8.is_null() || audio_root_utf8.is_null() || vtable.is_null() {
+    if video_root_utf8.is_null() || audio_root_utf8.is_null() {
         return false;
     }
     let vroot = unsafe { opt_cstr(video_root_utf8) };
@@ -610,8 +528,7 @@ pub unsafe extern "C" fn tp_jellyfin_init(
     if vroot.is_empty() || aroot.is_empty() {
         return false;
     }
-    let vt = unsafe { *vtable };
-    let transport = Arc::new(CJfTransport { vt });
+    let transport: Arc<dyn JfHttpTransport> = Arc::new(DefaultJfTransport);
     let mgr = JfCacheManager::new(PathBuf::from(vroot), PathBuf::from(aroot), transport);
     *cache_slot().lock().unwrap() = Some(mgr);
     true
@@ -1293,6 +1210,69 @@ pub extern "C" fn tp_jellyfin_clear_cache(keep_pinned: u8) {
     if let Some(mgr) = current_cache() {
         mgr.clear_cache(keep_pinned != 0);
     }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn tp_jellyfin_proxy_start(
+    is_https: u8,
+    host: *const c_char,
+    port: u16,
+    path_and_query: *const c_char,
+    extra_headers: *const c_char,
+    allow_self_signed: u8,
+    out_local_port: *mut u16,
+    err_buf: *mut c_char,
+    err_cap: usize,
+) -> i32 {
+    if host.is_null() || path_and_query.is_null() || out_local_port.is_null() {
+        return -1;
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let h = unsafe { opt_cstr(host) };
+        let pq = unsafe { opt_cstr(path_and_query) };
+        let hdrs = unsafe { opt_cstr(extra_headers) };
+        match uipod_net::proxy::proxy_start(
+            is_https != 0,
+            &h,
+            port,
+            &pq,
+            &hdrs,
+            allow_self_signed != 0,
+        ) {
+            Ok(local_port) => {
+                unsafe { *out_local_port = local_port };
+                0
+            }
+            Err(e) => {
+                unsafe { write_err_ptr(err_buf, err_cap, &e.to_string()) };
+                -1
+            }
+        }
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = (is_https, port, extra_headers, allow_self_signed);
+        unsafe { write_err_ptr(err_buf, err_cap, "Proxy unsupported on wasm32") };
+        -1
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn tp_jellyfin_proxy_set_path(path_and_query: *const c_char) {
+    #[cfg(not(target_arch = "wasm32"))]
+    if !path_and_query.is_null() {
+        let pq = unsafe { opt_cstr(path_and_query) };
+        uipod_net::proxy::proxy_set_path(&pq);
+    }
+    #[cfg(target_arch = "wasm32")]
+    let _ = path_and_query;
+}
+
+#[no_mangle]
+pub extern "C" fn tp_jellyfin_proxy_stop() {
+    #[cfg(not(target_arch = "wasm32"))]
+    uipod_net::proxy::proxy_stop();
 }
 
 #[cfg(test)]

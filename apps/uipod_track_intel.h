@@ -7,7 +7,7 @@
 #include <stdbool.h>
 #include <stdint.h>
 #include "metadata.h"
-#include "uipod_rs_plugins.h"
+#include "uipod_rs_track_intel.h"
 
 void     uipod_track_intel_init(void);
 void     uipod_track_intel_on_track_change(const struct mp3entry *id3);

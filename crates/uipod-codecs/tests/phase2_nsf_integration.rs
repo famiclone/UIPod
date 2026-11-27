@@ -1,5 +1,5 @@
 use std::ffi::{CStr, CString};
-use std::os::raw::{c_char, c_int, c_void};
+use std::os::raw::{c_char, c_int};
 use std::ptr;
 
 use uipod_codecs::nsf_bridge::{
@@ -12,69 +12,13 @@ use uipod_codecs::{
     UipodRsTrackMeta, get_nsf_active_chip_flags, get_nsf_apu_telemetry, get_nsf_channel_mute_mask,
     reset_nsf_runtime_session, set_nsf_channel_mute_mask, uipod_rs_codec_close,
     uipod_rs_codec_elapsed_ms, uipod_rs_codec_open, uipod_rs_codec_render_s16,
-    uipod_rs_codec_seek_ms,
+    uipod_rs_codec_seek_step_ms,
 };
+use uipod_core::playlists::{
+    M3uEntry, parse_m3u8, rewrite_m3u8_paths, serialize_m3u8, write_m3u8_atomic,
+};
+use uipod_library::{CAT_MUSIC, ConfiguredRoot, LibraryCoordinator, LibraryIndex};
 use uipod_nsf::{ChipFlags, SubtrackUri, TrackKind};
-
-// Minimal FFI bindings to system libsqlite3 for end-to-end SQLite v4 -> v5 migration & query testing
-#[repr(C)]
-struct Sqlite3(c_void);
-#[repr(C)]
-struct Sqlite3Stmt(c_void);
-
-const SQLITE_OK: c_int = 0;
-const SQLITE_ROW: c_int = 100;
-const SQLITE_DONE: c_int = 101;
-const SQLITE_TRANSIENT: isize = -1;
-
-#[link(name = "sqlite3")]
-unsafe extern "C" {
-    fn sqlite3_open(filename: *const c_char, pp_db: *mut *mut Sqlite3) -> c_int;
-    fn sqlite3_close(db: *mut Sqlite3) -> c_int;
-    fn sqlite3_exec(
-        db: *mut Sqlite3,
-        sql: *const c_char,
-        callback: Option<unsafe extern "C" fn(*mut c_void, c_int, *mut *mut c_char, *mut *mut c_char) -> c_int>,
-        arg: *mut c_void,
-        errmsg: *mut *mut c_char,
-    ) -> c_int;
-    fn sqlite3_prepare_v2(
-        db: *mut Sqlite3,
-        z_sql: *const c_char,
-        n_byte: c_int,
-        pp_stmt: *mut *mut Sqlite3Stmt,
-        pz_tail: *mut *const c_char,
-    ) -> c_int;
-    fn sqlite3_bind_int(stmt: *mut Sqlite3Stmt, idx: c_int, val: c_int) -> c_int;
-    fn sqlite3_bind_null(stmt: *mut Sqlite3Stmt, idx: c_int) -> c_int;
-    fn sqlite3_bind_text(
-        stmt: *mut Sqlite3Stmt,
-        idx: c_int,
-        val: *const c_char,
-        n: c_int,
-        destructor: isize,
-    ) -> c_int;
-    fn sqlite3_step(stmt: *mut Sqlite3Stmt) -> c_int;
-    fn sqlite3_reset(stmt: *mut Sqlite3Stmt) -> c_int;
-    fn sqlite3_finalize(stmt: *mut Sqlite3Stmt) -> c_int;
-    fn sqlite3_column_int(stmt: *mut Sqlite3Stmt, i_col: c_int) -> c_int;
-    fn sqlite3_column_text(stmt: *mut Sqlite3Stmt, i_col: c_int) -> *const u8;
-}
-
-unsafe fn sql_exec(db: *mut Sqlite3, sql: &str) -> Result<(), String> {
-    let c_sql = CString::new(sql).unwrap();
-    let mut err: *mut c_char = ptr::null_mut();
-    let rc = unsafe { sqlite3_exec(db, c_sql.as_ptr(), None, ptr::null_mut(), &mut err) };
-    if rc != SQLITE_OK {
-        let msg = if !err.is_null() {
-            unsafe { CStr::from_ptr(err) }.to_string_lossy().into_owned()
-        } else {
-            format!("sqlite rc={rc}")
-        };
-        return Err(msg);
-    }
-    Ok(())
-}
 
 /// Builds a valid multi-subtrack 6502 NSF ROM containing:
 /// - Subtracks `0` & `1`: continuous arpeggiating Pulse 1 + Triangle music (`TrackKind::Music`)
@@ -184,15 +128,26 @@ fn build_minimal_midi() -> Vec<u8> {
 }
 
 #[test]
-fn sqlite_migration_batch_scanner_true_shuffle_cascade_and_m3u8_roundtrip() {
+fn pure_rust_library_scanner_true_shuffle_cascade_and_m3u8_roundtrip() {
     let tmp_dir = std::env::temp_dir().join(format!("uipod_phase2_test_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&tmp_dir);
-    std::fs::create_dir_all(&tmp_dir).unwrap();
+    let music_dir = tmp_dir.join("Music");
+    let db_dir = tmp_dir.join("userdata");
+    std::fs::create_dir_all(&music_dir).unwrap();
+    std::fs::create_dir_all(&db_dir).unwrap();
 
-    let castlevania_path = tmp_dir.join("Castlevania.nsf");
-    let megaman_path = tmp_dir.join("MegaMan2.nsf");
-    let contra_path = tmp_dir.join("Contra.nsf");
+    // Seed stale legacy SQLite artifacts to verify automatic removal on pure-Rust index open/save
+    let stale_db = db_dir.join("library.db");
+    let stale_wal = db_dir.join("library.db-wal");
+    std::fs::write(&stale_db, b"SQLite format 3\0").unwrap();
+    std::fs::write(&stale_wal, b"stale-wal").unwrap();
 
+    let prelude_path = music_dir.join("Prelude.mid");
+    let castlevania_path = music_dir.join("Castlevania.nsf");
+    let megaman_path = music_dir.join("MegaMan2.nsf");
+    let contra_path = music_dir.join("Contra.nsf");
+
+    std::fs::write(&prelude_path, build_minimal_midi()).unwrap();
     std::fs::write(
         &castlevania_path,
         build_synthetic_nsf("Castlevania", "Kinuyo Yamashita", "1986 Konami", ChipFlags::VRC6),
@@ -209,84 +164,9 @@ fn sqlite_migration_batch_scanner_true_shuffle_cascade_and_m3u8_roundtrip() {
     )
     .unwrap();
 
+    // 1. Verify C-ABI container scanner yields 3 subtracks (2 Music + 1 Sfx) per synthetic NSF
     unsafe {
-        let mut db: *mut Sqlite3 = ptr::null_mut();
-        let mem = CString::new(":memory:").unwrap();
-        assert_eq!(sqlite3_open(mem.as_ptr(), &mut db), SQLITE_OK);
-
-        // 1. Seed legacy v4 schema with a standard FLAC track and an unexpanded legacy .nsf row
-        sql_exec(
-            db,
-            "CREATE TABLE roots(id INTEGER PRIMARY KEY, path TEXT NOT NULL UNIQUE, category INTEGER NOT NULL);
-             CREATE TABLE dirs(path TEXT PRIMARY KEY, parent TEXT, root_id INTEGER NOT NULL, mtime INTEGER NOT NULL);
-             CREATE TABLE tracks(
-               id INTEGER PRIMARY KEY, path TEXT NOT NULL UNIQUE, dir TEXT NOT NULL,
-               root_id INTEGER NOT NULL, category INTEGER NOT NULL, mtime INTEGER NOT NULL, size INTEGER NOT NULL,
-               title TEXT, artist TEXT, albumartist TEXT, album TEXT, genre TEXT,
-               composer TEXT, grouping TEXT, year INTEGER, tracknum INTEGER, discnum INTEGER,
-               duration_ms INTEGER, codectype INTEGER, bitrate INTEGER, frequency INTEGER,
-               browse_artist TEXT, sort_artist TEXT);
-             INSERT INTO roots(id, path, category) VALUES(1, '/Music', 0);
-             INSERT INTO dirs(path, parent, root_id, mtime) VALUES('/Music', NULL, 1, 1700000000);
-             INSERT INTO tracks(path, dir, root_id, category, mtime, size, title, artist, album, duration_ms)
-               VALUES('/Music/Prelude.flac', '/Music', 1, 0, 1700000000, 123456, 'Prelude', 'Artist', 'Album', 180000);
-             INSERT INTO tracks(path, dir, root_id, category, mtime, size, title, artist, album, duration_ms)
-               VALUES('/Music/Castlevania.nsf', '/Music', 1, 0, 1700000000, 1024, 'Castlevania', 'Konami', 'Castlevania', 120000);",
-        )
-        .unwrap();
-
-        // 2. Apply v4 -> v5 migration (`apps/uipod_library.c:db_migrate`)
-        sql_exec(
-            db,
-            "ALTER TABLE tracks ADD COLUMN source INTEGER NOT NULL DEFAULT 0;
-             ALTER TABLE tracks ADD COLUMN file_path TEXT NOT NULL DEFAULT '';
-             ALTER TABLE tracks ADD COLUMN subtrack_index INTEGER NULL;
-             ALTER TABLE tracks ADD COLUMN track_kind INTEGER NOT NULL DEFAULT 0;
-             ALTER TABLE tracks ADD COLUMN chip_flags INTEGER NOT NULL DEFAULT 0;
-             ALTER TABLE tracks ADD COLUMN loop_point_ms INTEGER NULL;
-             UPDATE tracks SET file_path = path WHERE file_path = '' OR file_path IS NULL;
-             UPDATE dirs SET mtime = 0 WHERE path IN (
-               SELECT DISTINCT dir FROM tracks
-               WHERE subtrack_index IS NULL AND (lower(path) LIKE '%.nsf' OR lower(path) LIKE '%.nsfe'));
-             DELETE FROM tracks WHERE subtrack_index IS NULL
-               AND (lower(path) LIKE '%.nsf' OR lower(path) LIKE '%.nsfe');
-             CREATE UNIQUE INDEX idx_tracks_src_file_sub
-               ON tracks(source, file_path, COALESCE(subtrack_index, -1));
-             CREATE INDEX idx_tracks_file_path ON tracks(file_path);
-             CREATE INDEX idx_tracks_kind ON tracks(category, track_kind);",
-        )
-        .unwrap();
-
-        // Verify standard FLAC row survived migration with `file_path == path` and `subtrack_index IS NULL`
-        let mut chk: *mut Sqlite3Stmt = ptr::null_mut();
-        let chk_sql = CString::new(
-            "SELECT file_path, COALESCE(subtrack_index, -1), track_kind FROM tracks WHERE path='/Music/Prelude.flac';",
-        )
-        .unwrap();
-        assert_eq!(sqlite3_prepare_v2(db, chk_sql.as_ptr(), -1, &mut chk, ptr::null_mut()), SQLITE_OK);
-        assert_eq!(sqlite3_step(chk), SQLITE_ROW);
-        let fp = CStr::from_ptr(sqlite3_column_text(chk, 0) as *const c_char).to_string_lossy();
-        assert_eq!(fp, "/Music/Prelude.flac");
-        assert_eq!(sqlite3_column_int(chk, 1), -1);
-        assert_eq!(sqlite3_column_int(chk, 2), 0);
-        sqlite3_finalize(chk);
-
-        // 3. Batch-scan all 3 `.nsf` containers via `uipod_rs_nsf_scan_container` in one transaction
-        sql_exec(db, "BEGIN;").unwrap();
-        let ins_sql = CString::new(
-            "INSERT INTO tracks(path, dir, root_id, category, mtime, size, title, artist, album,
-                                tracknum, duration_ms, source, file_path, subtrack_index, track_kind, chip_flags, loop_point_ms)
-             VALUES(?1, '/Music', 1, 0, 1700000100, 640, ?2, ?3, ?4, ?5, ?6, 0, ?7, ?8, ?9, ?10, ?11);",
-        )
-        .unwrap();
-        let mut ins: *mut Sqlite3Stmt = ptr::null_mut();
-        assert_eq!(sqlite3_prepare_v2(db, ins_sql.as_ptr(), -1, &mut ins, ptr::null_mut()), SQLITE_OK);
-
-        for (real_path, logical_file) in [
-            (&castlevania_path, "/Music/Castlevania.nsf"),
-            (&megaman_path, "/Music/MegaMan2.nsf"),
-            (&contra_path, "/Music/Contra.nsf"),
-        ] {
+        for real_path in [&castlevania_path, &megaman_path, &contra_path] {
             let c_real = CString::new(real_path.to_str().unwrap()).unwrap();
             let mut hdr = UipodRsNsfContainerHeader {
                 game_title: [0; 256],
@@ -317,132 +197,126 @@ fn sqlite_migration_batch_scanner_true_shuffle_cascade_and_m3u8_roundtrip() {
                 subs.len(),
             );
             assert_eq!(count, 3, "Each synthetic NSF must yield 3 subtracks");
-
-            // Verify 2 Music + 1 Sfx classification
             assert_eq!(subs[0].track_kind, TrackKind::Music as u8);
             assert_eq!(subs[1].track_kind, TrackKind::Music as u8);
             assert_eq!(subs[2].track_kind, TrackKind::Sfx as u8);
-
-            let c_artist = CStr::from_ptr(hdr.artist.as_ptr().cast::<c_char>());
-            let c_album = CStr::from_ptr(hdr.game_title.as_ptr().cast::<c_char>());
-            let c_logical = CString::new(logical_file).unwrap();
-
-            for sub in subs.iter().take(count) {
-                let uri = CString::new(format!("{logical_file}#{}", sub.subtrack_index)).unwrap();
-                sqlite3_bind_text(ins, 1, uri.as_ptr(), -1, SQLITE_TRANSIENT);
-                sqlite3_bind_text(
-                    ins,
-                    2,
-                    sub.title.as_ptr().cast::<c_char>(),
-                    -1,
-                    SQLITE_TRANSIENT,
-                );
-                sqlite3_bind_text(ins, 3, c_artist.as_ptr(), -1, SQLITE_TRANSIENT);
-                sqlite3_bind_text(ins, 4, c_album.as_ptr(), -1, SQLITE_TRANSIENT);
-                sqlite3_bind_int(ins, 5, (sub.subtrack_index as c_int) + 1);
-                sqlite3_bind_int(ins, 6, sub.duration_ms as c_int);
-                sqlite3_bind_text(ins, 7, c_logical.as_ptr(), -1, SQLITE_TRANSIENT);
-                sqlite3_bind_int(ins, 8, sub.subtrack_index as c_int);
-                sqlite3_bind_int(ins, 9, sub.track_kind as c_int);
-                sqlite3_bind_int(ins, 10, sub.chip_flags as c_int);
-                if sub.loop_point_ms >= 0 {
-                    sqlite3_bind_int(ins, 11, sub.loop_point_ms);
-                } else {
-                    sqlite3_bind_null(ins, 11);
-                }
-                assert_eq!(sqlite3_step(ins), SQLITE_DONE);
-                sqlite3_reset(ins);
-            }
         }
-        sqlite3_finalize(ins);
-        sql_exec(db, "COMMIT;").unwrap();
+    }
 
-        // 4. Verify uniqueness index rejects duplicate `(source, file_path, subtrack_index)`
-        let dup_res = sql_exec(
-            db,
-            "INSERT INTO tracks(path, dir, root_id, category, mtime, size, source, file_path, subtrack_index)
-             VALUES('/Music/Castlevania_dup_uri', '/Music', 1, 0, 1, 1, 0, '/Music/Castlevania.nsf', 1);",
-        );
-        assert!(dup_res.is_err(), "idx_tracks_src_file_sub must reject duplicate subtrack_index");
+    // 2. Scan media directory via pure-Rust `uipod-library` coordinator
+    let index_file = db_dir.join("library_v1.uipod");
+    let coord = LibraryCoordinator::new();
+    coord.open(index_file.clone());
+    assert!(!stale_db.exists(), "Legacy library.db must be cleaned up");
+    assert!(!stale_wal.exists(), "Legacy library.db-wal must be cleaned up");
 
-        // 5. Verify True Subtrack Shuffle (`WHERE COALESCE(track_kind, 0) = 0`) across all files:
-        //    1 FLAC + (3 NSF files * 2 Music subtracks) = 7 Music tracks, and ZERO SFX (`#2`) leakage!
-        let shuf_sql = CString::new(
-            "SELECT path, track_kind FROM tracks WHERE COALESCE(track_kind, 0) = 0 ORDER BY RANDOM();",
-        )
-        .unwrap();
-        let mut shuf: *mut Sqlite3Stmt = ptr::null_mut();
-        assert_eq!(sqlite3_prepare_v2(db, shuf_sql.as_ptr(), -1, &mut shuf, ptr::null_mut()), SQLITE_OK);
-        let mut shuffled_paths = Vec::new();
-        while sqlite3_step(shuf) == SQLITE_ROW {
-            let p = CStr::from_ptr(sqlite3_column_text(shuf, 0) as *const c_char)
-                .to_string_lossy()
-                .into_owned();
-            let kind = sqlite3_column_int(shuf, 1);
-            assert_eq!(kind, 0, "SFX subtrack leaked into Shuffle: {p}");
-            assert!(!p.ends_with("#2"), "SFX subtrack #2 leaked into Shuffle: {p}");
-            shuffled_paths.push(p);
-        }
-        sqlite3_finalize(shuf);
-        assert_eq!(shuffled_paths.len(), 7);
-        assert!(shuffled_paths.iter().any(|p| p == "/Music/Castlevania.nsf#0"));
-        assert!(shuffled_paths.iter().any(|p| p == "/Music/Castlevania.nsf#1"));
-        assert!(shuffled_paths.iter().any(|p| p == "/Music/MegaMan2.nsf#0"));
-        assert!(shuffled_paths.iter().any(|p| p == "/Music/MegaMan2.nsf#1"));
-        assert!(shuffled_paths.iter().any(|p| p == "/Music/Contra.nsf#0"));
-        assert!(shuffled_paths.iter().any(|p| p == "/Music/Contra.nsf#1"));
+    let touched = coord.scan_blocking(
+        &[ConfiguredRoot {
+            path: music_dir.to_string_lossy().into_owned(),
+            category: CAT_MUSIC,
+        }],
+        true,
+    );
+    assert!(touched >= 4);
 
-        // 6. Verify File Manager rename cascade (`Contra.nsf` -> `Probotector.nsf`) & delete cascade
-        sql_exec(
-            db,
-            "UPDATE tracks SET
-               path = CASE WHEN subtrack_index IS NOT NULL
-                      THEN ('/Music/Probotector.nsf#' || subtrack_index)
-                      ELSE '/Music/Probotector.nsf' END,
-               file_path = '/Music/Probotector.nsf'
-             WHERE file_path = '/Music/Contra.nsf';",
-        )
-        .unwrap();
+    // Reload from persisted `library_v1.uipod` to verify CRC32 + binary serialization round-trip
+    let persisted = LibraryIndex::load_from_file(&index_file).expect("library_v1.uipod must load cleanly");
+    // 1 MIDI + (3 NSF * 3 subtracks) = 10 total records; 1 MIDI + (3 NSF * 2 Music) = 7 playable Music tracks
+    assert_eq!(persisted.tracks.len(), 10);
+    assert_eq!(persisted.music_count(), 7);
 
-        let mut ren_st: *mut Sqlite3Stmt = ptr::null_mut();
-        let ren_sql = CString::new(
-            "SELECT COUNT(*) FROM tracks WHERE path IN ('/Music/Probotector.nsf#0', '/Music/Probotector.nsf#1', '/Music/Probotector.nsf#2');",
-        )
-        .unwrap();
-        assert_eq!(sqlite3_prepare_v2(db, ren_sql.as_ptr(), -1, &mut ren_st, ptr::null_mut()), SQLITE_OK);
-        assert_eq!(sqlite3_step(ren_st), SQLITE_ROW);
-        assert_eq!(sqlite3_column_int(ren_st, 0), 3);
-        sqlite3_finalize(ren_st);
+    let prelude_str = prelude_path.to_string_lossy();
+    let prelude_rows = persisted.tracks_for_file(&prelude_str);
+    assert_eq!(prelude_rows.len(), 1, "Standard Prelude.mid row must be indexed");
+    assert_eq!(prelude_rows[0].file_path(&persisted.arena), prelude_str.as_ref());
+    assert_eq!(prelude_rows[0].subtrack_index, -1);
+    assert_eq!(prelude_rows[0].track_kind, TrackKind::Music as u8);
 
-        sql_exec(db, "DELETE FROM tracks WHERE file_path = '/Music/Probotector.nsf';").unwrap();
+    let cv_str = castlevania_path.to_string_lossy();
+    assert_eq!(persisted.tracks_for_file(&cv_str).len(), 3);
+    assert_eq!(persisted.nsf_music_count(&cv_str), Some(2));
 
-        // 7. Verify `.m3u8` round-trip serialization + parsing + metadata lookup of `/Music/Castlevania.nsf#1`
-        let m3u8_path = tmp_dir.join("VampireHunters.m3u8");
-        let m3u8_body = "#EXTM3U\n#EXTINF:124,Kinuyo Yamashita - Castlevania - Track 02\n/Music/Castlevania.nsf#1\n/Music/MegaMan2.nsf#0\n";
-        std::fs::write(&m3u8_path, m3u8_body).unwrap();
+    // 3. Verify True Subtrack Shuffle (`sample_random_music` & `folder_music_paths`) excludes SFX `#2`
+    let sampled = persisted.sample_random_music(64, 0xCAFE_BABE);
+    assert_eq!(sampled.len(), 7);
+    let mut shuffled_paths = Vec::new();
+    for midx in sampled {
+        let (p, _artist, _title, _dur) = persisted.music_at(midx).unwrap();
+        assert!(!p.ends_with("#2"), "SFX subtrack #2 leaked into Shuffle: {p}");
+        shuffled_paths.push(p.to_string());
+    }
+    let mm_str = megaman_path.to_string_lossy();
+    let co_str = contra_path.to_string_lossy();
+    assert!(shuffled_paths.iter().any(|p| p == &format!("{cv_str}#0")));
+    assert!(shuffled_paths.iter().any(|p| p == &format!("{cv_str}#1")));
+    assert!(shuffled_paths.iter().any(|p| p == &format!("{mm_str}#0")));
+    assert!(shuffled_paths.iter().any(|p| p == &format!("{mm_str}#1")));
+    assert!(shuffled_paths.iter().any(|p| p == &format!("{co_str}#0")));
+    assert!(shuffled_paths.iter().any(|p| p == &format!("{co_str}#1")));
 
-        let read_back = std::fs::read_to_string(&m3u8_path).unwrap();
-        let parsed_entries: Vec<&str> = read_back
-            .lines()
-            .map(str::trim)
-            .filter(|l| !l.is_empty() && !l.starts_with('#'))
-            .collect();
-        assert_eq!(
-            parsed_entries,
-            vec!["/Music/Castlevania.nsf#1", "/Music/MegaMan2.nsf#0"]
-        );
+    let folder_shuffled = persisted
+        .folder_music_paths(&music_dir.to_string_lossy(), true, 64, 0x1234_5678)
+        .expect("Indexed folder query must succeed");
+    assert_eq!(folder_shuffled.len(), 7);
+    assert!(folder_shuffled.iter().all(|p| !p.ends_with("#2")));
 
-        let uri = SubtrackUri::parse(parsed_entries[0]);
-        assert_eq!(uri.file_path, "/Music/Castlevania.nsf");
-        assert_eq!(uri.subtrack_index, Some(1));
-        assert_eq!(
-            uipod_nsf::format_subtrack_uri(uri.file_path, uri.subtrack_index.unwrap()),
-            "/Music/Castlevania.nsf#1"
-        );
+    // 4. Verify File Manager rename cascade (`Contra.nsf` -> `Probotector.nsf`) & delete cascade
+    let probotector_path = music_dir.join("Probotector.nsf");
+    let pr_str = probotector_path.to_string_lossy();
+    coord.mutate_in_place(|idx| idx.with_path_renamed(&co_str, &pr_str, false));
+    {
+        let snap = coord.snapshot();
+        assert!(snap.tracks_for_file(&co_str).is_empty());
+        let pr_tracks = snap.tracks_for_file(&pr_str);
+        assert_eq!(pr_tracks.len(), 3);
+        assert_eq!(snap.arena.get(pr_tracks[0].uri_path), format!("{pr_str}#0"));
+        assert_eq!(snap.arena.get(pr_tracks[1].uri_path), format!("{pr_str}#1"));
+        assert_eq!(snap.arena.get(pr_tracks[2].uri_path), format!("{pr_str}#2"));
+    }
+    coord.mutate_in_place(|idx| idx.with_path_deleted(&pr_str, false));
+    {
+        let snap = coord.snapshot();
+        assert_eq!(snap.tracks.len(), 7);
+        assert_eq!(snap.music_count(), 5);
+        assert!(snap.tracks_for_file(&pr_str).is_empty());
+    }
 
-        // Resolve subtrack metadata directly from container bytes + `/Music/Castlevania.nsf#1` URI
+    // 5. Verify `.m3u8` round-trip serialization + path rewrite + metadata lookup via `uipod-core`
+    let m3u8_path = tmp_dir.join("VampireHunters.m3u8");
+    let entries = vec![
+        M3uEntry::with_extinf(
+            "/Music/Castlevania.nsf#1",
+            124,
+            "Kinuyo Yamashita - Castlevania - Track 02",
+        ),
+        M3uEntry::new("/Music/Contra.nsf#0"),
+    ];
+    write_m3u8_atomic(&m3u8_path, &serialize_m3u8(&entries)).unwrap();
+    let read_back = std::fs::read_to_string(&m3u8_path).unwrap();
+    let parsed = parse_m3u8(&read_back);
+    assert_eq!(parsed.len(), 2);
+    assert_eq!(parsed[0].uri, "/Music/Castlevania.nsf#1");
+    assert_eq!(parsed[1].uri, "/Music/Contra.nsf#0");
+
+    let rewritten = rewrite_m3u8_paths(&read_back, |line| {
+        line.strip_prefix("/Music/Contra.nsf")
+            .map(|rest| format!("/Music/Probotector.nsf{rest}"))
+    });
+    let reparsed = parse_m3u8(&serialize_m3u8(&parse_m3u8(&rewritten)));
+    assert_eq!(reparsed[1].uri, "/Music/Probotector.nsf#0");
+
+    let uri = SubtrackUri::parse(&parsed[0].uri);
+    assert_eq!(uri.file_path, "/Music/Castlevania.nsf");
+    assert_eq!(uri.subtrack_index, Some(1));
+    assert_eq!(
+        uipod_nsf::format_subtrack_uri(uri.file_path, uri.subtrack_index.unwrap()),
+        "/Music/Castlevania.nsf#1"
+    );
+
+    // Resolve subtrack metadata directly from container bytes + `/Music/Castlevania.nsf#1` URI
+    unsafe {
         let cv_bytes = std::fs::read(&castlevania_path).unwrap();
-        let c_uri = CString::new(parsed_entries[0]).unwrap();
+        let c_uri = CString::new(parsed[0].uri.as_str()).unwrap();
         let mut meta = UipodRsTrackMeta {
             title: [0; 256],
             artist: [0; 256],
@@ -470,8 +344,6 @@ fn sqlite_migration_batch_scanner_true_shuffle_cascade_and_m3u8_roundtrip() {
             CStr::from_ptr(meta.comment.as_ptr().cast::<c_char>()).to_string_lossy(),
             "VRC6"
         );
-
-        sqlite3_close(db);
     }
 
     let _ = std::fs::remove_dir_all(&tmp_dir);
@@ -534,7 +406,7 @@ fn nsf_channel_mute_mask_live_audio_same_container_persistence_and_reset_hygiene
         assert_eq!(tel.channel_count, 8);
 
         // Verify in-track seek (`L2`/`R2`) and `endless_loop` runtime toggle
-        assert_eq!(uipod_rs_codec_seek_ms(3_000), 0);
+        assert_eq!(uipod_rs_codec_seek_step_ms(3_000, u32::MAX), 1);
         assert!(uipod_rs_codec_elapsed_ms() >= 2_980);
 
         assert_eq!(uipod_rs_nsf_get_endless_loop(), 0);
@@ -542,7 +414,7 @@ fn nsf_channel_mute_mask_live_audio_same_container_persistence_and_reset_hygiene
         assert_eq!(uipod_rs_nsf_get_endless_loop(), 1);
         // Sync live `endless_loop` into active engine and verify `Seek +15s` past 2-loop boundary
         let _ = uipod_rs_codec_render_s16(pcm.as_mut_ptr(), 64, 0);
-        assert_eq!(uipod_rs_codec_seek_ms(15_000), 0);
+        assert_eq!(uipod_rs_codec_seek_step_ms(15_000, u32::MAX), 1);
         assert!(uipod_rs_codec_elapsed_ms() >= 14_980);
         uipod_rs_nsf_set_endless_loop(0);
 

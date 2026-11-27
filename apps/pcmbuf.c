@@ -34,7 +34,7 @@
 /* Define LOGF_ENABLE to enable logf output in this file */
 /*#define LOGF_ENABLE*/
 #include "logf.h"
-#include "settings.h"
+#include "uipod_legacy_audio_bridge.h"
 #include "audio.h"
 #include "uipod_dj.h"
 

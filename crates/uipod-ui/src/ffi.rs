@@ -266,14 +266,6 @@ pub extern "C" fn uipod_rs_ui_is_ready() -> bool {
     SYNC_ENGINE.lock().map(|g| g.is_some()).unwrap_or(false)
 }
 
-/// Releases GPU resources owned by the Rust UI engine.
-#[no_mangle]
-pub extern "C" fn uipod_rs_ui_shutdown() {
-    if let Ok(mut guard) = SYNC_ENGINE.lock() {
-        *guard = None;
-    }
-}
-
 /// Renders only the top `Header` band (`1024 x 120`) into `fb_bgr` (`{b, g, r}`).
 #[no_mangle]
 pub unsafe extern "C" fn uipod_rs_ui_render_header(
@@ -323,258 +315,6 @@ pub unsafe extern "C" fn uipod_rs_ui_render_header(
         &hs,
         fb_slice,
     );
-    true
-}
-
-/// Renders a full `1024 x 768` list/menu screen into `fb_bgr` (`{b, g, r}`).
-#[no_mangle]
-pub unsafe extern "C" fn uipod_rs_ui_render_list(
-    screen: *const UIPodRsListScreen,
-    fb_bgr: *mut u8,
-) -> bool {
-    if screen.is_null() || fb_bgr.is_null() {
-        return false;
-    }
-    let mut guard = match SYNC_ENGINE.lock() {
-        Ok(g) => g,
-        Err(_) => return false,
-    };
-    let Some(wrap) = guard.as_mut() else {
-        return false;
-    };
-
-    let sc = &*screen;
-    let title = cstr_lossy(sc.header.title);
-    let legend = cstr_lossy(sc.header.legend);
-
-    let raw_rows = if sc.rows.is_null() || sc.row_count == 0 {
-        &[]
-    } else {
-        std::slice::from_raw_parts(sc.rows, sc.row_count)
-    };
-
-    let labels: Vec<Cow<str>> = raw_rows.iter().map(|r| cstr_lossy(r.label)).collect();
-    let rvals: Vec<Cow<str>> = raw_rows.iter().map(|r| cstr_lossy(r.right_value)).collect();
-    let ftags: Vec<Cow<str>> = raw_rows.iter().map(|r| cstr_lossy(r.file_tag)).collect();
-
-    let mut rows = Vec::with_capacity(raw_rows.len());
-    for i in 0..raw_rows.len() {
-        let r = &raw_rows[i];
-        let right = match r.right_kind {
-            1 => RightAccessory::Chevron,
-            2 => RightAccessory::Toggle(false),
-            3 => RightAccessory::Toggle(true),
-            4 => RightAccessory::CycleValue(&rvals[i]),
-            5 => RightAccessory::Value(&rvals[i]),
-            6 => RightAccessory::ValueChevron(&rvals[i]),
-            _ => RightAccessory::None,
-        };
-        rows.push(ListRow {
-            label: &labels[i],
-            selected: r.selected,
-            file_icon: FileIconKind::from_tag(&ftags[i]),
-            right,
-        });
-    }
-
-    let state = ListScreenState {
-        theme: ThemeColors {
-            bg_rgb: sc.bg_rgb,
-            fg_rgb: sc.fg_rgb,
-            fg1_rgb: sc.fg1_rgb,
-            fg2_rgb: sc.fg2_rgb,
-        },
-        header: HeaderState {
-            title: &title,
-            legend: &legend,
-            play_mode: decode_play_mode(sc.header.play_mode),
-            battery_percent: sc.header.battery_percent,
-            is_charging: sc.header.is_charging,
-            is_hold: sc.header.is_hold,
-            is_fx: decode_is_fx(sc.header.source_icon),
-            is_downloading: sc.header.is_downloading,
-            download_done: sc.header.download_done,
-            download_total: sc.header.download_total,
-            source_icon: decode_source_icon(sc.header.source_icon),
-        },
-        rows,
-        total_items: sc.total_items,
-        start_item: sc.start_item,
-        visible_items: sc.visible_items,
-    };
-
-    let fb_slice = std::slice::from_raw_parts_mut(fb_bgr, WIDTH * HEIGHT * 3);
-    wrap.0.render_list_into_bgr(&state, fb_slice);
-    true
-}
-
-/// Renders the full `1024 x 768` `Now Playing` screen into `fb_bgr` (`{b, g, r}`).
-#[no_mangle]
-pub unsafe extern "C" fn uipod_rs_ui_render_now_playing(
-    np: *const UIPodRsNowPlaying,
-    fb_bgr: *mut u8,
-) -> bool {
-    if np.is_null() || fb_bgr.is_null() {
-        return false;
-    }
-    let mut guard = match SYNC_ENGINE.lock() {
-        Ok(g) => g,
-        Err(_) => return false,
-    };
-    let Some(wrap) = guard.as_mut() else {
-        return false;
-    };
-
-    let n = &*np;
-    let h_title = cstr_lossy(n.header.title);
-    let h_legend = cstr_lossy(n.header.legend);
-    let track_pos = cstr_lossy(n.track_pos_label);
-    let title = cstr_lossy(n.title);
-    let artist = cstr_lossy(n.artist);
-    let album = cstr_lossy(n.album);
-    let codec = cstr_lossy(n.codec_label);
-    let bitdepth = cstr_lossy(n.bitdepth_label);
-    let samplerate = cstr_lossy(n.samplerate_label);
-    let elapsed = cstr_lossy(n.elapsed_label);
-    let remaining = cstr_lossy(n.remaining_label);
-    let center_status = cstr_lossy(n.center_status_label);
-    let nsf_badge = cstr_lossy(n.nsf_chip_badge);
-    let dj_status = cstr_lossy(n.dj_status_label);
-
-    let raw_pills = if n.nsf_channels.is_null() || n.nsf_channel_count == 0 {
-        &[]
-    } else {
-        std::slice::from_raw_parts(n.nsf_channels, n.nsf_channel_count.min(8))
-    };
-    let pill_codes: Vec<Cow<str>> = raw_pills.iter().map(|p| cstr_lossy(p.short_code)).collect();
-    let pills: Vec<NsfApuPill> = raw_pills
-        .iter()
-        .enumerate()
-        .map(|(i, p)| NsfApuPill {
-            short_code: &pill_codes[i],
-            active: p.active,
-            muted: p.muted,
-            volume: p.volume,
-        })
-        .collect();
-
-    let art_slice = if n.art_rgb24.is_null() {
-        None
-    } else {
-        Some(std::slice::from_raw_parts(n.art_rgb24, 256 * 256 * 3))
-    };
-
-    let state = NowPlayingState {
-        theme: ThemeColors {
-            bg_rgb: n.bg_rgb,
-            fg_rgb: n.fg_rgb,
-            fg1_rgb: n.fg1_rgb,
-            fg2_rgb: n.fg2_rgb,
-        },
-        header: HeaderState {
-            title: &h_title,
-            legend: &h_legend,
-            play_mode: decode_play_mode(n.header.play_mode),
-            battery_percent: n.header.battery_percent,
-            is_charging: n.header.is_charging,
-            is_hold: n.header.is_hold,
-            is_fx: decode_is_fx(n.header.source_icon),
-            is_downloading: n.header.is_downloading,
-            download_done: n.header.download_done,
-            download_total: n.header.download_total,
-            source_icon: decode_source_icon(n.header.source_icon),
-        },
-        track_pos_label: &track_pos,
-        eq_enabled: n.eq_enabled,
-        title: &title,
-        artist: &artist,
-        album: &album,
-        codec_label: &codec,
-        bitdepth_label: &bitdepth,
-        samplerate_label: &samplerate,
-        progress: n.progress,
-        elapsed_label: &elapsed,
-        remaining_label: &remaining,
-        center_status_label: &center_status,
-        art_rgb24: art_slice,
-        mono_album_art: n.mono_album_art,
-        alt_layout: n.alt_layout,
-        is_nsf: n.is_nsf,
-        nsf_chip_badge: &nsf_badge,
-        nsf_loop_progress: (n.nsf_loop_progress >= 0.0 && n.nsf_loop_progress <= 1.0)
-            .then_some(n.nsf_loop_progress),
-        nsf_endless_loop: n.nsf_endless_loop,
-        nsf_channels: &pills,
-        dj_status_label: &dj_status,
-        dj_progress: n.dj_progress,
-        dj_bass_swap_flash: n.dj_bass_swap_flash,
-    };
-
-    let fb_slice = std::slice::from_raw_parts_mut(fb_bgr, WIDTH * HEIGHT * 3);
-    wrap.0.render_now_playing_into_bgr(&state, fb_slice);
-    true
-}
-
-/// Renders the full `1024 x 768` QWERTY keyboard screen into `fb_bgr` (`{b, g, r}`).
-#[no_mangle]
-pub unsafe extern "C" fn uipod_rs_ui_render_keyboard(
-    kbd: *const UIPodRsKeyboard,
-    fb_bgr: *mut u8,
-) -> bool {
-    if kbd.is_null() || fb_bgr.is_null() {
-        return false;
-    }
-    let mut guard = match SYNC_ENGINE.lock() {
-        Ok(g) => g,
-        Err(_) => return false,
-    };
-    let Some(wrap) = guard.as_mut() else {
-        return false;
-    };
-
-    let k = &*kbd;
-    let text = cstr_lossy(k.text);
-    let total_keys: usize = k.row_counts.iter().sum();
-    let raw_keys = if k.keys.is_null() || total_keys == 0 {
-        &[]
-    } else {
-        std::slice::from_raw_parts(k.keys, total_keys)
-    };
-    let key_labels: Vec<Cow<str>> = raw_keys.iter().map(|rk| cstr_lossy(rk.label)).collect();
-
-    let mut rows: [Vec<KeyboardKey>; 5] = Default::default();
-    let mut offset = 0usize;
-    for r_idx in 0..5 {
-        let cnt = k.row_counts[r_idx];
-        let mut row_vec = Vec::with_capacity(cnt);
-        for i in 0..cnt {
-            if offset + i < raw_keys.len() {
-                let rk = &raw_keys[offset + i];
-                row_vec.push(KeyboardKey {
-                    label: &key_labels[offset + i],
-                    selected: rk.selected,
-                    is_modifier: rk.is_modifier,
-                    is_active_toggle: rk.is_active_toggle,
-                });
-            }
-        }
-        offset += cnt;
-        rows[r_idx] = row_vec;
-    }
-
-    let state = KeyboardState {
-        theme: ThemeColors {
-            bg_rgb: k.bg_rgb,
-            fg_rgb: k.fg_rgb,
-            fg1_rgb: k.fg1_rgb,
-            fg2_rgb: k.fg2_rgb,
-        },
-        text: &text,
-        rows,
-    };
-
-    let fb_slice = std::slice::from_raw_parts_mut(fb_bgr, WIDTH * HEIGHT * 3);
-    wrap.0.render_keyboard_into_bgr(&state, fb_slice);
     true
 }
 
@@ -1213,57 +953,6 @@ pub unsafe extern "C" fn uipod_rs_ui_render_keyboard_gpu(
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn uipod_rs_ui_render_graphic_eq(
-    eq: *const UIPodRsGraphicEq,
-    fb_bgr: *mut u8,
-) -> bool {
-    if eq.is_null() || fb_bgr.is_null() {
-        return false;
-    }
-    let mut guard = match SYNC_ENGINE.lock() {
-        Ok(g) => g,
-        Err(_) => return false,
-    };
-    let Some(wrap) = guard.as_mut() else {
-        return false;
-    };
-
-    let e = &*eq;
-    let h_title = cstr_lossy(e.header.title);
-    let h_legend = cstr_lossy(e.header.legend);
-    let state = GraphicEqState {
-        theme: ThemeColors {
-            bg_rgb: e.bg_rgb,
-            fg_rgb: e.fg_rgb,
-            fg1_rgb: e.fg1_rgb,
-            fg2_rgb: e.fg2_rgb,
-        },
-        header: HeaderState {
-            title: &h_title,
-            legend: &h_legend,
-            play_mode: decode_play_mode(e.header.play_mode),
-            battery_percent: e.header.battery_percent,
-            is_charging: e.header.is_charging,
-            is_hold: e.header.is_hold,
-            is_fx: decode_is_fx(e.header.source_icon),
-            is_downloading: e.header.is_downloading,
-            download_done: e.header.download_done,
-            download_total: e.header.download_total,
-            source_icon: decode_source_icon(e.header.source_icon),
-        },
-        preamp_tenths_db: e.preamp_tenths_db,
-        band_gains_tenths_db: e.band_gains_tenths_db,
-        selected_col: e.selected_col,
-        adjusting: e.adjusting,
-        bypassed: e.bypassed,
-    };
-
-    let fb_slice = std::slice::from_raw_parts_mut(fb_bgr, WIDTH * HEIGHT * 3);
-    wrap.0.render_graphic_eq_into_bgr(&state, fb_slice);
-    true
-}
-
-#[no_mangle]
 pub unsafe extern "C" fn uipod_rs_ui_render_graphic_eq_gpu(
     eq: *const UIPodRsGraphicEq,
     win_w: u32,
@@ -1311,82 +1000,6 @@ pub unsafe extern "C" fn uipod_rs_ui_render_graphic_eq_gpu(
     };
 
     wrap.0.render_graphic_eq_to_fbo_sized(&state, win_w, win_h);
-    true
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn uipod_rs_ui_render_nsf_channels(
-    ch_sc: *const UIPodRsNsfChannels,
-    fb_bgr: *mut u8,
-) -> bool {
-    if ch_sc.is_null() || fb_bgr.is_null() {
-        return false;
-    }
-    let mut guard = match SYNC_ENGINE.lock() {
-        Ok(g) => g,
-        Err(_) => return false,
-    };
-    let Some(wrap) = guard.as_mut() else {
-        return false;
-    };
-
-    let c = &*ch_sc;
-    let h_title = cstr_lossy(c.header.title);
-    let h_legend = cstr_lossy(c.header.legend);
-    let enable_all = cstr_lossy(c.enable_all_label);
-    let footer = cstr_lossy(c.footer_hint);
-
-    let raw_ch = if c.channels.is_null() || c.channel_count == 0 {
-        &[]
-    } else {
-        std::slice::from_raw_parts(c.channels, c.channel_count.min(16))
-    };
-    let codes: Vec<Cow<str>> = raw_ch.iter().map(|r| cstr_lossy(r.short_code)).collect();
-    let names: Vec<Cow<str>> = raw_ch.iter().map(|r| cstr_lossy(r.display_name)).collect();
-    let rows: Vec<NsfChannelRow> = raw_ch
-        .iter()
-        .enumerate()
-        .map(|(i, r)| NsfChannelRow {
-            short_code: &codes[i],
-            display_name: &names[i],
-            enabled: r.enabled,
-            soloed: r.soloed,
-            active: r.active,
-            volume: r.volume,
-            selected: r.selected,
-        })
-        .collect();
-
-    let state = NsfChannelsState {
-        theme: ThemeColors {
-            bg_rgb: c.bg_rgb,
-            fg_rgb: c.fg_rgb,
-            fg1_rgb: c.fg1_rgb,
-            fg2_rgb: c.fg2_rgb,
-        },
-        header: HeaderState {
-            title: &h_title,
-            legend: &h_legend,
-            play_mode: decode_play_mode(c.header.play_mode),
-            battery_percent: c.header.battery_percent,
-            is_charging: c.header.is_charging,
-            is_hold: c.header.is_hold,
-            is_fx: decode_is_fx(c.header.source_icon),
-            is_downloading: c.header.is_downloading,
-            download_done: c.header.download_done,
-            download_total: c.header.download_total,
-            source_icon: decode_source_icon(c.header.source_icon),
-        },
-        channels: &rows,
-        enable_all_label: &enable_all,
-        enable_all_selected: c.enable_all_selected,
-        footer_hint: &footer,
-        start_item: c.start_item,
-        visible_items: c.visible_items,
-    };
-
-    let fb_slice = std::slice::from_raw_parts_mut(fb_bgr, WIDTH * HEIGHT * 3);
-    wrap.0.render_nsf_channels_into_bgr(&state, fb_slice);
     true
 }
 
@@ -1729,17 +1342,12 @@ pub extern "C" fn uipod_rs_hud_needs_tick(now_ms: u64) -> bool {
 }
 
 #[no_mangle]
-pub extern "C" fn uipod_rs_hud_is_visible(now_ms: u64) -> bool {
-    if let Ok(mut guard) = SYNC_ENGINE.lock() {
-        if let Some(wrap) = guard.as_mut() {
-            return wrap.0.hud_is_visible(now_ms);
-        }
-    }
-    false
+pub extern "C" fn uipod_rs_ui_set_volume_popup_clock(now_ms: u64) {
+    uipod_rs_hud_set_clock(now_ms);
 }
 
 #[no_mangle]
-pub extern "C" fn uipod_rs_hud_render_over_screen(
+pub extern "C" fn uipod_rs_ui_render_volume_popup_over_screen(
     win_w: u32,
     win_h: u32,
     bg_rgb: u32,
@@ -1766,39 +1374,6 @@ pub extern "C" fn uipod_rs_hud_render_over_screen(
         },
         now_ms,
     )
-}
-
-#[no_mangle]
-pub extern "C" fn uipod_rs_ui_trigger_volume_popup(level_norm: f32, now_ms: u64) {
-    uipod_rs_hud_volume(level_norm, now_ms);
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn uipod_rs_ui_trigger_hud_toast(message: *const c_char, now_ms: u64) {
-    uipod_rs_hud_toast(std::ptr::null(), message, 0, now_ms);
-}
-
-#[no_mangle]
-pub extern "C" fn uipod_rs_ui_set_volume_popup_clock(now_ms: u64) {
-    uipod_rs_hud_set_clock(now_ms);
-}
-
-#[no_mangle]
-pub extern "C" fn uipod_rs_ui_is_volume_popup_animating(now_ms: u64) -> bool {
-    uipod_rs_hud_needs_tick(now_ms)
-}
-
-#[no_mangle]
-pub extern "C" fn uipod_rs_ui_render_volume_popup_over_screen(
-    win_w: u32,
-    win_h: u32,
-    bg_rgb: u32,
-    fg_rgb: u32,
-    fg1_rgb: u32,
-    fg2_rgb: u32,
-    now_ms: u64,
-) -> bool {
-    uipod_rs_hud_render_over_screen(win_w, win_h, bg_rgb, fg_rgb, fg1_rgb, fg2_rgb, now_ms)
 }
 
 // ---- 4-Shade Audio-Reactive Visualizer C ABI (`uipod_rs_viz_*`) ------------
@@ -1882,11 +1457,6 @@ pub extern "C" fn uipod_rs_viz_set_preset(idx: usize) {
             wrap.0.set_preset(idx);
         }
     }
-}
-
-#[no_mangle]
-pub extern "C" fn uipod_rs_viz_toggle_grain() -> bool {
-    true
 }
 
 #[no_mangle]

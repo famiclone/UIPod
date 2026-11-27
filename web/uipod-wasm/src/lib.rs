@@ -1,13 +1,11 @@
-mod app;
 mod library;
 mod plugins;
 mod themes;
+mod wasm_host;
 
 use std::collections::HashMap;
 use uipod_codecs::gsf::{load_gsf_image_with, GsfDecoder};
-use uipod_codecs::midi::{
-    clear_custom_soundfont, set_custom_soundfont_bytes, MidiDecoder, ParsedMidi,
-};
+use uipod_codecs::midi::{ MidiDecoder, ParsedMidi };
 use uipod_codecs::nsf_bridge::format_nsf_subtrack_title;
 use uipod_codecs::psf::{infer_track_and_title_from_path, PsfFile, PSF_VERSION_GSF};
 use uipod_codecs::{
@@ -15,6 +13,7 @@ use uipod_codecs::{
     get_nsf_endless_loop, reset_nsf_runtime_session, set_nsf_channel_mute_mask,
     set_nsf_endless_loop, set_nsf_tempo_ratio, NsfDecoder, RustAudioDecoder,
 };
+use uipod_core::{PlatformHost, UIPodApp, AUTOEQ_PRESETS};
 use uipod_dj::{
     build_in_memory_deck_track, CrossfadeMode, DjConfig, DjTelemetry, DualDeckMixer,
     MaxTempoStretch, MixerPhase, TransitionLength,
@@ -28,13 +27,13 @@ use uipod_track_intel::{
     read_active_analysis, write_fixed_utf8, AnalyzeRequest, LiveTelemetryEngine,
     TrackAnalysisRecord, TrackIntelDb, TrackKeyInput, SUBTRACK_NONE,
 };
-use uipod_ui::{ThemeColors, UiEngine, VizEngine, VIZ_PRESETS};
+use uipod_ui::{UiEngine, VizEngine, VIZ_PRESETS};
 use wasm_bindgen::prelude::*;
 #[cfg(target_arch = "wasm32")]
 use wasm_bindgen::JsCast;
 
-use crate::app::{UIPodApp, AUTOEQ_PRESETS};
-use crate::themes::{derive_4shade, THEME_PRESETS};
+use crate::themes::THEME_PRESETS;
+use crate::wasm_host::WasmHost;
 
 fn json_escape(s: &str) -> String {
     let mut out = String::with_capacity(s.len() + 8);
@@ -57,6 +56,7 @@ pub struct UIPodWasm {
     ui: UiEngine,
     viz: VizEngine,
     app: UIPodApp,
+    host: WasmHost,
     gsf_libs: HashMap<String, Vec<u8>>,
     nsf_containers: HashMap<String, Vec<u8>>,
     active_nsf: Option<NsfDecoder>,
@@ -91,10 +91,16 @@ impl UIPodWasm {
         let viz = unsafe { VizEngine::new_from_webgl2(gl_ctx) }
             .map_err(|e| JsValue::from_str(&format!("VizEngine init error: {e}")))?;
 
+        let mut host = WasmHost::new();
+        let mut app = UIPodApp::from_host(&mut host);
+        let init_tel = host.audio_telemetry();
+        app.sync_from_telemetry(init_tel);
+
         Ok(Self {
             ui,
             viz,
-            app: UIPodApp::new(),
+            app,
+            host,
             gsf_libs: HashMap::new(),
             nsf_containers: HashMap::new(),
             active_nsf: None,
@@ -119,15 +125,15 @@ impl UIPodWasm {
         win_h: u32,
     ) {
         let now_ms = self.app.clock_ms;
-        if self.app.audio_playing && !pcm_interleaved.is_empty() {
+        if self.host.audio_playing && !pcm_interleaved.is_empty() {
             audio_tap_push_s16(pcm_interleaved, sample_rate, 18_000, now_ms);
             if get_nsf_active_chip_flags().is_some() {
                 audio_tap_push_apu(&get_nsf_apu_telemetry());
             }
         }
-        let status = if self.app.audio_playing {
+        let status = if self.host.audio_playing {
             1u8
-        } else if self.app.has_resumable {
+        } else if self.host.has_resumable {
             2u8
         } else {
             0u8
@@ -172,12 +178,14 @@ impl UIPodWasm {
         );
         publish_live_frame(&live_frame);
 
+        self.host.tick(dt_sec, self.app.is_uk());
         self.app.tick_and_render(
             dt_sec,
             pcm_interleaved,
             sample_rate,
             win_w,
             win_h,
+            &mut self.host,
             &mut self.ui,
             &mut self.viz,
         );
@@ -196,45 +204,49 @@ impl UIPodWasm {
     /// Registers an `.epub`, `.fb2`, `.fb2.zip`, `.mobi`, `.md`, or `.txt` file into the Web Simulator's
     /// virtual SD card (`Main -> Browse`) and optionally opens it immediately in the E-Book Reader.
     pub fn register_ebook_file(&mut self, file_name: &str, bytes: &[u8], open_now: bool) -> usize {
-        self.app
-            .register_ebook_file(file_name, bytes, open_now, &mut self.ui)
+        self.host
+            .register_ebook_file(file_name, bytes, open_now, &mut self.app, &mut self.ui)
     }
 
     /* ---- Hardware Inputs (TrimUI Brick) ---- */
 
     pub fn button_down(&mut self, mask: u32) {
-        self.app.button_down(mask);
+        self.app.button_down(mask, &self.host);
     }
 
     pub fn button_up(&mut self, mask: u32) {
-        self.app.button_up(mask);
+        self.app.button_up(mask, &mut self.host);
     }
 
     pub fn button_long_press(&mut self, mask: u32) {
-        self.app.button_long_press(mask, &mut self.ui);
+        self.app
+            .button_long_press(mask, &mut self.host, Some(&mut self.ui));
     }
 
     pub fn volume_step(&mut self, delta: i32) {
-        self.app.adjust_volume(delta, &mut self.ui);
+        self.app
+            .adjust_volume(delta, &mut self.host, Some(&mut self.ui));
     }
 
     pub fn set_hold(&mut self, held: bool) {
-        self.app.set_hold(held);
+        self.app.set_hold(held, &mut self.host);
     }
 
     /* ---- Web Audio Engine Synchronization ---- */
 
     pub fn sync_audio_state(&mut self, playing: bool, pos_ms: u32, dur_ms: u32) {
-        self.app.sync_audio_state(playing, pos_ms, dur_ms);
+        self.host.sync_audio_state(playing, pos_ms, dur_ms);
+        let tel = self.host.audio_telemetry();
+        self.app.sync_from_telemetry(tel);
     }
 
     /// Drains pending audio/system commands as a JSON array string (`[]` when empty).
     pub fn take_commands(&mut self) -> String {
-        if self.app.outbound_cmds.is_empty() {
+        if self.host.outbound_cmds.is_empty() {
             return "[]".to_string();
         }
         let mut out = String::from("[");
-        for (i, cmd) in self.app.outbound_cmds.drain(..).enumerate() {
+        for (i, cmd) in self.host.outbound_cmds.drain(..).enumerate() {
             if i > 0 {
                 out.push(',');
             }
@@ -245,65 +257,48 @@ impl UIPodWasm {
     }
 
     pub fn get_state_json(&self) -> String {
-        self.app.state_json(&self.viz)
+        self.app.state_json(&self.host, self.viz.is_fine_grain())
     }
 
     /* ---- Studio Bridge APIs (Theme Studio, Visualizer Lab, DSP & Uploads) ---- */
 
     pub fn jump_to_screen(&mut self, screen_id: &str) {
-        self.app
-            .jump_to_screen(screen_id, &mut self.ui, &mut self.viz);
+        self.app.jump_to_screen(
+            screen_id,
+            &mut self.host,
+            Some(&mut self.ui),
+            Some(&mut self.viz),
+        );
     }
 
     pub fn set_theme_preset(&mut self, idx: usize) {
-        if let Some(preset) = THEME_PRESETS.get(idx) {
-            self.app.theme = preset.colors;
-            self.app.theme_idx = Some(idx);
-            self.app.state_dirty = true;
-        }
+        self.app.set_theme_preset(idx, &mut self.host);
     }
 
     pub fn set_custom_theme(&mut self, bg: u32, fg: u32, fg1: u32, fg2: u32, auto_derive: bool) {
-        self.app.theme = if auto_derive {
-            derive_4shade(bg & 0xFFFFFF, fg & 0xFFFFFF)
-        } else {
-            ThemeColors {
-                bg_rgb: bg & 0xFFFFFF,
-                fg_rgb: fg & 0xFFFFFF,
-                fg1_rgb: fg1 & 0xFFFFFF,
-                fg2_rgb: fg2 & 0xFFFFFF,
-            }
-        };
-        self.app.theme_idx = None;
-        self.app.state_dirty = true;
+        self.app
+            .set_custom_theme(bg, fg, fg1, fg2, auto_derive, &mut self.host);
     }
 
     pub fn set_language(&mut self, uk: bool) {
-        self.app.uk = uk;
-        self.app.state_dirty = true;
+        self.app.set_language(uk, &mut self.host);
     }
 
     pub fn set_mono_art(&mut self, mono: bool) {
-        self.app.mono_album_art = mono;
-        self.app.state_dirty = true;
+        self.app.set_mono_art(mono, &mut self.host);
     }
 
     pub fn set_alt_layout(&mut self, alt: bool) {
-        self.app.alt_now_playing = alt;
-        self.app.state_dirty = true;
+        self.app.set_alt_layout(alt, &mut self.host);
     }
 
     pub fn set_transition(&mut self, kind: u8) {
-        self.app.transition_kind = kind % 6;
-        self.app.state_dirty = true;
+        self.app.set_transition(kind, &mut self.host);
     }
 
     pub fn set_viz_preset(&mut self, idx: usize) {
-        let clamped = idx % VIZ_PRESETS.len();
-        self.app.viz_preset = clamped;
-        self.app.viz_custom = false;
-        self.viz.set_preset(clamped);
-        self.app.state_dirty = true;
+        self.app
+            .set_viz_preset(idx, Some(&mut self.viz), &mut self.host);
     }
 
     pub fn set_viz_fine_grain(&mut self, _fine: bool) {
@@ -312,9 +307,8 @@ impl UIPodWasm {
     }
 
     pub fn set_viz_invert(&mut self, invert: bool) {
-        self.app.viz_invert = invert;
-        self.viz.set_invert(invert);
-        self.app.state_dirty = true;
+        self.app
+            .set_viz_invert(invert, Some(&mut self.viz), &mut self.host);
     }
 
     pub fn compile_custom_viz_shader(&mut self, glsl_body: &str) -> Result<(), JsValue> {
@@ -325,6 +319,7 @@ impl UIPodWasm {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn set_dsp_config(
         &mut self,
         eq_enabled: bool,
@@ -338,21 +333,22 @@ impl UIPodWasm {
         speed_pct: u16,
         menu_click: bool,
     ) {
-        self.app.dsp.eq_enabled = eq_enabled;
-        if self.app.dsp.autoeq_idx != autoeq_idx % AUTOEQ_PRESETS.len() {
+        self.app.settings.dsp.eq_enabled = eq_enabled;
+        if self.app.settings.dsp.autoeq_idx != autoeq_idx % AUTOEQ_PRESETS.len() {
             self.app.apply_autoeq_preset(autoeq_idx);
         }
-        self.app.dsp.tape_enabled = tape_enabled;
-        self.app.dsp.tape_wow = wow.min(100);
-        self.app.dsp.tape_hiss = hiss.min(100);
-        self.app.dsp.tape_sat = sat.min(100);
-        self.app.dsp.tape_hf_rolloff = hf.min(100);
-        self.app.dsp.tape_stop_start = stop_start;
-        self.app.dsp.speed_pct = speed_pct.clamp(50, 150);
-        self.app.dsp.menu_click = menu_click;
+        self.app.settings.dsp.tape_enabled = tape_enabled;
+        self.app.settings.dsp.tape_wow = wow.min(100);
+        self.app.settings.dsp.tape_hiss = hiss.min(100);
+        self.app.settings.dsp.tape_sat = sat.min(100);
+        self.app.settings.dsp.tape_hf_rolloff = hf.min(100);
+        self.app.settings.dsp.tape_stop_start = stop_start;
+        self.app.settings.dsp.speed_pct = speed_pct.clamp(50, 150);
+        self.app.settings.dsp.menu_click = menu_click;
         self.app.state_dirty = true;
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn add_user_track(
         &mut self,
         title: String,
@@ -364,7 +360,7 @@ impl UIPodWasm {
         duration_ms: u32,
         art_bytes: Option<Vec<u8>>,
     ) -> usize {
-        self.app.add_user_track(
+        let id = self.host.add_user_track(
             title,
             artist,
             album,
@@ -373,19 +369,17 @@ impl UIPodWasm {
             samplerate,
             duration_ms,
             art_bytes.as_deref(),
-        )
+        );
+        let tel = self.host.audio_telemetry();
+        self.app.sync_from_telemetry(tel);
+        self.app.state_dirty = true;
+        id
     }
 
     pub fn select_and_play_track(&mut self, idx: usize) {
-        if idx < self.app.tracks.len() {
-            self.app.current_track = idx;
-            self.app.pos_ms = 0;
-            self.app.dur_ms = self.app.tracks[idx].duration_ms;
-            self.app.audio_playing = true;
-            self.app.has_resumable = true;
-            self.app.play_mode = uipod_ui::PlayMode::Play;
-            self.app.state_dirty = true;
-        }
+        self.host.select_and_play_track(idx, &mut self.app);
+        let tel = self.host.audio_telemetry();
+        self.app.sync_from_telemetry(tel);
     }
 
     /// Store a `.gsflib` sample/ROM library in memory (matched case-insensitively by basename).
@@ -480,12 +474,12 @@ impl UIPodWasm {
 
     /// Activate a custom `.sf2` SoundFont in memory (returns `true` if valid).
     pub fn register_soundfont(&mut self, filename: &str, bytes: &[u8]) -> bool {
-        set_custom_soundfont_bytes(filename, bytes).is_ok()
+        self.host.register_custom_soundfont(filename, bytes)
     }
 
     /// Restore bundled default `Mobile_0100_base.sf2` SoundFont.
     pub fn reset_soundfont(&mut self) {
-        clear_custom_soundfont();
+        self.host.reset_custom_soundfont();
     }
 
     /// Parse `.mid` / `.midi` / `.kar` / `.rmi` metadata and exact duration.
@@ -550,7 +544,7 @@ impl UIPodWasm {
             self.nsf_containers.insert(norm_full, bytes.to_vec());
         }
         if !base_only.is_empty() {
-            self.nsf_containers.insert(base_only.clone(), bytes.to_vec());
+            self.nsf_containers.insert(base_only, bytes.to_vec());
         }
 
         let game = if !meta.game_title.trim().is_empty() {
@@ -625,7 +619,7 @@ impl UIPodWasm {
         duration_ms: u32,
         art_bytes: Option<Vec<u8>>,
     ) -> usize {
-        self.app.add_nsf_subtrack(
+        let id = self.host.add_nsf_subtrack(
             uri,
             subtrack_index,
             is_sfx,
@@ -636,7 +630,11 @@ impl UIPodWasm {
             album,
             duration_ms,
             art_bytes.as_deref(),
-        )
+        );
+        let tel = self.host.audio_telemetry();
+        self.app.sync_from_telemetry(tel);
+        self.app.state_dirty = true;
+        id
     }
 
     /// Open a canonical `Game.nsf#idx` (or bare `Game.nsf`) stream at `sample_rate` Hz.
@@ -795,19 +793,20 @@ impl UIPodWasm {
         keep_gapless: bool,
         quick_cut: bool,
     ) {
-        self.app.dsp.dj_mode = mode.min(3);
-        self.app.dsp.dj_length = length.min(2);
-        self.app.dsp.dj_max_stretch = max_stretch.min(2);
-        self.app.dsp.dj_keep_gapless = keep_gapless;
-        self.app.dsp.dj_quick_cut = quick_cut;
+        let d = &mut self.app.settings.dsp;
+        d.dj_mode = mode.min(3);
+        d.dj_length = length.min(2);
+        d.dj_max_stretch = max_stretch.min(2);
+        d.dj_keep_gapless = keep_gapless;
+        d.dj_quick_cut = quick_cut;
         self.dj_mixer.set_config(DjConfig {
-            mode: CrossfadeMode::from_u8(self.app.dsp.dj_mode),
-            length: TransitionLength::from_u8(self.app.dsp.dj_length),
-            max_stretch: MaxTempoStretch::from_u8(self.app.dsp.dj_max_stretch),
+            mode: CrossfadeMode::from_u8(d.dj_mode),
+            length: TransitionLength::from_u8(d.dj_length),
+            max_stretch: MaxTempoStretch::from_u8(d.dj_max_stretch),
             keep_album_gapless: keep_gapless,
             quick_cut_on_next: quick_cut,
         });
-        if self.app.dsp.dj_mode == 0 {
+        if d.dj_mode == 0 {
             self.dj_reset();
         }
         self.app.state_dirty = true;
@@ -825,7 +824,7 @@ impl UIPodWasm {
         deck_b_is_native_nsf: bool,
         manual_quick_cut: bool,
     ) -> bool {
-        let d = self.app.dsp;
+        let d = self.app.settings.dsp;
         self.dj_mixer.set_config(DjConfig {
             mode: CrossfadeMode::from_u8(d.dj_mode),
             length: TransitionLength::from_u8(d.dj_length),
@@ -838,7 +837,7 @@ impl UIPodWasm {
         }
 
         let (album_a, num_a) = self
-            .app
+            .host
             .tracks
             .get(track_a_idx)
             .map(|t| {
@@ -850,7 +849,7 @@ impl UIPodWasm {
             })
             .unwrap_or_default();
         let (album_b, num_b) = self
-            .app
+            .host
             .tracks
             .get(track_b_idx)
             .map(|t| {
@@ -874,13 +873,13 @@ impl UIPodWasm {
             .and_then(|&k| self.intel_db.get(k))
             .map(|r| (r.bpm, r.bpm_confidence, Some(r.first_beat_offset_ms)));
         let dur_a_ms = self
-            .app
+            .host
             .tracks
             .get(track_a_idx)
             .map(|t| t.duration_ms)
             .unwrap_or(0);
         let dur_b_ms = self
-            .app
+            .host
             .tracks
             .get(track_b_idx)
             .map(|t| t.duration_ms)
@@ -897,7 +896,7 @@ impl UIPodWasm {
         self.dj_mixer
             .finish_deck_a_and_begin_deck_b(&album_b, num_b, deck_b_is_native_nsf);
         self.dj_mixer.push_deck_b_frames(intro_b_s16, is_b_eof);
-        self.app.dj_telemetry = self.dj_mixer.telemetry();
+        self.host.dj_telemetry = self.dj_mixer.telemetry();
         self.dj_mixer.phase() != MixerPhase::Idle
     }
 
@@ -942,7 +941,7 @@ impl UIPodWasm {
             total_frames += frames;
         }
         set_nsf_tempo_ratio(self.dj_mixer.recommended_nsf_tempo_b());
-        self.app.dj_telemetry = self.dj_mixer.playhead_at_delay_frames(max_frames).telemetry;
+        self.host.dj_telemetry = self.dj_mixer.playhead_at_delay_frames(max_frames).telemetry;
         self.dj_out_buf[..total_frames * 2].to_vec()
     }
 
@@ -962,7 +961,7 @@ impl UIPodWasm {
     pub fn dj_reset(&mut self) {
         self.dj_mixer.reset();
         self.dj_midpoint_crossed = false;
-        self.app.dj_telemetry = DjTelemetry::default();
+        self.host.dj_telemetry = DjTelemetry::default();
         set_nsf_tempo_ratio(1.0);
     }
 
@@ -988,7 +987,7 @@ impl UIPodWasm {
     ) {
         let sr = sample_rate.clamp(8_000, 192_000);
         let (title, artist, path) = self
-            .app
+            .host
             .tracks
             .get(track_idx)
             .map(|t| {
@@ -1113,7 +1112,7 @@ impl UIPodWasm {
     /* ---- Unified Track Intelligence (`uipod-track-intel` Web Bridge) ---- */
 
     pub fn intel_compute_key_hex(&mut self, track_idx: usize, byte_size: u32) -> String {
-        let Some(tr) = self.app.tracks.get(track_idx) else {
+        let Some(tr) = self.host.tracks.get(track_idx) else {
             return String::new();
         };
         let src = tr
@@ -1153,8 +1152,7 @@ impl UIPodWasm {
     pub fn intel_load_cached_bytes(&mut self, track_idx: usize, raw_512: &[u8]) -> bool {
         let Some(rec) = decode_record_bytes(raw_512) else {
             return false;
-        }
-        ;
+        };
         self.track_intel_keys.insert(track_idx, rec.key_hash);
         self.intel_db.upsert(rec);
         self.active_intel_key = rec.key_hash;
@@ -1190,7 +1188,7 @@ impl UIPodWasm {
             compute_contour_256_from_mono(mono_f32)
         };
         let (dur_ms, sub_idx, title, artist, album, genre) = self
-            .app
+            .host
             .tracks
             .get(track_idx)
             .map(|t| {
@@ -1203,7 +1201,14 @@ impl UIPodWasm {
                     t.genre.clone(),
                 )
             })
-            .unwrap_or((0, SUBTRACK_NONE, String::new(), String::new(), String::new(), String::new()));
+            .unwrap_or((
+                0,
+                SUBTRACK_NONE,
+                String::new(),
+                String::new(),
+                String::new(),
+                String::new(),
+            ));
 
         let mut rec = TrackAnalysisRecord {
             key_hash: h,
@@ -1237,7 +1242,7 @@ impl UIPodWasm {
     }
 
     pub fn intel_analyze_nsf_track(&mut self, track_idx: usize) -> Vec<u8> {
-        let Some(tr) = self.app.tracks.get(track_idx).cloned() else {
+        let Some(tr) = self.host.tracks.get(track_idx).cloned() else {
             return Vec::new();
         };
         let Some(ref raw_uri) = tr.uri else {
@@ -1294,13 +1299,18 @@ impl UIPodWasm {
     }
 
     pub fn hud_begin_processing(&mut self, detail: &str) -> u32 {
-        let title = if self.app.uk { "Обробка..." } else { "Processing..." };
-        self.ui.hud_progress_begin(title, detail, None, self.app.clock_ms)
+        let title = if self.app.is_uk() {
+            "Обробка..."
+        } else {
+            "Processing..."
+        };
+        self.ui
+            .hud_progress_begin(title, detail, None, self.app.clock_ms)
     }
 
     pub fn hud_end_processing(&mut self, handle: u32) {
         if handle != 0 {
-            let _ = self.ui.hud_progress_end(handle, self.app.clock_ms);
+            self.ui.hud_progress_end(handle, self.app.clock_ms);
         }
     }
 }
@@ -1365,4 +1375,87 @@ pub fn get_autoeq_presets_json() -> String {
     }
     out.push(']');
     out
+}
+
+#[cfg(test)]
+mod wasm_tests {
+    use super::*;
+    use crate::plugins::{btn, ActivePlugin, AudioSnapshot, PluginAction, TextViewerApp};
+    use uipod_core::NpCtxAction;
+    use uipod_nsf::ChipFlags;
+
+    #[test]
+    fn wasm_host_nsf_channels_and_ebook_reader_parity() {
+        reset_nsf_runtime_session();
+        let mut host = WasmHost::new();
+        let mut app = UIPodApp::from_host(&mut host);
+        let init_tel = host.audio_telemetry();
+        app.sync_from_telemetry(init_tel);
+
+        // 1. Standard MP3 hides `Channels` & `Endless Loop`
+        assert!(app.active_nsf_chip_flags_for_ui(&host).is_none());
+        assert!(!app
+            .now_playing_context_actions(&mut host)
+            .contains(&NpCtxAction::NsfChannels));
+
+        // 2. Add VRC6 `.nsf` subtrack -> 8 channels, toggle & solo
+        let nsf_idx = host.add_nsf_subtrack(
+            "/Music/Castlevania III.nsf#0".into(),
+            0,
+            false,
+            ChipFlags::VRC6,
+            Some(42_000),
+            "Beginning".into(),
+            "Konami".into(),
+            "Castlevania III".into(),
+            135_000,
+            None,
+        );
+        host.select_and_play_track(nsf_idx, &mut app);
+        let tel = host.audio_telemetry();
+        app.sync_from_telemetry(tel);
+
+        let cflags = app.active_nsf_chip_flags_for_ui(&host).unwrap();
+        assert_eq!(cflags.channel_descriptors().len(), 8);
+        UIPodApp::toggle_nsf_channel_row(&mut host, cflags, 7);
+        assert_eq!(get_nsf_channel_mute_mask(), 1 << 7);
+        let summary = app.now_playing_context_items_summary(&mut host);
+        assert!(summary.iter().any(|(l, r)| l == "Channels" && r == "7/8 ON"));
+
+        UIPodApp::solo_or_restore_nsf_channel(&mut host, cflags, 2);
+        assert_eq!(get_nsf_channel_mute_mask(), 0b1111_1011);
+        UIPodApp::solo_or_restore_nsf_channel(&mut host, cflags, 2);
+        assert_eq!(get_nsf_channel_mute_mask(), 0);
+
+        // 3. E-book reader TOC jump & Font toggle
+        let md = "# Chapter 1\n\nIntro[^1].\n\n# Chapter 2\n\nBody.\n\n[^1]: Note.\n";
+        let doc = uipod_ebook::parse_document("test.md", md.as_bytes()).unwrap();
+        let mut pl = ActivePlugin::TextViewer(TextViewerApp::from_doc(
+            doc.clone(),
+            Some("k".into()),
+            false,
+            uipod_ebook::ReaderPrefs::default(),
+            0,
+        ));
+        let snap = AudioSnapshot {
+            playing: false,
+            track_title: "",
+            pos_ms: 0,
+            dur_ms: 0,
+            sample_rate: 48_000,
+        };
+        assert_eq!(
+            pl.update(0.016, btn::START, 0, &[], snap, false),
+            PluginAction::TogglePlayPause
+        );
+        let _ = pl.update(0.016, btn::MENU, 0, &[], snap, false);
+        let _ = pl.update(0.016, btn::A, 0, &[], snap, false);
+        let _ = pl.update(0.016, btn::DOWN, 0, &[], snap, false);
+        let _ = pl.update(0.016, btn::A, 0, &[], snap, false);
+        if let ActivePlugin::TextViewer(ref mut tv) = pl {
+            let (_, _, off) = tv.persistence_snapshot();
+            assert_eq!(off, doc.toc[1].offset);
+        }
+        reset_nsf_runtime_session();
+    }
 }

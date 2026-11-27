@@ -9,3 +9,4 @@ name = "uipod_lastfm"
 crate-type = ["rlib"]
 
 [dependencies]
+uipod-net = { path = "../uipod-net" }

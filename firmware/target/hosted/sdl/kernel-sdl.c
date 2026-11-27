@@ -24,11 +24,11 @@
 #include <SDL_thread.h>
 #include <inttypes.h>
 #include "system-sdl.h"
-#include "thread-sdl.h"
 #include "kernel.h"
 #include "thread.h"
 #include "panic.h"
 #include "debug.h"
+#include "uipod_legacy_audio_bridge.h"
 
 static SDL_TimerID tick_timer_id;
 long start_tick;
@@ -206,10 +206,9 @@ void tick_start(unsigned int interval_in_ms)
 void wait_for_interrupt(void)
 {
 #ifdef __ANDROID__
-    extern void sdl_android_pump_events(void);
-    sdl_android_pump_events();
+    uipod_rs_host_android_pump_events();
     SDL_CondWaitTimeout(wfi_cond, wfi_mutex, 10);
-    sdl_android_pump_events();
+    uipod_rs_host_android_pump_events();
 #else
     /* Bounded 10ms wait prevents any lost-wakeup stall between enable_irq()
      * and SDL_CondWait() when tick_timer / sdl_event_thread signals wfi_cond. */

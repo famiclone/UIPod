@@ -1,49 +1,48 @@
 #!/usr/bin/env bash
-# Assemble dist/UIPod.pak from the build (build-uipod), fonts/AutoEQ assets,
+# Assemble dist/UIPod.pak directly from build-uipod/, fonts/AutoEQ assets,
 # and the static pak files (pak/ -- launch.sh, licenses, config.cfg and .sys).
-# Run ./build.sh first (it produces the runtime zip via 'make fullzip').
-# The app's data dir is /tmp/uipod (NOT /tmp/rockbox) to avoid clashing with
-# other Rockbox installs; inside the pak it lives in uipod/ and the binary is
-# named "uipod".
+# Run ./build.sh first.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")" && pwd)"
-ZIP="$ROOT/build-uipod/uipod-full.zip"
+BUILD_DIR="$ROOT/build-uipod"
 PAK="$ROOT/dist/UIPod.pak"
 UIPOD_VERSION="${UIPOD_VERSION:-$(tr -d '[:space:]' < "$ROOT/VERSION" 2>/dev/null || echo "v0.1.0")}"
 SAFE_VER="$(printf '%s' "$UIPOD_VERSION" | sed 's/[^A-Za-z0-9._+-]/-/g')"
 BRICK_ZIP="$ROOT/dist/UIPod-${SAFE_VER}-brick.zip"
 
-[ -n "$ZIP" ] && [ -f "$ZIP" ] || { echo "Missing build-uipod/uipod-full.zip — run ./build.sh first."; exit 1; }
+[ -f "$BUILD_DIR/uipod" ] || { echo "Missing build-uipod/uipod — run ./build.sh first."; exit 1; }
 
-echo ">> Staging runtime"
+echo ">> Staging runtime directly from build-uipod/"
 rm -rf "$ROOT/dist"
-mkdir -p "$PAK"
-tmp="$(mktemp -d)"
-unzip -q "$ZIP" -d "$tmp"
-# The zip stores the runtime under tmp/uipod/ (data dir = /tmp/uipod).
-cp -a "$tmp/tmp/uipod" "$PAK/uipod"
-rm -rf "$tmp"
+mkdir -p "$PAK/uipod/codecs" "$PAK/uipod/eqs" "$PAK/uipod/fonts" "$PAK/uipod/autoeq" "$PAK/uipod/video" "$PAK/uipod/plugins"
 
-echo ">> Pruning legacy Rockbox skin & bitmap font directories (uipod-ui renders natively)"
-rm -rf "$PAK/uipod/themes" "$PAK/uipod/wps" "$PAK/uipod/backdrops" "$PAK/uipod/icons" 2>/dev/null || true
-rm -f "$PAK/uipod/fonts/"*.fnt "$PAK/uipod/fonts/COPYING-fonts.txt" 2>/dev/null || true
+cp "$BUILD_DIR/uipod" "$PAK/uipod/uipod"
+: > "$PAK/uipod/.nomedia"
+
+if [ -f "$BUILD_DIR/rockbox-info.txt" ]; then
+    cp "$BUILD_DIR/rockbox-info.txt" "$PAK/uipod/rockbox-info.txt"
+fi
+
+for codec_so in "$BUILD_DIR/lib/rbcodec/codecs/"*.codec; do
+    [ -f "$codec_so" ] || continue
+    cp "$codec_so" "$PAK/uipod/codecs/"
+done
+chmod 0755 "$PAK/uipod/codecs/"*.codec 2>/dev/null || true
+
+if [ -d "$ROOT/lib/rbcodec/dsp/eqs" ]; then
+    cp -a "$ROOT/lib/rbcodec/dsp/eqs/"*.cfg "$PAK/uipod/eqs/" 2>/dev/null || true
+fi
 
 echo ">> Injecting runtime Noto CJK fallback fonts & font licenses (see assets/fonts)"
-# Geologica-{Regular,Medium,SemiBold,Bold}.ttf and NotoSerif-{Regular,Bold,Italic,BoldItalic}.ttf
-# are embedded into `uipod` via Rust `include_bytes!`; runtime Pan-CJK + Cyrillic `.ttf` faces ship on disk.
-mkdir -p "$PAK/uipod/fonts"
 cp -a "$ROOT/assets/fonts/NotoSansCJK-Regular.ttf" "$PAK/uipod/fonts/"
 cp -a "$ROOT/assets/fonts/NotoSerifCJK-Regular.ttf" "$PAK/uipod/fonts/"
 cp "$ROOT/assets/fonts/COPYING" "$PAK/uipod/fonts/COPYING-fonts.txt"
 
 echo ">> Injecting AutoEQ headphone database & EQ presets folder (see assets/autoeq)"
-mkdir -p "$PAK/uipod/autoeq" "$PAK/uipod/eqs"
 cp -a "$ROOT/assets/autoeq/." "$PAK/uipod/autoeq/"
 
 echo ">> Overlaying the static pak files (pak/: launch.sh, licenses, config, .sys)"
-# pak/ mirrors the deployed pak skeleton; its uipod/ merges onto the built one.
-# pak.json lives at the repo root (the Pak Store reads it there); copy it in too.
 cp -a "$ROOT/pak/." "$PAK/"
 python3 - "$ROOT/pak.json" "$PAK/pak.json" "$UIPOD_VERSION" <<'PY'
 import json, sys
@@ -57,31 +56,25 @@ with open(dst, "w", encoding="utf-8") as f:
 PY
 
 echo ">> Injecting umtprd (USB file transfer, GPL-3.0; source in lib/umtprd)"
-cp "$ROOT/build-uipod/umtprd/umtprd" "$PAK/uipod/umtprd"
+cp "$BUILD_DIR/umtprd/umtprd" "$PAK/uipod/umtprd"
 cp "$ROOT/lib/umtprd/LICENSE" "$PAK/licenses/umtprd_gplv3.txt"
 chmod +x "$PAK/launch.sh" "$PAK/uipod/uipod" "$PAK/uipod/umtprd"
 
 echo ">> Injecting stock video player plugins (AC-3, DivX, sound to UIPod; source in lib/tplayer_plugins)"
-mkdir -p "$PAK/uipod/video"
-cp "$ROOT"/build-uipod/tplayer_plugins/*.so "$PAK/uipod/video/"
+cp "$BUILD_DIR"/tplayer_plugins/*.so "$PAK/uipod/video/"
 
 echo ">> Injecting native UIPod plugins (.uipod; source in plugins/)"
-mkdir -p "$PAK/uipod/plugins"
-cp "$ROOT"/build-uipod/plugins/*.uipod "$PAK/uipod/plugins/"
+cp "$BUILD_DIR"/plugins/*.uipod "$PAK/uipod/plugins/"
 
 # Ensure no macOS Finder metadata files leak into release archives.
 find "$PAK" -name '.DS_Store' -delete 2>/dev/null || true
 
 echo ">> Packaging release assets ($UIPOD_VERSION)"
-# 1) NextUI Pak Store asset (`dist/UIPod.pak.zip`): archive root MUST be the
-#    contents of UIPod.pak (`launch.sh`, `pak.json`, `uipod/`, ...).
-# 2) Manual SD-card asset (`dist/UIPod-<version>-brick.zip`): archive root
-#    contains the `UIPod.pak/` directory ready to extract into `/mnt/SDCARD/Tools/tg5040/`.
 rm -f "$ROOT/dist/UIPod.pak.zip" "$BRICK_ZIP"
 if command -v zip >/dev/null 2>&1; then
     ( cd "$PAK" && zip -qr "$ROOT/dist/UIPod.pak.zip" . )
     ( cd "$ROOT/dist" && zip -qr "$BRICK_ZIP" UIPod.pak )
-else   # no 'zip' binary -- fall back to python3
+else
     ( cd "$PAK" && python3 -c "import shutil,sys; shutil.make_archive(sys.argv[1],'zip','.')" \
           "$ROOT/dist/UIPod.pak" )
     python3 - "$ROOT/dist" "$BRICK_ZIP" <<'PY'

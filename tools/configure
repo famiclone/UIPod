@@ -880,7 +880,7 @@ rhhconf () {
     # UIPod GPU UI & native 4-shade visualizer link pure-Rust `libuipod_ffi.a` + GLES/EGL.
     rsffi="$rootdir/target/aarch64-unknown-linux-gnu/release/libuipod_ffi.a"
     gllibs="-lGLESv2 -lEGL"
-    LDOPTS="$rsffi -lgcc_s -lm -ldl -lrt -L/usr/lib -lSDL2 -lpthread $gllibs"
+    LDOPTS="-Wl,-u,main $rsffi -lgcc_s -lm -ldl -lrt -L/usr/lib -lSDL2 -lpthread $gllibs"
 
     rbdir="/tmp/uipod"
     bindir="/tmp/uipod"
@@ -893,11 +893,12 @@ rhhconf () {
 androidhhconf () {
     adeps="${ANDROID_DEPS_DIR:-/opt/android-deps}"
     rsffi="$rootdir/target/aarch64-linux-android/release/libuipod_ffi.a"
+    jni_roots="-Wl,-u,SDL_main -Wl,-u,Java_dev_famiclone_uipod_UIPodActivity_nativeOnAndroidVolumeChanged -Wl,-u,Java_dev_famiclone_uipod_UIPodActivity_nativeGetNsfChannelMuteMask -Wl,-u,Java_dev_famiclone_uipod_UIPodActivity_nativeSetNsfChannelMuteMask -Wl,-u,Java_dev_famiclone_uipod_UIPodActivity_nativeGetNsfActiveChipFlags -Wl,-u,Java_dev_famiclone_uipod_UIPodActivity_nativeGetNsfEndlessLoop -Wl,-u,Java_dev_famiclone_uipod_UIPodActivity_nativeSetNsfEndlessLoop"
     extradefines="$extradefines -DOS_USE_BYTESWAP_H"
     GCCOPTS="$GCCOPTS -fPIC -I$adeps/include -Wno-unused-command-line-argument -Wno-ignored-optimization-argument -Wno-unknown-warning-option -Wno-incompatible-pointer-types -Wno-int-conversion"
     GLOBAL_LDOPTS="`echo "$GLOBAL_LDOPTS" | sed 's/-Wl,-z,defs//g'` -L$adeps/lib"
     SHARED_LDFLAGS="-shared -lm -lc"
-    LDOPTS="-shared -Wl,-soname,libmain.so -Wl,--no-undefined -Wl,-Bsymbolic $rsffi $adeps/lib/libssl.a $adeps/lib/libcrypto.a -L$adeps/lib -lSDL2 -lGLESv2 -lEGL -llog -landroid -lunwind -lm -ldl"
+    LDOPTS="-shared -Wl,-soname,libmain.so -Wl,--no-undefined -Wl,-Bsymbolic $jni_roots $rsffi -L$adeps/lib -lSDL2 -lGLESv2 -lEGL -llog -landroid -lunwind -lm -ldl"
 
     rbdir="/data/data/dev.famiclone.uipod/files/uipod"
     bindir="/data/data/dev.famiclone.uipod/files/uipod"
@@ -1425,7 +1426,7 @@ EOF
 
 fi
   # Set of tools built for all target platforms:
-  toolset="rdf2binary convbdf codepages"
+  toolset=""
 
   # Toolsets for some target families:
   iriverbitmaptools="$toolset scramble descramble mkboot bmp2rb"
@@ -2960,14 +2961,13 @@ fi
     uname=`uname`
     simcc "sdl-app"
     rhhconf
-    LDOPTS="$LDOPTS -lasound -lssl -lcrypto" # codec mixer + AutoEQ HTTPS
+    LDOPTS="$LDOPTS -lasound" # codec mixer
     tool="cp "
     boottool="cp "
-    bmp2rb_mono="$rootdir/tools/bmp2rb -f 0"
-    bmp2rb_native="$rootdir/tools/bmp2rb -f 9"
     output="uipod"
     bootoutput="uipod"
-    appextra="recorder:gui"
+    appextra=""
+    toolset=""
     t_cpu="hosted"
     t_manufacturer="sdl"
     t_model="retro-handheld"
@@ -2985,11 +2985,10 @@ fi
     androidhhconf
     tool="cp "
     boottool="cp "
-    bmp2rb_mono="$rootdir/tools/bmp2rb -f 0"
-    bmp2rb_native="$rootdir/tools/bmp2rb -f 9"
     output="libmain.so"
     bootoutput="libmain.so"
-    appextra="recorder:gui"
+    appextra=""
+    toolset=""
     t_cpu="hosted"
     t_manufacturer="sdl"
     t_model="retro-handheld"

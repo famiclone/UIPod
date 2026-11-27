@@ -298,20 +298,6 @@ pub extern "C" fn uipod_rs_codec_elapsed_ms() -> u32 {
 }
 
 #[no_mangle]
-pub extern "C" fn uipod_rs_codec_seek_ms(target_ms: u32) -> i32 {
-    let res = std::panic::catch_unwind(|| {
-        if let Ok(mut guard) = ACTIVE_DECODER.lock() {
-            if let Some(ref mut dec) = *guard {
-                dec.seek_ms(target_ms);
-                return 0;
-            }
-        }
-        -1
-    });
-    res.unwrap_or(-1)
-}
-
-#[no_mangle]
 pub extern "C" fn uipod_rs_codec_seek_step_ms(target_ms: u32, max_step_ms: u32) -> i32 {
     let res = std::panic::catch_unwind(|| {
         if let Ok(mut guard) = ACTIVE_DECODER.lock() {

@@ -75,9 +75,9 @@
 #include "system.h"
 #include "system-sdl.h"
 #include "kernel.h"
-#include "button.h"
 #include "panic.h"
 #include "trimpod_alsa.h"
+#include "uipod_legacy_audio_bridge.h"
 
 #include "pcm.h"
 #include "pcm-internal.h"
@@ -722,9 +722,7 @@ static void route_notify_lost(void)
         return;
     route_lost_sent = true;
 
-    sim_enter_irq_handler();
-    button_queue_post(SYS_PHONE_UNPLUGGED, 0);
-    sim_exit_irq_handler();
+    uipod_rs_host_on_sink_disconnected();
 }
 
 static void dev_lost(const char *why)

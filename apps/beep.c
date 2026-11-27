@@ -19,7 +19,7 @@
  ****************************************************************************/
 #include "config.h"
 #include "system.h"
-#include "settings.h"
+#include "uipod_legacy_audio_bridge.h"
 #include "pcm.h"
 #include "pcm_mixer.h"
 #include "misc.h"

@@ -82,7 +82,7 @@ void retrohh_charge_limit_cycle(int dir)   { (void)dir; }
 #include "powermgmt.h"
 #include "panic.h"
 #include "sysfs.h"
-#include "window-sdl.h"
+#include "uipod_legacy_audio_bridge.h"
 
 #include "tick.h"
 #include "kernel.h"      /* sleep(), HZ                 */

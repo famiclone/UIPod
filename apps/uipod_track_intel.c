@@ -23,22 +23,19 @@
 #include <sys/stat.h>
 
 #include "audio.h"
-#include "backlight.h"
-#include "cuesheet.h"
+#include "backlight-target.h"
 #include "kernel.h"
 #include "metadata.h"
 #include "pcm_mixer.h"
 #include "pcmbuf.h"
 #include "rbpaths.h"
-#include "settings.h"
 #include "string-extra.h"
 #include "tape_deck_fx.h"
 #include "uipod_dj.h"
+#include "uipod_legacy_audio_bridge.h"
 #include "uipod_rs_codecs.h"
 #include "uipod_rs_track_intel.h"
-#include "uipod_rs_ui.h"
 #include "uipod_track_intel.h"
-#include "window-sdl.h"
 
 extern unsigned int pcm_alsa_output_delay_us(void);
 
@@ -384,8 +381,8 @@ uint64_t uipod_track_intel_ensure_path(const char *path,
 
     const char *hud_title = intel_is_ukrainian() ? "Обробка..." : "Processing...";
     const char *hud_detail = (title && title[0]) ? title : NULL;
-    uint32_t hud = uipod_hud_progress_begin(hud_title, hud_detail, -1.0f);
-    backlight_on();
+    uint32_t hud = uipod_rs_host_hud_progress_begin(hud_title, hud_detail, -1.0f);
+    backlight_hw_on();
 
     (void)uipod_rs_intel_ensure_current(path, fsize, mtime, -1, 0, duration_ms, 44100u,
                                         title ? title : "", artist ? artist : "", "", "", 0);
@@ -398,7 +395,7 @@ uint64_t uipod_track_intel_ensure_path(const char *path,
             break;
         sleep(1);
         if (hud != 0)
-            uipod_hud_progress_update(hud, hud_title, hud_detail, -1.0f);
+            uipod_rs_host_hud_progress_update(hud, hud_title, hud_detail, -1.0f);
     }
 
     if (hud != 0)
@@ -406,9 +403,9 @@ uint64_t uipod_track_intel_ensure_path(const char *path,
         while ((uint64_t)sdl_get_ms() - start_ms < 140u)
         {
             sleep(1);
-            uipod_hud_progress_update(hud, hud_title, hud_detail, -1.0f);
+            uipod_rs_host_hud_progress_update(hud, hud_title, hud_detail, -1.0f);
         }
-        uipod_hud_progress_end(hud);
+        uipod_rs_host_hud_progress_end(hud);
     }
     return key;
 }
@@ -449,8 +446,8 @@ void uipod_track_intel_ensure_for_plugin(const char *plugin_id)
      * animate HUD smoothly at 60 FPS, persist to DB, then dismiss HUD cleanly! */
     const char *hud_title = intel_is_ukrainian() ? "Обробка..." : "Processing...";
     const char *hud_detail = (f.title && f.title[0]) ? f.title : NULL;
-    uint32_t hud = uipod_hud_progress_begin(hud_title, hud_detail, -1.0f);
-    backlight_on();
+    uint32_t hud = uipod_rs_host_hud_progress_begin(hud_title, hud_detail, -1.0f);
+    backlight_hw_on();
 
     /* Enqueue/boost immediately (timeout_ms = 0 returns right after boosting) */
     (void)uipod_rs_intel_ensure_current(id3->path,
@@ -474,7 +471,7 @@ void uipod_track_intel_ensure_for_plugin(const char *plugin_id)
             break;
         sleep(1);
         if (hud != 0)
-            uipod_hud_progress_update(hud, hud_title, hud_detail, -1.0f);
+            uipod_rs_host_hud_progress_update(hud, hud_title, hud_detail, -1.0f);
     }
 
     /* Ensure the card settles visibly if shown for < 140 ms so it never flickers 1 frame */
@@ -483,9 +480,9 @@ void uipod_track_intel_ensure_for_plugin(const char *plugin_id)
         while ((uint64_t)sdl_get_ms() - start_ms < 140u)
         {
             sleep(1);
-            uipod_hud_progress_update(hud, hud_title, hud_detail, -1.0f);
+            uipod_rs_host_hud_progress_update(hud, hud_title, hud_detail, -1.0f);
         }
-        uipod_hud_progress_end(hud);
+        uipod_rs_host_hud_progress_end(hud);
     }
 
     uipod_track_intel_tick_live();

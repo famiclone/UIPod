@@ -54,24 +54,11 @@ else
 endif
 
 # calculate dependencies for a list of source files $(2) and output them to $(1)
-mkdepfile = $(SILENT)perl $(TOOLSDIR)/multigcc.pl $(CC) $(PPCFLAGS) $(OTHER_INC) -MG -MM -include config.h -- $(2) | \
-	sed -e "s: lang.h: lang/lang.h:" \
-	-e 's:_asmdefs.o:_asmdefs.h:' \
-	-e "s: max_language_size.h: lang/max_language_size.h:" | \
+mkdepfile = $(SILENT)if [ -n "$(strip $(2))" ]; then \
+	perl $(TOOLSDIR)/multigcc.pl $(CC) $(PPCFLAGS) $(OTHER_INC) -MG -MM -include config.h -- $(2) | \
 	$(TOOLSDIR)/addtargetdir.pl $(ROOTDIR) $(BUILDDIR) \
-	>> $(1)
-
-# function to create .bmp dependencies
-bmpdepfile = $(SILENT) \
-	for each in $(2); do \
-	    obj=`echo $$each | sed -e 's/\.bmp/.o/' -e 's:$(ROOTDIR):$(BUILDDIR):'`; \
-	    src=`echo $$each | sed -e 's/\.bmp/.c/' -e 's:$(ROOTDIR):$(BUILDDIR):'`; \
-	    hdr=`echo $$each | sed -e 's/.*\/\(.*\)\..*\.bmp/bitmaps\/\1\.h/'`; \
-	    echo $$obj: $$src; \
-	    echo $$src: $$each; \
-	    echo $(BUILDDIR)/$$hdr: $$src; \
-	done \
-	>> $(1)
+	>> $(1); \
+	else touch $(1); fi
 
 ifndef V
 SILENT:=@

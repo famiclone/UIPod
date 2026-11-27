@@ -1,200 +1,75 @@
-#             __________               __   ___.
-#   Open      \______   \ ____   ____ |  | _\_ |__   _______  ___
-#   Source     |       _//  _ \_/ ___\|  |/ /| __ \ /  _ \  \/  /
-#   Jukebox    |    |   (  <_> )  \___|    < | \_\ (  <_> > <  <
-#   Firmware   |____|_  /\____/ \___  >__|_ \|___  /\____/__/\_ \
-#                     \/            \/     \/    \/            \/
-#
+# Slimmed root.make for UIPod PR 1.4 (host tools, bitmaps, skin_parser, lang & buildzip removed)
 
 include $(TOOLSDIR)/functions.make
 
 DEFINES = -DROCKBOX -DMEMORYSIZE=$(MEMORYSIZE) $(TARGET) \
 	-DTARGET_ID=$(TARGET_ID) -DTARGET_NAME=\"$(MODELNAME)\" $(BUILDDATE) \
-	$(EXTRA_DEFINES) # <-- -DSIMULATOR or not
-INCLUDES = -I$(BUILDDIR) -I$(BUILDDIR)/lang $(TARGET_INC)
+	$(EXTRA_DEFINES)
+INCLUDES = -I$(BUILDDIR) $(TARGET_INC)
 
 CFLAGS = $(INCLUDES) $(DEFINES) $(GCCOPTS)
-PPCFLAGS = $(filter-out -g -Dmain=SDL_main,$(CFLAGS)) # cygwin sdl-config fix
-CORE_LDOPTS = $(GLOBAL_LDOPTS)  # linker ops specifically for core build
+PPCFLAGS = $(filter-out -g -Dmain=SDL_main,$(CFLAGS))
+CORE_LDOPTS = $(GLOBAL_LDOPTS)
 
-TOOLS = $(TOOLSDIR)/rdf2binary $(TOOLSDIR)/convbdf \
-	$(TOOLSDIR)/codepages $(TOOLSDIR)/bmp2rb
-TOOLS += $(foreach tool,$(TOOLSET),$(TOOLSDIR)/$(tool))
-
-ifeq (,$(PREFIX))
-ifdef APP_TYPE
-# for sims, set simdisk/ as default
-ifeq ($(APP_TYPE),sdl-sim)
-RBPREFIX = simdisk
-else ifeq ($(APP_TYPE),sdl-app)
-RBPREFIX = /usr/local
-endif
-
-INSTALL = --install="$(RBPREFIX)"
-else
-# /dev/null as magic to tell it wasn't set, error out later in buildzip.pl
-INSTALL = --install=/dev/null
-endif
-else
-RBPREFIX = $(PREFIX)
-INSTALL = --install="$(RBPREFIX)"
-endif
+TOOLS = $(foreach tool,$(TOOLSET),$(TOOLSDIR)/$(tool))
 
 RBINFO = $(BUILDDIR)/rockbox-info.txt
 
-# list suffixes to be understood by $*
-.SUFFIXES: .rock .codec .map .elf .c .S .o .bmp .a
+.SUFFIXES: .rock .codec .map .elf .c .S .o .a
 
-.PHONY: all clean tags zip tools manual bin build info langs
+.PHONY: all clean veryclean reconf tags tools bin build info codecs rocks c-core help
 
-ifeq (,$(filter clean veryclean reconf tags manual manual-pdf manual-html manual-zhtml manual-txt manual-ztxt manual-zip manual-7zip help fontzip ,$(MAKECMDGOALS)))
-# none of the above
+ifeq (,$(filter clean veryclean reconf tags help,$(MAKECMDGOALS)))
 DEPFILE = $(BUILDDIR)/make.dep
-
 endif
 
 all: $(DEPFILE) build
 
-# Subdir makefiles. their primary purpose is to populate SRC, OTHER_SRC,
-# ASMDEFS_SRC and CORE_LIBS. But they also define special dependencies and
-# compile rules
-include $(TOOLSDIR)/tools.make
-
-ifeq (,$(findstring checkwps,$(APP_TYPE)))
-  ifeq (,$(findstring database,$(APP_TYPE)))
-    ifeq (,$(findstring warble,$(APP_TYPE)))
-      include $(FIRMDIR)/firmware.make
-      include $(ROOTDIR)/apps/bitmaps/bitmaps.make
-      ifeq (arch_arm,$(ARCH))
-          # some targets don't use the unwarminder because they have the glibc backtrace
-          ifeq (,$(filter sonynwz,$(APP_TYPE)))
-            include $(ROOTDIR)/lib/unwarminder/unwarminder.make
-          endif
-      endif
-      ifeq (,$(findstring bootloader,$(APPSDIR)))
-        include $(ROOTDIR)/lib/skin_parser/skin_parser.make
-        include $(ROOTDIR)/lib/tlsf/libtlsf.make
-        include $(ROOTDIR)/lib/sqlite/sqlite.make
-      endif
-    endif
+include $(FIRMDIR)/firmware.make
+ifeq (arch_arm,$(ARCH))
+  ifeq (,$(filter sonynwz,$(APP_TYPE)))
+    include $(ROOTDIR)/lib/unwarminder/unwarminder.make
   endif
 endif
+ifeq (,$(findstring bootloader,$(APPSDIR)))
+  include $(ROOTDIR)/lib/tlsf/libtlsf.make
+endif
 
-#included before codecs.make and plugins.make so they see them)
 ifndef APP_TYPE
   include $(ROOTDIR)/lib/libsetjmp/libsetjmp.make
 endif
 
-ifeq (,$(findstring checkwps,$(APP_TYPE)))
-  include $(ROOTDIR)/lib/fixedpoint/fixedpoint.make
+include $(ROOTDIR)/lib/fixedpoint/fixedpoint.make
+
+include $(APPSDIR)/apps.make
+include $(ROOTDIR)/lib/rbcodec/rbcodec.make
+
+IS_GREATER := $(shell [ $(MEMORYSIZE) -gt 2 ] && echo true || echo false)
+ifeq ($(IS_GREATER),true)
+  include $(ROOTDIR)/lib/utf8proc/utf8proc.make
 endif
 
-ifneq (,$(findstring bootloader,$(APPSDIR)))
-  ifneq (,$(findstring sonynwz,$(APP_TYPE)))
-    include $(ROOTDIR)/firmware/target/hosted/sonynwz/sonynwz.make
-  else ifneq (,$(findstring hiby_x1600,$(APP_TYPE)))
-    include $(ROOTDIR)/firmware/target/hosted/hiby/hiby.make
-  else ifneq (,$(findstring hibyos,$(APP_TYPE)))
-    include $(ROOTDIR)/firmware/target/hosted/hibyos.make
-  else ifneq (,$(findstring fiio,$(APP_TYPE)))
-    include $(ROOTDIR)/firmware/target/hosted/fiio/fiio.make
-  else ifneq (,$(findstring ingenic_x1000,$(MANUFACTURER)))
-    include $(ROOTDIR)/firmware/target/mips/ingenic_x1000/x1000boot.make
-  else
-    include $(APPSDIR)/bootloader.make
-  endif
-else ifneq (,$(findstring checkwps,$(APP_TYPE)))
-  include $(APPSDIR)/checkwps.make
-  include $(ROOTDIR)/lib/skin_parser/skin_parser.make
-else ifneq (,$(findstring database,$(APP_TYPE)))
-  include $(APPSDIR)/database.make
-else ifneq (,$(findstring warble,$(APP_TYPE)))
-  include $(ROOTDIR)/lib/rbcodec/test/warble.make
-  include $(ROOTDIR)/lib/tlsf/libtlsf.make
-  include $(ROOTDIR)/lib/rbcodec/rbcodec.make
-else # core
-  include $(APPSDIR)/lang/lang.make
-  include $(APPSDIR)/apps.make
-  include $(ROOTDIR)/lib/rbcodec/rbcodec.make
-
-  # bootloaders don't get utf8proc
-  ifeq (,$(findstring checkwps,$(APP_TYPE)))
-    IS_GREATER := $(shell [ $(MEMORYSIZE) -gt 2 ] && echo true || echo false)
-    ifeq ($(IS_GREATER),true)
-      include $(ROOTDIR)/lib/utf8proc/utf8proc.make
-    endif
-  endif
-
-  ifneq (,$(findstring sdl,$(APP_TYPE)))
-    # SDL application: link the final binary.
-.SECONDEXPANSION: # $$(OBJ) is not populated until after this
+ifneq (,$(findstring sdl,$(APP_TYPE)))
+  # SDL application: link the final binary with mutual Rust <-> C archive resolution.
+.SECONDEXPANSION:
 $(BUILDDIR)/$(BINARY): $$(OBJ) $(FIRMLIB) $(VOICESPEEXLIB) $(CORE_LIBS)
 ifeq ($(UNAME), Darwin)
 	$(call PRINTS,LD $(BINARY))$(CC) -o $@ $^ $(LDOPTS) $(GLOBAL_LDOPTS) -Wl,$(LDMAP_OPT),$(BUILDDIR)/rockbox.map
 else
-	$(call PRINTS,LD $(BINARY))$(CC) -o $@ -Wl,--start-group $^ -Wl,--end-group $(LDOPTS) $(GLOBAL_LDOPTS) \
+	$(call PRINTS,LD $(BINARY))$(CC) -o $@ $(filter -Wl%-u%,$(LDOPTS)) -Wl,--start-group $^ $(filter %.a,$(LDOPTS)) -Wl,--end-group $(filter-out %.a -Wl%-u%,$(LDOPTS)) $(GLOBAL_LDOPTS) \
 	-Wl,$(LDMAP_OPT),$(BUILDDIR)/rockbox.map
 endif
 	$(SILENT)$(call objcopy,$@,$@)
-  endif
-
-  ifneq (,$(findstring ypr0,$(APP_TYPE)))
-    include $(ROOTDIR)/firmware/target/hosted/samsungypr/ypr0/ypr0.make
-  endif
-
-  ifneq (,$(findstring ypr1,$(APP_TYPE)))
-    include $(ROOTDIR)/firmware/target/hosted/samsungypr/ypr1/ypr1.make
-  endif
-
-  ifneq (,$(findstring sonynwz,$(APP_TYPE)))
-    include $(ROOTDIR)/firmware/target/hosted/sonynwz/sonynwz.make
-  endif
-
-  ifneq (,$(findstring hiby_x1600,$(APP_TYPE)))
-    include $(ROOTDIR)/firmware/target/hosted/hiby/hiby.make
-  endif
-
-  ifneq (,$(findstring hibyos,$(APP_TYPE)))
-    include $(ROOTDIR)/firmware/target/hosted/hibyos.make
-  endif
-
-  ifneq (,$(findstring fiio,$(APP_TYPE)))
-    include $(ROOTDIR)/firmware/target/hosted/fiio/fiio.make
-  endif
-
-  ifneq (,$(findstring android_ndk, $(APP_TYPE)))
-    include $(ROOTDIR)/firmware/target/hosted/ibasso/android_ndk.make
-  else
-    ifneq (,$(findstring android, $(APP_TYPE)))
-	  include $(ROOTDIR)/android/android.make
-    endif
-  endif
-
-  ifneq (,$(findstring rgnano, $(MODELNAME)))
-	include $(ROOTDIR)/packaging/rgnano/rgnano.make
-  endif
-  ifneq (,$(findstring ctru, $(APP_TYPE)))
-  include $(ROOTDIR)/packaging/ctru/ctru.make
-  endif
-
-endif # bootloader
-
-# Include makefile for flashing/debugging with OpenOCD & GDB
-ifeq (echor1,$(MODELNAME))
-  include $(ROOTDIR)/tools/echoplayer/openocd.make
 endif
 
-# One or more subdir makefiles requested --gc-sections?
 ifdef CORE_GCSECTIONS
-  # Do not use '--gc-sections' when compiling sdl-sim
   ifneq ($(findstring sdl-sim, $(APP_TYPE)), sdl-sim)
     CORE_LDOPTS += -Wl,--gc-sections
   endif
-endif # CORE_GCSECTIONS
+endif
 
 OBJ := $(SRC:.c=.o)
 OBJ := $(OBJ:.S=.o)
-OBJ += $(BMP:.bmp=.o)
 OBJ := $(call full_path_subst,$(ROOTDIR)/%,$(BUILDDIR)/%,$(OBJ))
 
 build: $(TOOLS) $(BUILDDIR)/$(BINARY) $(CODECS) $(ROCKS) $(RBINFO)
@@ -208,12 +83,12 @@ $(DEPFILE) dep:
 	$(call mkdepfile,$(DEPFILE)_,$(SRC))
 	$(call mkdepfile,$(DEPFILE)_,$(OTHER_SRC:%.lua=))
 	$(call mkdepfile,$(DEPFILE)_,$(ASMDEFS_SRC))
-	$(call bmpdepfile,$(DEPFILE)_,$(BMP) $(PBMP))
 	@mv $(DEPFILE)_ $(DEPFILE)
 
 bin: $(DEPFILE) $(TOOLS) $(BUILDDIR)/$(BINARY) $(RBINFO)
 rocks: $(DEPFILE) $(TOOLS) $(ROCKS)
 codecs: $(DEPFILE) $(TOOLS) $(CODECS)
+c-core: $(DEPFILE) $(OBJ) $(FIRMLIB) $(CORE_LIBS) $(CODECS)
 tools: $(TOOLS)
 
 -include $(DEPFILE)
@@ -223,237 +98,24 @@ veryclean: clean
 
 clean::
 	$(SILENT)echo Cleaning build directory
-	$(SILENT)rm -rf rockbox.zip rockbox.7z rockbox.tar rockbox.tar.gz \
-		rockbox.tar.xz rockbox-full.* rockbox-fonts.* TAGS apps \
-		firmware tools comsim sim lang lib manual \
-		*.pdf *.a credits.raw rockbox.ipod bitmaps \
-		pluginbitmaps UI256.bmp rockbox-full.zip html txt \
-		rockbox-manual*.zip sysfont.h rockbox-info.txt voicefontids \
-		*.wav *.mp3 *.voice *.talk $(CLEANOBJS) \
-		$(LINKRAM) $(LINKROM) rockbox.elf rockbox.map rockbox.bin \
-		make.dep rombox.elf rombox.map rombox.bin romstart.txt \
-		$(BINARY) $(FLASHFILE) bootloader flash $(BOOTLINK) \
-		rockbox.apk lang_enum.h rbversion.h fontbundle.h 3ds rockbox.3dsx \
-		rockbox.bnr rockbox.cia rockbox.icn rockbox.smdh
-
-#### linking the binaries: ####
-
-.SECONDEXPANSION:
-
-ifeq (,$(findstring bootloader,$(APPSDIR)))
-# not bootloader
-
-OBJ += $(LANG_O)
-
-ifndef APP_TYPE
-
-## target build
-CONFIGFILE := $(FIRMDIR)/export/config/$(MODELNAME).h
-ifeq ($(wildcard $(FIRMDIR)/target/$(CPU)/$(MANUFACTURER)/app.lds),)
-RAMLDS := $(FIRMDIR)/target/$(CPU)/app.lds
-else
-RAMLDS := $(FIRMDIR)/target/$(CPU)/$(MANUFACTURER)/app.lds
-endif
-LINKRAM := $(BUILDDIR)/ram.link
-ROMLDS := $(FIRMDIR)/rom.lds
-LINKROM := $(BUILDDIR)/rom.link
-
-$(LINKRAM): $(RAMLDS) $(CONFIGFILE)
-	$(call PRINTS,PP $(@F))
-	$(call preprocess2file,$<,$@,)
-
-$(LINKROM): $(ROMLDS)
-	$(call PRINTS,PP $(@F))
-	$(call preprocess2file,$<,$@,)
-
-# Note: make sure -Wl,--gc-sections comes before -T in the linker options.
-# Having the latter first caused crashes on (at least) mini2g.
-$(BUILDDIR)/rockbox.elf : $$(OBJ) $(FIRMLIB) $(VOICESPEEXLIB) $(CORE_LIBS) $$(LINKRAM)
-	$(call PRINTS,LD $(@F))$(CC) $(GCCOPTS) -nostdlib -o $@ $(OBJ) \
-		-L$(BUILDDIR)/firmware \
-		-L$(RBCODEC_BLD)/codecs $(call a2lnk, $(VOICESPEEXLIB)) \
-		-L$(BUILDDIR)/lib $(call a2lnk, $(CORE_LIBS)) \
-		-lgcc $(CORE_LDOPTS) -T$(LINKRAM) \
-		-Wl,-Map,$(BUILDDIR)/rockbox.map
-
-$(BUILDDIR)/rombox.elf : $$(OBJ) $(FIRMLIB) $(VOICESPEEXLIB) $(CORE_LIBS) $$(LINKROM)
-	$(call PRINTS,LD $(@F))$(CC) $(GCCOPTS) -nostdlib -o $@ $(OBJ) \
-		-L$(BUILDDIR)/firmware \
-		-L$(RBCODEC_BLD)/codecs $(call a2lnk, $(VOICESPEEXLIB)) \
-		-L$(BUILDDIR)/lib $(call a2lnk, $(CORE_LIBS)) \
-		-lgcc $(CORE_LDOPTS) -T$(LINKROM) \
-		-Wl,-Map,$(BUILDDIR)/rombox.map
-
-$(BUILDDIR)/rockbox.bin : $(BUILDDIR)/rockbox.elf
-	$(call PRINTS,OC $(@F))$(call objcopy,$<,$@)
-
-$(BUILDDIR)/rombox.bin : $(BUILDDIR)/rombox.elf
-	$(call PRINTS,OC $(@F))$(call objcopy,$<,$@)
-
-$(BUILDDIR)/$(BINARY) : $(BUILDDIR)/rockbox.bin $(FLASHFILE)
-	$(call PRINTS,SCRAMBLE $(notdir $@)) $(MKFIRMWARE) $< $@
-
-$(MAXOUTFILE):
-	$(call PRINTS,Creating $(@F))
-	$(SILENT)echo '#include "config.h"' > $(MAXINFILE)
-	$(SILENT)echo "ROM_START" >> $(MAXINFILE)
-	$(call preprocess2file,$(MAXINFILE),$(MAXOUTFILE))
-	$(SILENT)rm $(MAXINFILE)
-
-# iriver
-$(BUILDDIR)/rombox.iriver: $(BUILDDIR)/rombox.bin
-	$(call PRINTS,Build ROM file)$(MKFIRMWARE) $< $@
-
-endif # !APP_TYPE
-endif # !bootloader
-
+	$(SILENT)rm -rf TAGS apps firmware tools sim lib \
+		*.a rockbox-info.txt $(CLEANOBJS) \
+		rockbox.elf rockbox.map rockbox.bin make.dep \
+		$(BINARY) rbversion.h
 
 tags:
 	$(SILENT)rm -f TAGS
 	$(SILENT)etags -o $(BUILDDIR)/TAGS $(filter-out %.o,$(SRC) $(OTHER_SRC))
 
-zip: $(BUILDDIR)/uipod.zip
-7zip: $(BUILDDIR)/rockbox.7z
-tar: $(BUILDDIR)/rockbox.tar
-
-fontzip: BUILDZIPOPTS=-f 1
-fontzip: ZIPFILESUFFIX=-fonts
-fontzip: NODEPS=1
-fontzip: zip
-
-font7zip: BUILDZIPOPTS=-f 1
-font7zip: ZIPFILESUFFIX=-fonts
-font7zip: NODEPS=1
-font7zip: 7zip
-
-fullzip: BUILDZIPOPTS=-f 2
-fullzip: ZIPFILESUFFIX=-full
-fullzip: zip
-
-full7zip: BUILDZIPOPTS=-f 2
-full7zip: ZIPFILESUFFIX=-full
-full7zip: 7zip
-
-fulltar: BUILDZIPOPTS=-f 2
-fulltar: ZIPFILESUFFIX=-full
-fulltar: tar
-
-ifneq ($(NODEPS),)
-$(BUILDDIR)/uipod.zip:
-else
-$(BUILDDIR)/uipod.zip: build
-endif
-	$(call PRINTS,ZIP uipod$(ZIPFILESUFFIX).zip)
-	$(SILENT)$(TOOLSDIR)/buildzip.pl $(VERBOSEOPT) --app=$(APPLICATION) -m \"$(MODELNAME)\" -i \"$(TARGET_ID)\" -o $(BUILDDIR)/uipod$(ZIPFILESUFFIX).zip -r "$(ROOTDIR)" --rbdir="$(RBDIR)" $(BUILDZIPOPTS) $(TARGET) $(BINARY)
-
-mapzip:
-	$(SILENT)find . -name "*.map" | xargs zip rockbox-maps.zip
-
-elfzip:
-	$(SILENT)find . -name "*.elf" | xargs zip rockbox-elfs.zip
-
-ifneq ($(NODEPS),)
-$(BUILDDIR)/rockbox.7z:
-else
-$(BUILDDIR)/rockbox.7z: build
-endif
-	$(call PRINTS,7Z rockbox$(ZIPFILESUFFIX).7z)
-	$(SILENT)$(TOOLSDIR)/buildzip.pl $(VERBOSEOPT) --app=$(APPLICATION) -m \"$(MODELNAME)\" -i \"$(TARGET_ID)\"  -o $(BUILDDIR)/rockbox$(ZIPFILESUFFIX).7z  -z "7za a -mx=9" -r "$(ROOTDIR)" --rbdir="$(RBDIR)" $(BUILDZIPOPTS) $(TARGET) $(BINARY)
-
-ifneq ($(NODEPS),)
-$(BUILDDIR)/rockbox.tar:
-else
-$(BUILDDIR)/rockbox.tar: build
-endif
-	$(SILENT)rm -f rockbox.tar
-	$(call PRINTS,TAR $(notdir $@))
-	$(SILENT)$(TOOLSDIR)/buildzip.pl $(VERBOSEOPT) --app=$(APPLICATION) -m \"$(MODELNAME)\" -i \"$(TARGET_ID)\"  -o $(BUILDDIR)/rockbox$(ZIPFILESUFFIX).tar -z "tar -cf" -r "$(ROOTDIR)" --rbdir="$(RBDIR)" $(BUILDZIPOPTS) $(TARGET) $(BINARY)
-
-fullgzip: ZIPFILESUFFIX=-full
-fullgzip: fulltar gzip
-fullxz: ZIPFILESUFFIX=-full
-fullxz: fulltar xz
-
-gzip: tar
-	$(call PRINTS,GZIP rockbox$(ZIPFILESUFFIX).tar.gz)
-	$(SILENT)gzip -f9 rockbox$(ZIPFILESUFFIX).tar
-
-xz: tar
-	$(call PRINTS,XZ rockbox$(ZIPFILESUFFIX).tar.xz)
-	$(SILENT)xz -f rockbox$(ZIPFILESUFFIX).tar
-
-manual manual-pdf:
-	$(SILENT)$(MAKE) -C $(MANUALDIR) OBJDIR=$(BUILDDIR)/manual manual-pdf
-manual-html:
-	$(SILENT)$(MAKE) -C $(MANUALDIR) OBJDIR=$(BUILDDIR)/manual manual-html
-manual-zhtml: manual-zip
-manual-txt:
-	$(SILENT)$(MAKE) -C $(MANUALDIR) OBJDIR=$(BUILDDIR)/manual manual-txt
-manual-ztxt:
-	$(SILENT)$(MAKE) -C $(MANUALDIR) OBJDIR=$(BUILDDIR)/manual manual-txt-zip
-manual-zip:
-	$(SILENT)$(MAKE) -C $(MANUALDIR) OBJDIR=$(BUILDDIR)/manual manual-zip
-manual-7zip:
-	$(SILENT)$(MAKE) -C $(MANUALDIR) OBJDIR=$(BUILDDIR)/manual manual-7zip
-
-ifeq (,$(findstring android, $(APP_TYPE)))
-
-simext1:
-	$(SILENT)mkdir -p $@
-
-bininstall: $(BUILDDIR)/$(BINARY)
-	@echo "Installing your rockbox binary in your '$(RBPREFIX)' dir"
-	$(SILENT)cp $(BINARY) "$(RBPREFIX)/.rockbox/"
-
-install: simext1
-	@echo "Installing your build in your '$(RBPREFIX)' dir"
-	$(SILENT)$(TOOLSDIR)/buildzip.pl $(VERBOSEOPT) --app=$(APPLICATION) -m "$(MODELNAME)" -i "$(TARGET_ID)" $(INSTALL) -z "zip -r0" -r "$(ROOTDIR)" --rbdir="$(RBDIR)" -f 0 $(TARGET) $(BINARY)
-
-fullinstall: simext1
-	@echo "Installing a full setup in your '$(RBPREFIX)' dir"
-	$(SILENT)$(TOOLSDIR)/buildzip.pl $(VERBOSEOPT) --app=$(APPLICATION) -m "$(MODELNAME)" -i "$(TARGET_ID)" $(INSTALL) -z "zip -r0" -r "$(ROOTDIR)" --rbdir="$(RBDIR)" -f 2 $(TARGET) $(BINARY)
-
-symlinkinstall: simext1
-	@echo "Installing a full setup with links in your '$(RBPREFIX)' dir"
-	$(SILENT)$(TOOLSDIR)/buildzip.pl $(VERBOSEOPT) --app=$(APPLICATION) -m "$(MODELNAME)" -i "$(TARGET_ID)" $(INSTALL) -z "zip -r0" -r "$(ROOTDIR)" --rbdir="$(RBDIR)" -f 2 $(TARGET) $(BINARY) -l
-endif
-
 help:
-	@echo "A few helpful make targets"
-	@echo ""
-	@echo "all            - builds a full Rockbox (default), including tools"
-	@echo "bin            - builds only the Rockbox.<target name> file"
-	@echo "rocks          - builds only plugins"
-	@echo "codecs         - builds only codecs"
-	@echo "dep            - regenerates make dependency database"
-	@echo "clean          - cleans a build directory (not tools)"
-	@echo "veryclean      - cleans the build and tools directories"
-	@echo "manual         - builds a manual (pdf)"
-	@echo "manual-html    - HTML manual"
-	@echo "manual-zip     - HTML manual (zipped)"
-	@echo "manual-7zip    - HTML manual (7zipped)"
-	@echo "manual-txt     - txt manual"
-	@echo "zip            - creates a rockbox.zip of your build (no fonts)"
-	@echo "gzip           - creates a rockbox.tar.gz of your build (no fonts)"
-	@echo "xz             - creates a rockbox.tar.xz of your build (no fonts)"
-	@echo "7zip           - creates a rockbox.7z of your build (no fonts)"
-	@echo "fullzip        - creates a rockbox-full.zip of your build (with fonts)"
-	@echo "full7zip       - creates a rockbox-full.zip of your build (with fonts)"
-	@echo "fullgzip       - creates a rockbox-full.tar.gz of your build (with fonts)"
-	@echo "fullxz         - creates a rockbox-full.tar.xz of your build (with fonts)"
-	@echo "fontzip        - creates rockbox-fonts.zip"
-	@echo "font7zip       - creates rockbox-fonts.7zip"
-	@echo "mapzip         - creates rockbox-maps.zip with all .map files"
-	@echo "elfzip         - creates rockbox-elfs.zip with all .elf files"
-	@echo "tools          - builds the tools only"
-	@echo "install        - installs your build (at \$$PREFIX, defaults to simdisk/ for simulators (no fonts))"
-	@echo "fullinstall    - installs your build (like install, but with fonts)"
-	@echo "symlinkinstall - like fullinstall, but with links instead of copying files. (Good for developing on simulator)"
-	@echo "reconf         - rerun configure with the same selection"
+	@echo "UIPod C audio/DSP/codec build targets:"
+	@echo "  all     - builds $(BINARY), .codec plugins, and rockbox-info.txt"
+	@echo "  bin     - builds $(BINARY) and rockbox-info.txt"
+	@echo "  codecs  - builds .codec audio decoder plugins"
+	@echo "  dep     - regenerates make dependency database"
+	@echo "  clean   - cleans build directory"
+	@echo "  reconf  - reruns tools/configure"
 
-### general compile rules:
-
-# when source and object are in different locations (normal):
 $(BUILDDIR)/%.o: $(ROOTDIR)/%.c
 	$(SILENT)mkdir -p $(dir $@)
 	$(call PRINTS,CC $(subst $(ROOTDIR)/,,$<))$(CC) $(CFLAGS) -c $< -o $@
@@ -462,13 +124,6 @@ $(BUILDDIR)/%.o: $(ROOTDIR)/%.S
 	$(SILENT)mkdir -p $(dir $@)
 	$(call PRINTS,CC $(subst $(ROOTDIR)/,,$<))$(CC) $(CFLAGS) -c $< -o $@
 
-# generated definitions for use in .S files
-$(BUILDDIR)/%_asmdefs.h: $(ROOTDIR)/%_asmdefs.c
-	$(call PRINTS,ASMDEFS $(@F))
-	$(SILENT)mkdir -p $(dir $@)
-	$(call asmdefs2file,$<,$@)
-
-# when source and object are both in BUILDDIR (generated code):
 %.o: %.c
 	$(SILENT)mkdir -p $(dir $@)
 	$(call PRINTS,CC $(subst $(ROOTDIR)/,,$<))$(CC) $(CFLAGS) -c $< -o $@
@@ -483,4 +138,4 @@ ifneq (reconf,$(MAKECMDGOALS))
 endif
 
 reconf:
-	$(SILENT$)$(TOOLSDIR)/configure $(CONFIGURE_OPTIONS)
+	$(SILENT)$(TOOLSDIR)/configure $(CONFIGURE_OPTIONS)

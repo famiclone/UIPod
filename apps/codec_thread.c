@@ -32,7 +32,7 @@
 #include "buffering.h"
 #include "dsp_core.h"
 #include "metadata.h"
-#include "settings.h"
+#include "uipod_legacy_audio_bridge.h"
 #include "uipod_dj.h"
 
 /* Define LOGF_ENABLE to enable logf output in this file */

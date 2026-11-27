@@ -1,3 +1,5 @@
+use std::sync::Arc;
+use uipod_core::TrackItem;
 use uipod_ui::image_decode::decode_image_rgb24;
 
 #[derive(Debug, Clone)]
@@ -18,7 +20,40 @@ pub struct Track {
     pub samplerate: String,
     pub duration_ms: u32,
     pub is_user_file: bool,
-    pub art_rgb24: Option<Vec<u8>>, // 256 * 256 * 3
+    pub art_rgb24: Option<Arc<[u8]>>, // 256 * 256 * 3
+}
+
+impl Track {
+    pub fn canonical_uri(&self) -> String {
+        self.uri
+            .clone()
+            .unwrap_or_else(|| format!("/mnt/SDCARD/Media/Music/{}.{}", self.title, self.codec.to_ascii_lowercase()))
+    }
+
+    pub fn to_track_item(&self) -> TrackItem {
+        let is_nsf = self.codec.eq_ignore_ascii_case("NSF");
+        TrackItem {
+            id: format!("wasm:{}", self.id),
+            uri: self.canonical_uri(),
+            title: self.title.clone(),
+            artist: self.artist.clone(),
+            album: self.album.clone(),
+            genre: self.genre.clone(),
+            codec: self.codec.clone(),
+            bitdepth: self.bitdepth.clone(),
+            samplerate: self.samplerate.clone(),
+            duration_ms: self.duration_ms,
+            track_num: (self.id + 1) as u32,
+            disc_num: 1,
+            is_nsf,
+            nsf_subtrack: self.subtrack_index,
+            nsf_is_sfx: self.is_sfx,
+            nsf_chip_flags: self.chip_flags,
+            nsf_loop_ms: self.loop_point_ms,
+            is_remote: false,
+            is_cached: true,
+        }
+    }
 }
 
 /// Resizes an arbitrary decoded RGB24 image into `256x256` RGB24 using center-crop + bilinear filter.
@@ -58,9 +93,9 @@ pub fn resize_rgb24_to_256(src_w: u32, src_h: u32, src: &[u8]) -> Vec<u8> {
     out
 }
 
-pub fn decode_cover_256(bytes: &[u8]) -> Option<Vec<u8>> {
+pub fn decode_cover_256(bytes: &[u8]) -> Option<Arc<[u8]>> {
     let (w, h, rgb) = decode_image_rgb24(bytes)?;
-    Some(resize_rgb24_to_256(w, h, &rgb))
+    Some(Arc::from(resize_rgb24_to_256(w, h, &rgb)))
 }
 
 /// Generates crisp, high-contrast procedural 256x256 RGB24 cover artwork tailored to look awesome
@@ -191,7 +226,7 @@ pub fn built_in_demo_tracks() -> Vec<Track> {
             samplerate: "44.1kHz".to_string(),
             duration_ms: 23_220,
             is_user_file: false,
-            art_rgb24: Some(generate_procedural_cover(1)),
+            art_rgb24: Some(Arc::from(generate_procedural_cover(1))),
         },
         Track {
             id: 1,
@@ -209,7 +244,7 @@ pub fn built_in_demo_tracks() -> Vec<Track> {
             samplerate: "44.1kHz".to_string(),
             duration_ms: 23_325,
             is_user_file: false,
-            art_rgb24: Some(generate_procedural_cover(3)),
+            art_rgb24: Some(Arc::from(generate_procedural_cover(3))),
         },
         Track {
             id: 2,
@@ -227,7 +262,7 @@ pub fn built_in_demo_tracks() -> Vec<Track> {
             samplerate: "44.1kHz".to_string(),
             duration_ms: 52_723,
             is_user_file: false,
-            art_rgb24: Some(generate_procedural_cover(2)),
+            art_rgb24: Some(Arc::from(generate_procedural_cover(2))),
         },
         Track {
             id: 3,
@@ -245,7 +280,7 @@ pub fn built_in_demo_tracks() -> Vec<Track> {
             samplerate: "44.1kHz".to_string(),
             duration_ms: 65_907,
             is_user_file: false,
-            art_rgb24: Some(generate_procedural_cover(0)),
+            art_rgb24: Some(Arc::from(generate_procedural_cover(0))),
         },
     ]
 }

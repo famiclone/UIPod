@@ -30,8 +30,6 @@
 #include <stdarg.h>
 #include "config.h"
 #include "system.h"
-#include "font.h"
-#include "lcd.h"
 #include "logf.h"
 #include "serial.h"
 #include "vuprintf.h"
@@ -106,56 +104,24 @@ void _logf(const char *fmt, ...)
 
 void logf_panic_dump(int *y)
 {
-    int i;
-    /* nothing to print ? */
-    if(logfindex == 0 && !logfwrap)
-    {
-        lcd_puts(1, (*y)++, "no logf data");
-        lcd_update();
+    if (y)
+        (*y)++;
+    if (logfindex == 0 && !logfwrap)
         return;
-    }
 
-    /* Explicitly null-terminate our buffer */
     logfbuffer[MAX_LOGF_SIZE] = 0;
-
-    lcd_puts(1, (*y)++, "start of logf data");
-    lcd_update();
-
-    /* The intent is to dump the newest log entries first! */
-    i = logfindex - 2; /* The last actual characer (i.e. not '\0') */
-    while(i >= 0)
+    fprintf(stderr, "--- start of logf data ---\n");
+    int i = logfindex - 2;
+    while (i >= 0)
     {
-        while(logfbuffer[i] != 0 && i>=0)
-        {
+        while (logfbuffer[i] != 0 && i >= 0)
             i--;
-        }
-        if(strlen( &logfbuffer[i + 1]) > 0)
-        {
-            lcd_puts(1, (*y)++, &logfbuffer[i + 1]);
-            lcd_update();
-        }
+        if (strlen((const char *)&logfbuffer[i + 1]) > 0)
+            fprintf(stderr, "%s\n", &logfbuffer[i + 1]);
         i--;
     }
-    if(logfwrap)
-    {
-        i = MAX_LOGF_SIZE - 1;
-        while(i >= logfindex)
-        {
-            while(logfbuffer[i] != 0 && i >= logfindex)
-            {
-                i--;
-            }
-            if(strlen( &logfbuffer[i + 1]) > 0)
-            {
-                lcd_putsf(1, (*y)++, "%*s", (MAX_LOGF_SIZE-i), &logfbuffer[i + 1]);
-                lcd_update();
-            }
-        }
-        i--;
-    }
-
-    lcd_puts(1, (*y)++, "end of logf data");
-    lcd_update();
+    fprintf(stderr, "--- end of logf data ---\n");
+    fflush(stderr);
 }
 #endif
 

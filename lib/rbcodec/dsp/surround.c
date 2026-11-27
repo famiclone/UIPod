@@ -17,12 +17,14 @@
  * KIND, either express or implied.
  *
  ****************************************************************************/
+#include <stdbool.h>
+#include <stddef.h>
 #include "surround.h"
 #include "config.h"
 #include "fixedpoint.h"
 #include "fracmul.h"
-#include "settings.h"
 #include "dsp_proc_entry.h"
+#include "dsp_misc.h"
 #include "dsp_filter.h"
 #include "core_alloc.h"
 

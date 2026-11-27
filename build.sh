@@ -66,26 +66,22 @@ docker run --rm \
   # the sysroot's broken sdl2-config, so do NOT prepend \$SYSROOT/usr/bin here.
   if [ ! -f $BUILD_DIR/Makefile ] || \
      ! grep -q libuipod_ffi $BUILD_DIR/Makefile || \
+     ! grep -q -- '-Wl,-u,main' $BUILD_DIR/Makefile || \
      ! grep -q -- '-lgcc_s' $BUILD_DIR/Makefile || \
-     grep -q libprojectM $BUILD_DIR/Makefile || \
+     grep -q 'recorder:gui' $BUILD_DIR/Makefile || \
+     grep -q 'apps/main.o' $BUILD_DIR/make.dep 2>/dev/null || \
      ! grep -q 'RBDIR=/tmp/uipod' $BUILD_DIR/Makefile; then
-    rm -rf $BUILD_DIR/apps $BUILD_DIR/firmware $BUILD_DIR/Makefile $BUILD_DIR/autoconf.h $BUILD_DIR/make.dep
+    rm -rf $BUILD_DIR/apps $BUILD_DIR/firmware $BUILD_DIR/lang $BUILD_DIR/bitmaps $BUILD_DIR/lib/skin_parser $BUILD_DIR/Makefile $BUILD_DIR/autoconf.h $BUILD_DIR/make.dep
     cd $BUILD_DIR
     ../tools/configure --target=$TARGET_ID --type=N
   else
     cd $BUILD_DIR
-  fi
-  if [ -f /build/tools/bmp2rb ] && ! head -c 4 /build/tools/bmp2rb 2>/dev/null | grep -q 'ELF'; then
-    rm -f /build/tools/bmp2rb /build/tools/codepages /build/tools/rdf2binary \
-          /build/tools/convbdf /build/tools/scramble /build/tools/mkboot /build/tools/*.o
   fi
   rm -f rbversion.h firmware/common/version.o
   if [ -f uipod ] && [ /build/target/aarch64-unknown-linux-gnu/release/libuipod_ffi.a -nt uipod ]; then
     rm -f uipod
   fi
   make -j$JOBS VERSION=\"\$VERSION\"
-  # Produce the runtime zip package.sh assembles the .pak from.
-  make fullzip VERSION=\"\$VERSION\"
   # uMTP-Responder (USB file transfer), built out of tree from lib/umtprd.
   # cp -a keeps the sources' mtimes, so an unchanged tree doesn't rebuild.
   cd /build
@@ -97,4 +93,4 @@ docker run --rm \
   make -C lib/tplayer_plugins -j$JOBS CC=\${CROSS_COMPILE}gcc OUT=/build/$BUILD_DIR/tplayer_plugins
 "
 
-echo ">> Done. Binary: $BUILD_DIR/uipod (runtime zip: $BUILD_DIR/uipod-full.zip)"
+echo ">> Done. Binary: $BUILD_DIR/uipod (codecs: $BUILD_DIR/lib/rbcodec/codecs/*.codec)"

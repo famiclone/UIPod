@@ -22,7 +22,6 @@
 
 #include "config.h"
 #include "kernel.h"
-#include "button.h"
 
 /** USB introduction
  * Targets which do not have any hardware support for USB, and cannot even detect

@@ -7,7 +7,7 @@ pub mod config;
 pub mod json;
 pub mod queue;
 
-use std::ffi::{c_char, CStr, CString};
+use std::ffi::{c_char, CStr};
 use std::path::PathBuf;
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
@@ -22,29 +22,6 @@ use json::{
 use queue::{ActiveTrackSession, QueuedScrobble, ScrobbleQueue};
 
 const LB_USER_AGENT: &str = "UIPod/0.5";
-
-#[repr(C)]
-#[derive(Clone, Copy)]
-pub struct TpLbHttpVtable {
-    pub http_request: unsafe extern "C" fn(
-        is_https: u8,
-        host: *const c_char,
-        port: u16,
-        method: *const c_char,
-        path_and_query: *const c_char,
-        extra_headers: *const c_char,
-        req_body: *const u8,
-        req_body_len: usize,
-        allow_self_signed: u8,
-        timeout_ms: i32,
-        out_status: *mut i32,
-        out_data: *mut *mut u8,
-        out_len: *mut usize,
-        err_buf: *mut c_char,
-        err_cap: usize,
-    ) -> i32,
-    pub http_free: unsafe extern "C" fn(ptr: *mut u8),
-}
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -68,13 +45,75 @@ struct PendingNowPlaying {
     duration_ms: u64,
 }
 
-#[derive(Clone, Copy)]
-struct Transport {
-    vt: TpLbHttpVtable,
+pub trait LbHttpTransport: Send + Sync + 'static {
+    #[allow(clippy::too_many_arguments)]
+    fn http_exchange(
+        &self,
+        is_https: bool,
+        host: &str,
+        port: u16,
+        method: &str,
+        path_and_query: &str,
+        extra_headers: &str,
+        body: Option<&[u8]>,
+        allow_self_signed: bool,
+        timeout_ms: i32,
+    ) -> Result<(i32, Vec<u8>), String>;
 }
 
-unsafe impl Send for Transport {}
-unsafe impl Sync for Transport {}
+struct DefaultLbTransport;
+
+impl LbHttpTransport for DefaultLbTransport {
+    fn http_exchange(
+        &self,
+        is_https: bool,
+        host: &str,
+        port: u16,
+        method: &str,
+        path_and_query: &str,
+        extra_headers: &str,
+        body: Option<&[u8]>,
+        allow_self_signed: bool,
+        timeout_ms: i32,
+    ) -> Result<(i32, Vec<u8>), String> {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let resp = uipod_net::request(
+                method,
+                is_https,
+                host,
+                port,
+                path_and_query,
+                extra_headers,
+                body,
+                allow_self_signed,
+                timeout_ms,
+                None,
+            )
+            .map_err(|e| e.to_string())?;
+            Ok((resp.status as i32, resp.body))
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = (
+                is_https,
+                host,
+                port,
+                method,
+                path_and_query,
+                extra_headers,
+                body,
+                allow_self_signed,
+                timeout_ms,
+            );
+            Err("HTTP unsupported on wasm32".to_string())
+        }
+    }
+}
+
+struct Transport {
+    inner: Box<dyn LbHttpTransport>,
+}
 
 #[derive(Debug)]
 enum RequestFailure {
@@ -158,57 +197,22 @@ impl Transport {
         let pq = url.endpoint_path(endpoint_suffix);
         let hdrs = build_lb_headers(token, is_post)?;
 
-        let c_host =
-            CString::new(url.host.as_str()).map_err(|_| RequestFailure::Network("Invalid host".into()))?;
-        let c_method =
-            CString::new(method).map_err(|_| RequestFailure::Network("Invalid method".into()))?;
-        let c_pq =
-            CString::new(pq.as_str()).map_err(|_| RequestFailure::Network("Invalid path".into()))?;
-        let c_hdr =
-            CString::new(hdrs.as_str()).map_err(|_| RequestFailure::Network("Invalid headers".into()))?;
-
-        let (body_ptr, body_len) = match json_body {
-            Some(b) if !b.is_empty() => (b.as_bytes().as_ptr(), b.len()),
-            _ => (std::ptr::null(), 0usize),
-        };
-
-        let mut status: i32 = 0;
-        let mut out_ptr: *mut u8 = std::ptr::null_mut();
-        let mut out_len: usize = 0;
-        let mut err_buf = [0u8; 160];
-
-        let rc = unsafe {
-            (self.vt.http_request)(
-                if url.is_https { 1 } else { 0 },
-                c_host.as_ptr(),
+        let (status, resp_bytes) = self
+            .inner
+            .http_exchange(
+                url.is_https,
+                &url.host,
                 url.port,
-                c_method.as_ptr(),
-                c_pq.as_ptr(),
-                c_hdr.as_ptr(),
-                body_ptr,
-                body_len,
-                if allow_self_signed { 1 } else { 0 },
+                method,
+                &pq,
+                &hdrs,
+                json_body.filter(|b| !b.is_empty()).map(|b| b.as_bytes()),
+                allow_self_signed,
                 timeout_ms,
-                &mut status,
-                &mut out_ptr,
-                &mut out_len,
-                err_buf.as_mut_ptr() as *mut c_char,
-                err_buf.len(),
             )
-        };
+            .map_err(RequestFailure::Network)?;
 
-        let resp_bytes = if !out_ptr.is_null() && out_len > 0 {
-            let v = unsafe { std::slice::from_raw_parts(out_ptr, out_len) }.to_vec();
-            unsafe { (self.vt.http_free)(out_ptr) };
-            v
-        } else {
-            if !out_ptr.is_null() {
-                unsafe { (self.vt.http_free)(out_ptr) };
-            }
-            Vec::new()
-        };
-
-        if status > 0 && (status < 200 || status >= 300) {
+        if status > 0 && !(200..300).contains(&status) {
             if let Some(mut api_err) = decode_error_body(&resp_bytes) {
                 if api_err.code <= 0 {
                     api_err.code = status;
@@ -241,13 +245,6 @@ impl Transport {
             return Err(RequestFailure::HttpStatus(status, msg));
         }
 
-        if rc != 0 {
-            return Err(RequestFailure::Network(c_buf_to_string(
-                &err_buf,
-                "Connection failed",
-            )));
-        }
-
         Ok(resp_bytes)
     }
 }
@@ -275,16 +272,6 @@ fn c_str_to_string(ptr: *const c_char) -> String {
     unsafe { CStr::from_ptr(ptr) }
         .to_string_lossy()
         .into_owned()
-}
-
-fn c_buf_to_string(buf: &[u8], fallback: &str) -> String {
-    let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
-    let s = String::from_utf8_lossy(&buf[..end]).trim().to_string();
-    if s.is_empty() {
-        fallback.to_string()
-    } else {
-        s
-    }
 }
 
 fn write_c_str(dst: *mut c_char, cap: usize, s: &str) -> usize {
@@ -637,13 +624,7 @@ fn sync_now_with(
 // ---- C ABI (`tp_listenbrainz_*`) --------------------------------------------
 
 #[no_mangle]
-pub unsafe extern "C" fn tp_listenbrainz_init(
-    queue_file_path: *const c_char,
-    vt: *const TpLbHttpVtable,
-) -> bool {
-    if vt.is_null() {
-        return false;
-    }
+pub unsafe extern "C" fn tp_listenbrainz_init(queue_file_path: *const c_char) -> bool {
     let q_path = c_str_to_string(queue_file_path);
     let store_path = if q_path.trim().is_empty() {
         None
@@ -661,7 +642,9 @@ pub unsafe extern "C" fn tp_listenbrainz_init(
     }
 
     let _ = GLOBAL_LB.set(GlobalListenBrainz {
-        transport: Transport { vt: unsafe { *vt } },
+        transport: Transport {
+            inner: Box::new(DefaultLbTransport),
+        },
         state: Mutex::new(ListenBrainzState {
             cfg: ListenBrainzConfig::default(),
             queue: ScrobbleQueue::new(store_path),
@@ -1024,75 +1007,50 @@ mod tests {
     static MOCK_REQS: Mutex<Vec<CapturedReq>> = Mutex::new(Vec::new());
     static MOCK_RESPS: Mutex<Vec<(i32, i32, String)>> = Mutex::new(Vec::new());
 
-    unsafe extern "C" fn mock_http_req(
-        is_https: u8,
-        host: *const c_char,
-        port: u16,
-        method: *const c_char,
-        path_and_query: *const c_char,
-        extra_headers: *const c_char,
-        req_body: *const u8,
-        req_body_len: usize,
-        _allow_self_signed: u8,
-        _timeout_ms: i32,
-        out_status: *mut i32,
-        out_data: *mut *mut u8,
-        out_len: *mut usize,
-        err_buf: *mut c_char,
-        err_cap: usize,
-    ) -> i32 {
-        let body_str = if !req_body.is_null() && req_body_len > 0 {
-            String::from_utf8_lossy(unsafe { std::slice::from_raw_parts(req_body, req_body_len) })
-                .into_owned()
-        } else {
-            String::new()
-        };
-        MOCK_REQS.lock().unwrap().push(CapturedReq {
-            is_https: is_https != 0,
-            host: c_str_to_string(host),
-            port,
-            method: c_str_to_string(method),
-            path: c_str_to_string(path_and_query),
-            headers: c_str_to_string(extra_headers),
-            body: body_str,
-        });
+    struct MockLbTransport;
 
-        let (rc, status, resp_body) = MOCK_RESPS.lock().unwrap().remove(0);
-        if status <= 0 && rc != 0 {
-            write_c_str(err_buf, err_cap, &resp_body);
-            return rc;
-        }
-        unsafe { *out_status = status };
-        if rc != 0 {
-            write_c_str(err_buf, err_cap, &format!("HTTP {status}"));
-        }
-        let bytes = resp_body.into_bytes().into_boxed_slice();
-        let len = bytes.len();
-        let raw = Box::into_raw(bytes) as *mut u8;
-        unsafe {
-            *out_data = raw;
-            *out_len = len;
-        }
-        rc
-    }
+    impl LbHttpTransport for MockLbTransport {
+        fn http_exchange(
+            &self,
+            is_https: bool,
+            host: &str,
+            port: u16,
+            method: &str,
+            path_and_query: &str,
+            extra_headers: &str,
+            body: Option<&[u8]>,
+            _allow_self_signed: bool,
+            _timeout_ms: i32,
+        ) -> Result<(i32, Vec<u8>), String> {
+            let body_str = body
+                .map(|b| String::from_utf8_lossy(b).into_owned())
+                .unwrap_or_default();
+            MOCK_REQS.lock().unwrap().push(CapturedReq {
+                is_https,
+                host: host.to_string(),
+                port,
+                method: method.to_string(),
+                path: path_and_query.to_string(),
+                headers: extra_headers.to_string(),
+                body: body_str,
+            });
 
-    unsafe extern "C" fn mock_http_free(ptr: *mut u8) {
-        if !ptr.is_null() {
-            // Leak-free enough for tiny unit test buffers; allocated from boxed slice
-            let _ = ptr;
+            let (rc, status, resp_body) = MOCK_RESPS.lock().unwrap().remove(0);
+            if status <= 0 && rc != 0 {
+                return Err(resp_body);
+            }
+            Ok((status, resp_body.into_bytes()))
         }
     }
 
     fn make_test_state(token: &str, username: &str) -> (Transport, Mutex<ListenBrainzState>) {
-        let vt = TpLbHttpVtable {
-            http_request: mock_http_req,
-            http_free: mock_http_free,
-        };
         let mut cfg = ListenBrainzConfig::default();
         cfg.user_token = token.to_string();
         cfg.username = username.to_string();
         (
-            Transport { vt },
+            Transport {
+                inner: Box::new(MockLbTransport),
+            },
             Mutex::new(ListenBrainzState {
                 cfg,
                 queue: ScrobbleQueue::new(None),

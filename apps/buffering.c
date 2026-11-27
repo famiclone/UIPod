@@ -28,11 +28,16 @@
 #include "file.h"
 #include "appevents.h"
 #include "metadata.h"
-#include "bmp.h"
 #include "buffering.h"
 #include "linked_list.h"
-#include "uipod_navidrome.h"
-#include "uipod_jellyfin.h"
+#include "uipod_legacy_audio_bridge.h"
+
+/* Minimal bitmap header stub for legacy `TYPE_BITMAP` pointer relocation */
+struct bitmap {
+    int width;
+    int height;
+    unsigned char *data;
+};
 
 /* Define LOGF_ENABLE to enable logf output in this file */
 /* #define LOGF_ENABLE */
@@ -645,10 +650,7 @@ static bool buffer_handle(int handle_id, size_t to_buffer)
         struct mp3entry *meta_id3 = ringbuf_ptr(h->data);
         get_metadata_ex(meta_id3,
                         h->fd, h->path, METADATA_CLOSE_FD_ON_EXIT);
-        if (uipod_navidrome_is_track_path(h->path))
-            uipod_navidrome_enrich_id3(meta_id3);
-        else if (uipod_jellyfin_is_track_path(h->path))
-            uipod_jellyfin_enrich_id3(meta_id3);
+        uipod_legacy_enrich_remote_id3(meta_id3);
         h->fd = -1; /* with above, behavior same as close_fd */
         h->widx = ringbuf_add(h->data, h->filesize);
         h->end  = h->filesize;

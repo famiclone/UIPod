@@ -80,7 +80,6 @@ int      uipod_rs_codec_open(const char *codec_name,
 uint32_t uipod_rs_codec_sample_rate(void);
 uint32_t uipod_rs_codec_duration_ms(void);
 uint32_t uipod_rs_codec_elapsed_ms(void);
-int      uipod_rs_codec_seek_ms(uint32_t target_ms);
 int      uipod_rs_codec_seek_step_ms(uint32_t target_ms, uint32_t max_step_ms);
 int      uipod_rs_codec_render_s16(int16_t *out_stereo_s16,
                                    size_t max_frames,
@@ -192,26 +191,17 @@ size_t uipod_rs_dj_pop_spill_s16(int16_t *out_stereo_s16,
 size_t uipod_rs_dj_pop_safe_premix_a_s16(int16_t *out_stereo_s16,
                                          size_t max_frames,
                                          uint32_t *out_elapsed_ms);
-size_t uipod_rs_dj_push_deck_a(const int16_t *stereo_s16,
-                               size_t frames,
-                               int16_t *spill_out,
-                               size_t spill_cap_frames);
 void   uipod_rs_dj_finish_deck_a_begin_deck_b(const char *album_b,
                                               int track_b,
                                               int deck_b_is_nsf);
 int    uipod_rs_dj_push_deck_b(const int16_t *stereo_s16,
                                size_t frames,
                                int is_eof);
-size_t uipod_rs_dj_render_s16(int16_t *out_stereo_s16,
-                              size_t max_frames,
-                              int *out_midpoint_crossed);
 size_t uipod_rs_dj_render_s16_timed(int16_t *out_stereo_s16,
                                     size_t max_frames,
                                     int *out_midpoint_crossed,
                                     uint32_t *out_elapsed_ms);
 int    uipod_rs_dj_get_telemetry(struct uipod_rs_dj_telemetry *out_tel);
-int    uipod_rs_dj_get_telemetry_synced(struct uipod_rs_dj_telemetry *out_tel,
-                                        size_t downstream_frames);
 int    uipod_rs_dj_get_playhead_synced(struct uipod_rs_dj_playhead *out_ph,
                                        size_t downstream_frames);
 

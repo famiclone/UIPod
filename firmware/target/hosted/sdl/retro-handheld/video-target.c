@@ -12,7 +12,7 @@
 #include <string.h>
 #include <SDL.h>
 #include "config.h"
-#include "window-sdl.h"
+#include "uipod_legacy_audio_bridge.h"
 #include "video-target.h"
 
 static bool s_video_running = false;
@@ -242,7 +242,7 @@ bool retrohh_video_extract_subtitle_srt(const char *video_path,
 #include <SDL.h>
 
 #include "config.h"
-#include "window-sdl.h"
+#include "uipod_legacy_audio_bridge.h"
 #include "video-audio.h"
 #include "video-target.h"
 
@@ -755,7 +755,14 @@ void retrohh_video_set_aspect(const struct retrohh_video_info *info,
         player_command("full");
         return;
     }
-    SDL_GL_GetDrawableSize(sdlWindow, &screen_w, &screen_h);
+    screen_w = 0;
+    screen_h = 0;
+    uipod_rs_host_get_drawable_size(&screen_w, &screen_h);
+    if (screen_w <= 0 || screen_h <= 0)
+    {
+        screen_w = LCD_WIDTH;
+        screen_h = LCD_HEIGHT;
+    }
     /* The limiting edge matches the screen.  The window must stay on it: the
      * display shows nothing of a layer that runs past an edge. */
     if (ratio_num * screen_h > ratio_den * screen_w)

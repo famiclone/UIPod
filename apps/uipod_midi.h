@@ -1,5 +1,5 @@
 /***************************************************************************
- * UIPod: MIDI SoundFont (.sf2) persistence & flat SoundFont selector.
+ * UIPod: MIDI SoundFont (.sf2) persistence (`soundfont.cfg` -> `uipod-codecs`).
  ****************************************************************************/
 #ifndef UIPOD_MIDI_H
 #define UIPOD_MIDI_H
@@ -13,11 +13,7 @@ void uipod_midi_init(void);
 bool uipod_midi_is_midi_path(const char *path);
 
 /* Apply `sf2_path` (or NULL / "" to restore default `Mobile_0100_base.sf2`),
- * persist to `soundfont.cfg`, and show an error splash if invalid. */
+ * persist to `soundfont.cfg`, and notify Rust toast on failure. */
 bool uipod_midi_apply_soundfont(const char *sf2_path);
-
-/* Open the flat SoundFont selector page (Default + `.sf2` files from
- * Settings -> Library -> SoundFont Folders). */
-void uipod_midi_pick_soundfont(void);
 
 #endif /* UIPOD_MIDI_H */

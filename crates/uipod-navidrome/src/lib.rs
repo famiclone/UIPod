@@ -27,57 +27,9 @@ pub const FAVOURITES_SENTINEL_NAME: &str = "\x01FAVOURITES";
 
 pub type TpNavCancelFn = Option<unsafe extern "C" fn(*mut c_void) -> u8>;
 
-#[repr(C)]
-#[derive(Clone, Copy)]
-pub struct TpNavHttpVtable {
-    pub http_get: unsafe extern "C" fn(
-        is_https: u8,
-        host: *const c_char,
-        port: u16,
-        path_and_query: *const c_char,
-        allow_self_signed: u8,
-        timeout_ms: i32,
-        out_data: *mut *mut u8,
-        out_len: *mut usize,
-        err_buf: *mut c_char,
-        err_cap: usize,
-    ) -> i32,
-    pub http_free: unsafe extern "C" fn(ptr: *mut u8),
-    pub http_download_file: unsafe extern "C" fn(
-        is_https: u8,
-        host: *const c_char,
-        port: u16,
-        path_and_query: *const c_char,
-        allow_self_signed: u8,
-        dest_path: *const c_char,
-        timeout_ms: i32,
-        cancel_cb: TpNavCancelFn,
-        cancel_ctx: *mut c_void,
-        err_buf: *mut c_char,
-        err_cap: usize,
-    ) -> i32,
-}
+struct DefaultNetTransport;
 
-struct CTransport {
-    vt: TpNavHttpVtable,
-}
-
-unsafe impl Send for CTransport {}
-unsafe impl Sync for CTransport {}
-
-unsafe extern "C" fn rust_closure_cancel_trampoline(ctx: *mut c_void) -> u8 {
-    if ctx.is_null() {
-        return 0;
-    }
-    let cb_ref = unsafe { &*(ctx as *const &(dyn Fn() -> bool + Sync)) };
-    if cb_ref() {
-        1
-    } else {
-        0
-    }
-}
-
-impl HttpTransport for CTransport {
+impl HttpTransport for DefaultNetTransport {
     fn get_bytes(
         &self,
         is_https: bool,
@@ -87,46 +39,24 @@ impl HttpTransport for CTransport {
         allow_self_signed: bool,
         timeout_ms: i32,
     ) -> Result<Vec<u8>, String> {
-        let c_host = CString::new(host).map_err(|_| "Invalid host".to_string())?;
-        let c_pq = CString::new(path_and_query).map_err(|_| "Invalid path".to_string())?;
-        let mut out_ptr: *mut u8 = std::ptr::null_mut();
-        let mut out_len: usize = 0;
-        let mut err_buf = [0u8; 128];
-
-        let rc = unsafe {
-            (self.vt.http_get)(
-                if is_https { 1 } else { 0 },
-                c_host.as_ptr(),
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            uipod_net::get_bytes(
+                is_https,
+                host,
                 port,
-                c_pq.as_ptr(),
-                if allow_self_signed { 1 } else { 0 },
+                path_and_query,
+                allow_self_signed,
                 timeout_ms,
-                &mut out_ptr,
-                &mut out_len,
-                err_buf.as_mut_ptr() as *mut c_char,
-                err_buf.len(),
+                None,
             )
-        };
-
-        if rc != 0 {
-            if !out_ptr.is_null() {
-                unsafe { (self.vt.http_free)(out_ptr) };
-            }
-            return Err(c_buf_to_string(&err_buf, "Connection failed"));
+            .map_err(|e| e.to_string())
         }
-
-        let bytes = if !out_ptr.is_null() && out_len > 0 {
-            let slice = unsafe { std::slice::from_raw_parts(out_ptr, out_len) };
-            let vec = slice.to_vec();
-            unsafe { (self.vt.http_free)(out_ptr) };
-            vec
-        } else {
-            if !out_ptr.is_null() {
-                unsafe { (self.vt.http_free)(out_ptr) };
-            }
-            Vec::new()
-        };
-        Ok(bytes)
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = (is_https, host, port, path_and_query, allow_self_signed, timeout_ms);
+            Err("HTTP unsupported on wasm32".to_string())
+        }
     }
 
     fn download_to_file(
@@ -140,41 +70,38 @@ impl HttpTransport for CTransport {
         timeout_ms: i32,
         cancel_fn: Option<&(dyn Fn() -> bool + Sync)>,
     ) -> Result<(), String> {
-        let c_host = CString::new(host).map_err(|_| "Invalid host".to_string())?;
-        let c_pq = CString::new(path_and_query).map_err(|_| "Invalid path".to_string())?;
-        let dest_str = dest_path.to_str().ok_or_else(|| "Invalid dest path".to_string())?;
-        let c_dest = CString::new(dest_str).map_err(|_| "Invalid dest path".to_string())?;
-        let mut err_buf = [0u8; 128];
-
-        let (cb_ptr, cb_ctx): (TpNavCancelFn, *mut c_void) = if let Some(ref f) = cancel_fn {
-            (
-                Some(rust_closure_cancel_trampoline),
-                f as *const &(dyn Fn() -> bool + Sync) as *mut c_void,
-            )
-        } else {
-            (None, std::ptr::null_mut())
-        };
-
-        let rc = unsafe {
-            (self.vt.http_download_file)(
-                if is_https { 1 } else { 0 },
-                c_host.as_ptr(),
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            uipod_net::download_to_file(
+                is_https,
+                host,
                 port,
-                c_pq.as_ptr(),
-                if allow_self_signed { 1 } else { 0 },
-                c_dest.as_ptr(),
+                path_and_query,
+                "",
+                allow_self_signed,
+                dest_path,
                 timeout_ms,
-                cb_ptr,
-                cb_ctx,
-                err_buf.as_mut_ptr() as *mut c_char,
-                err_buf.len(),
+                None,
+                None,
+                cancel_fn,
             )
-        };
-
-        if rc != 0 {
-            return Err(c_buf_to_string(&err_buf, "Download failed"));
+            .map(|_| ())
+            .map_err(|e| e.to_string())
         }
-        Ok(())
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = (
+                is_https,
+                host,
+                port,
+                path_and_query,
+                allow_self_signed,
+                dest_path,
+                timeout_ms,
+                cancel_fn,
+            );
+            Err("HTTP unsupported on wasm32".to_string())
+        }
     }
 }
 
@@ -467,22 +394,8 @@ pub fn sync_catalog_with_cache(
 // C ABI Exports (`tp_navidrome_*`)
 // ============================================================================
 
-#[no_mangle]
-pub unsafe extern "C" fn tp_navidrome_init(
-    cache_root_utf8: *const c_char,
-    vtable: *const TpNavHttpVtable,
-) -> bool {
-    if cache_root_utf8.is_null() || vtable.is_null() {
-        return false;
-    }
-    let root_str = unsafe { opt_cstr(cache_root_utf8) };
-    if root_str.is_empty() {
-        return false;
-    }
-    let vt = unsafe { *vtable };
-    let transport = Arc::new(CTransport { vt });
-    let cache = Arc::new(CacheManager::new(PathBuf::from(root_str), transport));
-
+fn init_with_transport(cache_root: PathBuf, transport: Arc<dyn HttpTransport>) -> bool {
+    let cache = Arc::new(CacheManager::new(cache_root, transport));
     *cache_arc_slot().lock().unwrap() = Some(Arc::clone(&cache));
     let mut guard = engine_slot().lock().unwrap();
     *guard = Some(Engine {
@@ -490,6 +403,18 @@ pub unsafe extern "C" fn tp_navidrome_init(
         tree: VirtualFolderTree::new(),
     });
     true
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn tp_navidrome_init(cache_root_utf8: *const c_char) -> bool {
+    if cache_root_utf8.is_null() {
+        return false;
+    }
+    let root_str = unsafe { opt_cstr(cache_root_utf8) };
+    if root_str.is_empty() {
+        return false;
+    }
+    init_with_transport(PathBuf::from(root_str), Arc::new(DefaultNetTransport))
 }
 
 #[no_mangle]
@@ -634,44 +559,6 @@ pub extern "C" fn tp_navidrome_is_configured() -> bool {
         .as_ref()
         .map(|e| e.cache.get_config().is_configured())
         .unwrap_or(false)
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn tp_navidrome_ping(err_buf: *mut c_char, err_cap: usize) -> bool {
-    let (cfg, transport) = {
-        let guard = engine_slot().lock().unwrap();
-        let Some(eng) = guard.as_ref() else {
-            unsafe { write_err_ptr(err_buf, err_cap, "Not initialized") };
-            return false;
-        };
-        (eng.cache.get_config(), Arc::clone(eng.cache.transport()))
-    };
-
-    let url = match ParsedServerUrl::parse(&cfg.url) {
-        Ok(u) => u,
-        Err(e) => {
-            unsafe { write_err_ptr(err_buf, err_cap, &e) };
-            return false;
-        }
-    };
-    let req = url.ping_path(&cfg.username, &cfg.password);
-    match transport
-        .get_bytes(
-            url.is_https,
-            &url.host,
-            url.port,
-            &req,
-            cfg.allow_self_signed,
-            8_000,
-        )
-        .and_then(|b| decode_ping(&b))
-    {
-        Ok(()) => true,
-        Err(e) => {
-            unsafe { write_err_ptr(err_buf, err_cap, &e) };
-            false
-        }
-    }
 }
 
 struct SyncCancelCtx {
@@ -1235,15 +1122,6 @@ pub unsafe extern "C" fn tp_navidrome_pin_track(local_path_utf8: *const c_char) 
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn tp_navidrome_is_track_pinned(local_path_utf8: *const c_char) -> bool {
-    if local_path_utf8.is_null() {
-        return false;
-    }
-    let p = PathBuf::from(unsafe { opt_cstr(local_path_utf8) });
-    current_cache().map(|c| c.is_pinned(&p)).unwrap_or(false)
-}
-
-#[no_mangle]
 pub unsafe extern "C" fn tp_navidrome_ensure_track_cached(
     local_path_utf8: *const c_char,
     song_id_utf8: *const c_char,
@@ -1351,30 +1229,6 @@ pub unsafe extern "C" fn tp_navidrome_ensure_cover_cached(
         write_str_to_c_buf(&path.to_string_lossy(), slice);
     }
     true
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn tp_navidrome_enqueue_prefetch(
-    path1_utf8: *const c_char,
-    song1_utf8: *const c_char,
-    cover1_utf8: *const c_char,
-    path2_utf8: *const c_char,
-    song2_utf8: *const c_char,
-    cover2_utf8: *const c_char,
-) {
-    unsafe {
-        tp_navidrome_enqueue_prefetch3(
-            path1_utf8,
-            song1_utf8,
-            cover1_utf8,
-            path2_utf8,
-            song2_utf8,
-            cover2_utf8,
-            std::ptr::null(),
-            std::ptr::null(),
-            std::ptr::null(),
-        );
-    }
 }
 
 #[no_mangle]
@@ -1545,71 +1399,51 @@ pub unsafe extern "C" fn tp_navidrome_tree_collect_tracks(
 mod tests {
     use super::*;
 
-    unsafe extern "C" fn mock_c_http_get(
-        _is_https: u8,
-        _host: *const c_char,
-        _port: u16,
-        path_and_query: *const c_char,
-        _allow_self_signed: u8,
-        _timeout_ms: i32,
-        out_data: *mut *mut u8,
-        out_len: *mut usize,
-        _err_buf: *mut c_char,
-        _err_cap: usize,
-    ) -> i32 {
-        let pq = unsafe { CStr::from_ptr(path_and_query) }.to_string_lossy();
-        let resp: &[u8] = if pq.contains("ping.view") {
-            br#"{"subsonic-response":{"status":"ok","version":"1.16.1"}}"#
-        } else if pq.contains("search3.view") {
-            br#"{"subsonic-response":{"status":"ok","searchResult3":{"song":[
-                {"id":"tr1","title":"Airbag","artist":"Radiohead","album":"OK Computer","genre":"Alt Rock","coverArt":"cov1","suffix":"flac","duration":284,"track":1,"discNumber":1,"year":1997,"path":"Radiohead/OK Computer/01 - Airbag.flac"},
-                {"id":"tr2","title":"Paranoid Android","artist":"Radiohead","album":"OK Computer","genre":"Alt Rock","coverArt":"cov1","suffix":"flac","duration":383,"track":2,"discNumber":1,"year":1997,"path":"Radiohead/OK Computer/02 - Paranoid Android.flac"}
-            ]}}}"#
-        } else if pq.contains("getPlaylists.view") {
-            br#"{"subsonic-response":{"status":"ok","playlists":{"playlist":[{"id":"pl1","name":"Favorites","songCount":2}]}}}"#
-        } else if pq.contains("getPlaylist.view") {
-            br#"{"subsonic-response":{"status":"ok","playlist":{"id":"pl1","name":"Favorites","entry":[
-                {"id":"tr2","title":"Paranoid Android","suffix":"flac"},
-                {"id":"tr1","title":"Airbag","suffix":"flac"}
-            ]}}}"#
-        } else {
-            br#"{"subsonic-response":{"status":"ok"}}"#
-        };
+    struct MockNavTransport;
 
-        let boxed = resp.to_vec().into_boxed_slice();
-        let len = boxed.len();
-        let raw = Box::into_raw(boxed) as *mut u8;
-        unsafe {
-            *out_data = raw;
-            *out_len = len;
+    impl HttpTransport for MockNavTransport {
+        fn get_bytes(
+            &self,
+            _is_https: bool,
+            _host: &str,
+            _port: u16,
+            pq: &str,
+            _allow_self_signed: bool,
+            _timeout_ms: i32,
+        ) -> Result<Vec<u8>, String> {
+            let resp: &[u8] = if pq.contains("ping.view") {
+                br#"{"subsonic-response":{"status":"ok","version":"1.16.1"}}"#
+            } else if pq.contains("search3.view") {
+                br#"{"subsonic-response":{"status":"ok","searchResult3":{"song":[
+                    {"id":"tr1","title":"Airbag","artist":"Radiohead","album":"OK Computer","genre":"Alt Rock","coverArt":"cov1","suffix":"flac","duration":284,"track":1,"discNumber":1,"year":1997,"path":"Radiohead/OK Computer/01 - Airbag.flac"},
+                    {"id":"tr2","title":"Paranoid Android","artist":"Radiohead","album":"OK Computer","genre":"Alt Rock","coverArt":"cov1","suffix":"flac","duration":383,"track":2,"discNumber":1,"year":1997,"path":"Radiohead/OK Computer/02 - Paranoid Android.flac"}
+                ]}}}"#
+            } else if pq.contains("getPlaylists.view") {
+                br#"{"subsonic-response":{"status":"ok","playlists":{"playlist":[{"id":"pl1","name":"Favorites","songCount":2}]}}}"#
+            } else if pq.contains("getPlaylist.view") {
+                br#"{"subsonic-response":{"status":"ok","playlist":{"id":"pl1","name":"Favorites","entry":[
+                    {"id":"tr2","title":"Paranoid Android","suffix":"flac"},
+                    {"id":"tr1","title":"Airbag","suffix":"flac"}
+                ]}}}"#
+            } else {
+                br#"{"subsonic-response":{"status":"ok"}}"#
+            };
+            Ok(resp.to_vec())
         }
-        0
-    }
 
-    unsafe extern "C" fn mock_c_http_free(ptr: *mut u8) {
-        if !ptr.is_null() {
-            // Allocated from Vec::into_boxed_slice; reconstruct with capacity 1? No: use libc/alloc or header!
-            // In this test, leak-free via Layout is unnecessary or we can store len; ignore tiny test buffer.
-            let _ = ptr;
+        fn download_to_file(
+            &self,
+            _is_https: bool,
+            _host: &str,
+            _port: u16,
+            _path_and_query: &str,
+            _allow_self_signed: bool,
+            dest_path: &Path,
+            _timeout_ms: i32,
+            _cancel_fn: Option<&(dyn Fn() -> bool + Sync)>,
+        ) -> Result<(), String> {
+            std::fs::write(dest_path, vec![0xABu8; 1024]).map_err(|e| e.to_string())
         }
-    }
-
-    unsafe extern "C" fn mock_c_http_download(
-        _is_https: u8,
-        _host: *const c_char,
-        _port: u16,
-        _path_and_query: *const c_char,
-        _allow_self_signed: u8,
-        dest_path: *const c_char,
-        _timeout_ms: i32,
-        _cancel_cb: TpNavCancelFn,
-        _cancel_ctx: *mut c_void,
-        _err_buf: *mut c_char,
-        _err_cap: usize,
-    ) -> i32 {
-        let dst = unsafe { CStr::from_ptr(dest_path) }.to_string_lossy().into_owned();
-        std::fs::write(dst, vec![0xABu8; 1024]).unwrap();
-        0
     }
 
     unsafe extern "C" fn on_song_cb(ctx: *mut c_void, song: *const TpNavSongC) {
@@ -1624,14 +1458,8 @@ mod tests {
     fn test_c_abi_sync_and_tree_end_to_end() {
         let tmp = std::env::temp_dir().join("tp_nav_c_abi_test");
         let _ = std::fs::remove_dir_all(&tmp);
-        let c_root = CString::new(tmp.to_string_lossy().as_bytes()).unwrap();
-        let vt = TpNavHttpVtable {
-            http_get: mock_c_http_get,
-            http_free: mock_c_http_free,
-            http_download_file: mock_c_http_download,
-        };
+        assert!(init_with_transport(tmp.clone(), Arc::new(MockNavTransport)));
         unsafe {
-            assert!(tp_navidrome_init(c_root.as_ptr(), &vt));
             let ini = CString::new("url=http://10.0.0.5:4533\nusername=admin\npassword=secret\nquality=mp3_320\n").unwrap();
             assert!(tp_navidrome_load_config_text(ini.as_ptr()));
             assert!(tp_navidrome_is_configured());
@@ -1693,9 +1521,10 @@ mod tests {
             let cov_str = CStr::from_ptr(cov_out.as_ptr()).to_string_lossy();
             assert!(cov_str.ends_with("Radiohead/OK Computer/cover.jpg"));
 
-            assert!(!tp_navidrome_is_track_pinned(tp_cstr.as_ptr()));
+            let pin_path = Path::new(tp_cstr.to_str().unwrap());
+            assert!(!current_cache().unwrap().is_pinned(pin_path));
             assert!(tp_navidrome_pin_track(tp_cstr.as_ptr()));
-            assert!(tp_navidrome_is_track_pinned(tp_cstr.as_ptr()));
+            assert!(current_cache().unwrap().is_pinned(pin_path));
 
             tp_navidrome_shutdown();
         }

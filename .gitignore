@@ -32,6 +32,12 @@ __pycache__
 # Release
 /tools/release/output
 
+# Host build helper binaries
+/tools/bmp2rb
+/tools/codepages
+/tools/convbdf
+/tools/rdf2binary
+
 # android: java build system
 /android/bin
 /android/data
@@ -143,7 +149,7 @@ __pycache__
 /tools/iaudio_bl_flash.h
 /tools/.vagrant
 /tools/*-console.log
-/tools/*.dSYM
+/tools/*.dSYM/
 
 # /tools/database/
 /tools/database/database

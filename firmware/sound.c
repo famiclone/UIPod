@@ -25,7 +25,7 @@
 #include "system.h"
 #include "sound.h"
 
-#include "settings.h" /* sound_current */
+#include "uipod_legacy_audio_bridge.h" /* sound_current */
 
 /* Define sound_setting_entries table */
 #define AUDIOHW_SOUND_SETTINGS_ENTRIES

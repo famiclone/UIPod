@@ -1,11 +1,14 @@
 [workspace]
 resolver = "2"
 members = [
+    "crates/uipod-core",
+    "crates/uipod-library",
     "crates/uipod-ui",
     "crates/uipod-codecs",
     "crates/uipod-nsf",
     "crates/uipod-dj",
     "crates/uipod-track-intel",
+    "crates/uipod-net",
     "crates/uipod-navidrome",
     "crates/uipod-jellyfin",
     "crates/uipod-lastfm",
@@ -13,6 +16,7 @@ members = [
     "crates/uipod-plugin-sdk",
     "crates/uipod-plugins",
     "crates/uipod-ebook",
+    "crates/uipod-host-sdl",
     "crates/uipod-ffi",
     "plugins/brick-breaker",
     "plugins/uipod-2048",

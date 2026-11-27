@@ -1,0 +1,18 @@
+[package]
+name = "uipod-library"
+version = "0.1.0"
+edition = "2021"
+description = "Pure-Rust binary media library index (library_v1.uipod), preemptive background scanner, and merged Local/Navidrome/Jellyfin catalog"
+license = "GPL-2.0-or-later"
+
+[lib]
+name = "uipod_library"
+crate-type = ["rlib"]
+
+[dependencies]
+crc32fast = "1.5"
+flate2 = "1.1"
+lofty = { version = "0.22", default-features = false }
+uipod-core = { path = "../uipod-core" }
+uipod-nsf = { path = "../uipod-nsf" }
+uipod-codecs = { path = "../uipod-codecs" }

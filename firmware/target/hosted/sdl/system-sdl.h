@@ -1,21 +1,15 @@
 /***************************************************************************
- *             __________               __   ___.                  
- *   Open      \______   \ ____   ____ |  | _\_ |__   _______  ___  
- *   Source     |       _//  _ \_/ ___\|  |/ /| __ \ /  _ \  \/  /  
- *   Jukebox    |    |   (  <_> )  \___|    < | \_\ (  <_> > <  <   
- *   Firmware   |____|_  /\____/ \___  >__|_ \|___  /\____/__/\_ \  
- *                     \/            \/     \/    \/            \/ 
+ *             __________               __   ___.
+ *   Open      \______   \ ____   ____ |  | _\_ |__   _______  ___
+ *   Source     |       _//  _ \_/ ___\|  |/ /| __ \ /  _ \  \/  /
+ *   Jukebox    |    |   (  <_> )  \___|    < | \_\ (  <_> > <  <
+ *   Firmware   |____|_  /\____/ \___  >__|_ \|___  /\____/__/\_ \
+ *                     \/            \/     \/    \/            \/
  *
  * Copyright (C) 2007 by Michael Sevakis
  *
- * This program is free software; you can redistribute it and/or
- * modify it under the terms of the GNU General Public License
- * as published by the Free Software Foundation; either version 2
- * of the License, or (at your option) any later version.
- *
- * This software is distributed on an "AS IS" basis, WITHOUT WARRANTY OF ANY
- * KIND, either express or implied.
- *
+ * Slimmed headless SDL timer/IRQ system header (SDL window & event thread
+ * owned by pure-Rust `uipod-host-sdl`).
  ****************************************************************************/
 #ifndef _SYSTEM_SDL_H_
 #define _SYSTEM_SDL_H_
@@ -53,15 +47,11 @@ void sim_exit_irq_handler(void);
 void sim_kernel_shutdown(void);
 void sys_poweroff(void);
 void sys_handle_argv(int argc, char *argv[]);
-void gui_message_loop(void);
-void sdl_event_thread_stop(void);
-bool sdl_event_thread_start(void);
 void sim_do_exit(void) NORETURN_ATTR;
 void sdl_sys_quit(void);
 
-extern bool background;  /* True if the background image is enabled */
-extern bool showremote;
-extern double display_zoom;
+extern const char *audiodev;
+extern const char *sim_root_dir;
 extern long start_tick;
 
 #endif /* _SYSTEM_SDL_H_ */

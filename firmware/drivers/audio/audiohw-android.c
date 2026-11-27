@@ -20,10 +20,10 @@
 
 #include "config.h"
 #include "kernel.h"
-#include "button.h"
 #include "sound.h"
 #include "pcm_sw_volume.h"
 #include "trimpod_alsa.h"
+#include "uipod_legacy_audio_bridge.h"
 
 static volatile bool s_kernel_ready = false;
 static volatile bool s_initial_queried = false;
@@ -142,9 +142,7 @@ Java_dev_famiclone_uipod_UIPodActivity_nativeOnAndroidVolumeChanged(
 
     if (s_kernel_ready)
     {
-        sim_enter_irq_handler();
-        button_queue_post(SYS_VOLUME_CHANGED, (intptr_t)ddb);
-        sim_exit_irq_handler();
+        uipod_rs_host_on_android_volume_ddb((int32_t)ddb);
     }
 }
 

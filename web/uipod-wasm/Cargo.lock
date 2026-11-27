@@ -583,6 +583,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "uipod-core"
+version = "0.1.0"
+dependencies = [
+ "uipod-nsf",
+ "uipod-plugin-sdk",
+ "uipod-ui",
+]
+
+[[package]]
 name = "uipod-dj"
 version = "0.1.0"
 dependencies = [
@@ -645,6 +654,7 @@ name = "uipod-wasm"
 version = "0.8.1"
 dependencies = [
  "uipod-codecs",
+ "uipod-core",
  "uipod-dj",
  "uipod-ebook",
  "uipod-nsf",

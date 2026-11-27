@@ -11,6 +11,7 @@ license = "GPL-2.0-or-later"
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
+uipod-core = { path = "../../crates/uipod-core" }
 uipod-ui = { path = "../../crates/uipod-ui" }
 uipod-codecs = { path = "../../crates/uipod-codecs" }
 uipod-nsf = { path = "../../crates/uipod-nsf" }

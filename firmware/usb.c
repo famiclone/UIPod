@@ -31,19 +31,10 @@
 #include "storage.h"
 #include "disk.h"
 #include "panic.h"
-#include "lcd.h"
 #include "usb.h"
-#include "button.h"
 #include "string.h"
 #include "logf.h"
-#include "screendump.h"
 #include "powermgmt.h"
-
-#include "misc.h"
-#include "gui/yesno.h"
-#include "settings.h"
-#include "lang_enum.h"
-#include "gui/skin_engine/skin_engine.h"
 
 
 

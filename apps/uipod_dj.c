@@ -10,26 +10,20 @@
 #include <strings.h>
 
 #include <SDL_loadso.h>
+#include "audio.h"
+#include "file.h"
 #include "kernel.h"
 #include "load_code.h"
 #include "metadata.h"
 #include "pcm_mixer.h"
 #include "pcmbuf.h"
 #include "playback.h"
-#include "playlist.h"
-#include "playlist_catalog.h"
 #include "rbpaths.h"
-#include "settings.h"
 #include "string-extra.h"
 #include "tape_deck_fx.h"
-#include "button-sdl.h"
 #include "uipod_dj.h"
-#include "uipod_jellyfin.h"
-#include "uipod_library.h"
-#include "uipod_navidrome.h"
-#include "uipod_playlists.h"
+#include "uipod_legacy_audio_bridge.h"
 #include "uipod_rs_codecs.h"
-#include "uipod_rs_plugins.h"
 #include "uipod_rs_track_intel.h"
 #include "uipod_track_intel.h"
 #include <stdio.h>
@@ -638,22 +632,13 @@ static void enrich_track_display_meta(const char *path,
     if (!path || !path[0])
         return;
 
-    struct mp3entry id3;
-    memset(&id3, 0, sizeof(id3));
-    bool filled = false;
-    if (uipod_navidrome_is_track_path(path))
-        filled = uipod_navidrome_fill_id3(path, &id3);
-    else if (uipod_jellyfin_is_track_path(path))
-        filled = uipod_jellyfin_fill_id3(path, &id3);
-
-    if (filled)
+    if (uipod_rs_host_is_remote_uri(path))
     {
-        if (title_out && title_cap > 0 && id3.title && id3.title[0])
-            strlcpy(title_out, id3.title, title_cap);
-        if (artist_out && artist_cap > 0 && id3.artist && id3.artist[0])
-            strlcpy(artist_out, id3.artist, artist_cap);
-        if (dur_out && id3.length > 0)
-            *dur_out = (uint32_t)id3.length;
+        (void)uipod_rs_host_fill_remote_metadata(path,
+                                                 title_out, title_cap,
+                                                 artist_out, artist_cap,
+                                                 NULL, 0,
+                                                 dur_out, NULL, NULL);
     }
 
     if (title_out && title_cap > 0 && !title_out[0])
@@ -707,30 +692,32 @@ static void refresh_fav_cache(void)
     if (!s_fav_cache)
         return;
 
-    const char *nav_fav = uipod_navidrome_favourites_path();
-    if (nav_fav && nav_fav[0])
-        append_m3u8_to_fav_cache(nav_fav);
-
-    char pdir[MAX_PATH];
-    catalog_get_directory(pdir, sizeof(pdir));
-    if (pdir[0])
+    const char *pdir = PLAYLIST_CATALOG_DEFAULT_DIR;
+    if (pdir && pdir[0])
     {
-        char f1[MAX_PATH], f2[MAX_PATH];
+        char f1[MAX_PATH], f2[MAX_PATH], os1[MAX_PATH], os2[MAX_PATH];
         snprintf(f1, sizeof(f1), "%s/Favourites.m3u8", pdir);
         snprintf(f2, sizeof(f2), "%s/Favorites.m3u8", pdir);
-        append_m3u8_to_fav_cache(f1);
-        append_m3u8_to_fav_cache(f2);
+        const char *r1 = handle_special_dirs(f1, 0, os1, sizeof(os1));
+        const char *r2 = handle_special_dirs(f2, 0, os2, sizeof(os2));
+        append_m3u8_to_fav_cache((r1 && r1[0]) ? r1 : f1);
+        append_m3u8_to_fav_cache((r2 && r2[0]) ? r2 : f2);
     }
 }
 
 static bool prepare_deck_local_file(const char *path, bool ui_blocking)
 {
+    (void)ui_blocking;
     if (!path || !path[0])
         return false;
-    if (uipod_navidrome_is_track_path(path))
-        return uipod_navidrome_prepare_track(path, ui_blocking);
-    if (uipod_jellyfin_is_track_path(path))
-        return uipod_jellyfin_prepare_track(path, ui_blocking);
+    if (uipod_rs_host_is_remote_uri(path))
+    {
+        if (file_exists(path))
+            return true;
+        char local_out[MAX_PATH] = "";
+        int rc = uipod_rs_host_prepare_remote_uri(path, local_out, sizeof(local_out));
+        return rc >= 0 && (local_out[0] != '\0' || file_exists(path));
+    }
     return true;
 }
 
@@ -781,7 +768,7 @@ bool uipod_dj_manual_session_acquire(void)
 {
     uipod_dj_reset();
     ensure_opus_decoder_registered();
-    sdl_set_analog_stick_dpad_suppressed(true);
+    uipod_rs_host_set_analog_dpad_suppressed(true);
     refresh_fav_cache();
     s_manual_deck_vfs_path[0][0] = '\0';
     s_manual_deck_vfs_path[1][0] = '\0';
@@ -794,7 +781,7 @@ bool uipod_dj_manual_session_acquire(void)
      * uninterrupted from Rockbox while Deck A (`>= 1.0s`) and Deck B pre-buffer! */
     if (!uipod_rs_manual_dj_session_begin(sr))
     {
-        sdl_set_analog_stick_dpad_suppressed(false);
+        uipod_rs_host_set_analog_dpad_suppressed(false);
         return false;
     }
 
@@ -933,12 +920,12 @@ bool uipod_dj_manual_session_acquire(void)
     else
     {
         /* Player was stopped: pre-cue first two library tracks paused if available */
-        int lib_n = uipod_library_music_count();
+        int lib_n = uipod_rs_host_library_music_count();
         for (int d = 0; d < 2 && d < lib_n; d++)
         {
             char p[MAX_PATH] = "", a[96] = "", t[128] = "";
             uint32_t dur = 0;
-            if (uipod_library_music_at(d, p, sizeof(p), a, sizeof(a), t, sizeof(t), &dur) &&
+            if (uipod_rs_host_library_music_at(d, p, sizeof(p), a, sizeof(a), t, sizeof(t), &dur) &&
                 p[0] && prepare_deck_local_file(p, false))
             {
                 uint64_t key = uipod_track_intel_ensure_path(p, t, a, dur, true);
@@ -956,7 +943,7 @@ bool uipod_dj_manual_session_acquire(void)
 
 void uipod_dj_manual_session_release(void)
 {
-    sdl_set_analog_stick_dpad_suppressed(false);
+    uipod_rs_host_set_analog_dpad_suppressed(false);
     if (!uipod_rs_manual_dj_is_active())
         return;
 
@@ -1021,7 +1008,7 @@ void uipod_dj_manual_session_release(void)
     }
     else
     {
-        if (uipod_play_single_at_ms(win_path, (unsigned long)win_el_ms))
+        if (uipod_rs_host_play_single_at_ms(win_path, win_el_ms))
         {
             for (int i = 0; i < 16; i++)
                 yield();
@@ -1043,14 +1030,14 @@ bool uipod_dj_manual_deck_load(uint8_t deck, const char *path, bool start_paused
     uint32_t dur_ms = 0;
 
     /* Search library first for rich artist/title/duration metadata */
-    int lib_n = uipod_library_music_count();
+    int lib_n = uipod_rs_host_library_music_count();
     for (int i = 0; i < lib_n; i++)
     {
         char lp[MAX_PATH];
-        if (uipod_library_music_at(i, lp, sizeof(lp),
-                                   artist, sizeof(artist),
-                                   title, sizeof(title),
-                                   &dur_ms) &&
+        if (uipod_rs_host_library_music_at(i, lp, sizeof(lp),
+                                           artist, sizeof(artist),
+                                           title, sizeof(title),
+                                           &dur_ms) &&
             strcmp(lp, path) == 0)
         {
             break;
@@ -1120,9 +1107,11 @@ void uipod_dj_manual_deck_set_filter(uint8_t deck, float filter_value)
 
 bool uipod_dj_manual_get_telemetry(struct UIPodDjTelemetry *out)
 {
-    int16_t lx = 0, ly = 0, rx = 0, ry = 0;
-    sdl_get_analog_sticks(&lx, &ly, &rx, &ry);
-    return uipod_rs_manual_dj_get_telemetry(out, lx, ly, rx, ry);
+    int lx = 0, ly = 0, rx = 0, ry = 0;
+    uipod_rs_host_get_analog_sticks(&lx, &ly, &rx, &ry);
+    return uipod_rs_manual_dj_get_telemetry(out,
+                                            (int16_t)lx, (int16_t)ly,
+                                            (int16_t)rx, (int16_t)ry);
 }
 
 size_t uipod_dj_source_track_count(uint8_t source_kind)
@@ -1138,7 +1127,7 @@ size_t uipod_dj_source_track_count(uint8_t source_kind)
             return s_fav_count;
         default:
         {
-            int n = uipod_library_music_count();
+            int n = uipod_rs_host_library_music_count();
             return (n > 0) ? (size_t)n : 0u;
         }
     }
@@ -1185,10 +1174,10 @@ bool uipod_dj_source_track_at(uint8_t source_kind,
             return true;
         }
         default:
-            return uipod_library_music_at((int)index,
-                                          path_out, path_cap,
-                                          artist_out, artist_cap,
-                                          title_out, title_cap,
-                                          duration_ms_out);
+            return uipod_rs_host_library_music_at((int)index,
+                                                  path_out, path_cap,
+                                                  artist_out, artist_cap,
+                                                  title_out, title_cap,
+                                                  duration_ms_out);
     }
 }

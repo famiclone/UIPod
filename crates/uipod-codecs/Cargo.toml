@@ -13,3 +13,7 @@ crate-type = ["rlib"]
 crc32fast = "1.5"
 flate2 = "1.1"
 uipod-nsf = { path = "../uipod-nsf" }
+
+[dev-dependencies]
+uipod-core = { path = "../uipod-core" }
+uipod-library = { path = "../uipod-library" }

@@ -30,32 +30,24 @@
 #include "codecs.h"
 #include "codec_thread.h"
 #include "metadata.h"
-#include "cuesheet.h"
-#include "uipod_m4b.h"
+#include "file.h"
 #include "buffering.h"
-#include "playlist.h"
 #include "abrepeat.h"
 #include "pcmbuf.h"
 #include "audio_thread.h"
 #include "playback.h"
 #include "storage.h"
 #include "misc.h"
-#include "settings.h"
+#include "uipod_legacy_audio_bridge.h"
 #include "audiohw.h"
 #include "general.h"
 #include "iap-usb.h"
-#include "uipod_navidrome.h"
-#include "uipod_jellyfin.h"
-#include "uipod_rs_navidrome.h"
-#include "uipod_rs_jellyfin.h"
-#include "uipod_lastfm.h"
-#include "uipod_listenbrainz.h"
-#include "uipod_playlists.h"
 #include "uipod_rs_codecs.h"
 #include "uipod_dj.h"
 #include "uipod_track_intel.h"
 #include "tape_deck_fx.h"
 #include <stdio.h>
+#include <stdlib.h>
 
 extern unsigned int pcm_alsa_output_delay_us(void);
 
@@ -1125,18 +1117,24 @@ static void audio_playlist_track_finish(void)
     struct mp3entry *id3 = valid_mp3entry(ply_id3);
 
     /* UIPod: on natural playlist end the global resume info is reset (the
-       NULL below), but the m4b store must still see the final position so a
-       book that plays to the end clears its saved position. */
-    if (filling == STATE_ENDED)
-        uipod_m4b_resume_note(id3);
+       NULL below), so report final completion to Rust first so `.m4b`
+       audiobooks playing to EOF clear their saved bookmark. */
+    if (filling == STATE_ENDED && id3 && id3->path[0])
+    {
+        uipod_rs_host_on_resume_update(id3->path,
+                                       (uint32_t)id3->length,
+                                       (uint32_t)id3->length);
+    }
 
     playlist_update_resume_info(filling == STATE_ENDED ? NULL : id3);
     if (id3)
     {
-        uipod_navidrome_on_track_finish(id3);
-        uipod_jellyfin_on_track_finish(id3);
-        uipod_lastfm_on_track_finish(id3);
-        uipod_listenbrainz_on_track_finish(id3);
+        uipod_rs_host_on_track_finish(id3->path,
+                                      id3->title ? id3->title : "",
+                                      id3->artist ? id3->artist : "",
+                                      id3->album ? id3->album : "",
+                                      (uint32_t)id3->elapsed,
+                                      (uint32_t)id3->length);
         send_track_event(PLAYBACK_EVENT_TRACK_FINISH,
                          track_event_flags, id3);
     }
@@ -1149,14 +1147,14 @@ static void audio_playlist_track_change(void)
 
     if (id3)
     {
-        uipod_navidrome_enrich_id3(id3);
-        uipod_jellyfin_enrich_id3(id3);
-        uipod_navidrome_on_track_change(id3->path);
-        uipod_jellyfin_on_track_change(id3->path);
-        uipod_lastfm_on_track_change(id3);
-        uipod_listenbrainz_on_track_change(id3);
+        uipod_legacy_enrich_remote_id3(id3);
+        uipod_rs_host_on_track_change(id3->path,
+                                      id3->title ? id3->title : "",
+                                      id3->artist ? id3->artist : "",
+                                      id3->album ? id3->album : "",
+                                      (uint32_t)id3->length);
         uipod_track_intel_on_track_change(id3);
-        if (uipod_prefetch_on_track_change() && filling == STATE_FULL)
+        if (filling == STATE_FULL && uipod_rs_host_allow_peek_offset(1))
             audio_queue_post(Q_AUDIO_BUFFERING, BUFFER_EVENT_BUFFER_LOW);
         send_track_event(PLAYBACK_EVENT_TRACK_CHANGE,
                          track_event_flags, id3);
@@ -1486,6 +1484,7 @@ static bool audio_start_codec(bool auto_skip)
 static bool audio_load_cuesheet(struct track_info *infop,
                                 struct mp3entry *track_id3)
 {
+    static struct cuesheet s_load_cue_scratch;
     struct cuesheet *cue = get_current_cuesheet();
     track_id3->cuesheet = NULL;
 
@@ -1494,37 +1493,50 @@ static bool audio_load_cuesheet(struct track_info *infop,
         /* If error other than a full buffer, then mark it "unsupported" to
            avoid reloading attempt */
         int hid = ERR_UNSUPPORTED_TYPE;
-        struct cuesheet_file cue_file;
+        char *emb_buf = NULL;
+        size_t emb_len = 0;
 
-        bool have_cue_file = look_for_cuesheet_file(track_id3, &cue_file);
-        /* UIPod: no sidecar .cue -- m4b audiobooks get their embedded
-           chapters extracted into the same cuesheet machinery. */
-        bool try_m4b = !have_cue_file && uipod_is_m4b(track_id3->path);
-
-        if (have_cue_file || try_m4b)
+        if (track_id3->has_embedded_cuesheet &&
+            track_id3->embedded_cuesheet.size > 0 &&
+            track_id3->embedded_cuesheet.pos >= 0)
         {
-            hid = bufalloc(NULL, sizeof (struct cuesheet), TYPE_CUESHEET);
+            size_t cap = (size_t)track_id3->embedded_cuesheet.size;
+            if (cap > 65536)
+                cap = 65536;
+            emb_buf = (char *)malloc(cap + 1);
+            if (emb_buf)
+            {
+                int cfd = open(track_id3->path, O_RDONLY);
+                if (cfd >= 0)
+                {
+                    if (lseek(cfd, track_id3->embedded_cuesheet.pos, SEEK_SET) >= 0)
+                    {
+                        ssize_t nr = read(cfd, emb_buf, cap);
+                        if (nr > 0)
+                        {
+                            emb_len = (size_t)nr;
+                            emb_buf[emb_len] = '\0';
+                        }
+                    }
+                    close(cfd);
+                }
+            }
+        }
 
+        memset(&s_load_cue_scratch, 0, sizeof(s_load_cue_scratch));
+        bool parsed = uipod_rs_host_load_chapters(track_id3->path,
+                                                  emb_buf, emb_len,
+                                                  &s_load_cue_scratch);
+        if (emb_buf)
+            free(emb_buf);
+
+        if (parsed && s_load_cue_scratch.track_count > 0)
+        {
+            hid = bufalloc(&s_load_cue_scratch, sizeof (struct cuesheet), TYPE_CUESHEET);
             if (hid >= 0)
             {
-                void *cuesheet = NULL;
-                bufgetdata(hid, sizeof (struct cuesheet), &cuesheet);
-
-                bool parsed = have_cue_file
-                    ? parse_cuesheet(&cue_file, (struct cuesheet *)cuesheet)
-                    : uipod_m4b_load_chapters(track_id3->path,
-                                                (struct cuesheet *)cuesheet);
-                if (parsed)
-                {
-                    /* Indicate cuesheet is present (while track remains
-                       buffered) */
-                    track_id3->cuesheet = cue;
-                }
-                else
-                {
-                    bufclose(hid);
-                    hid = ERR_UNSUPPORTED_TYPE;
-                }
+                /* Indicate cuesheet is present (while track remains buffered) */
+                track_id3->cuesheet = cue;
             }
         }
 
@@ -1635,25 +1647,19 @@ static int audio_load_track(void)
         if (!path)
             break;
 
-        bool is_nav = uipod_navidrome_is_track_path(path);
-        bool is_jf  = !is_nav && uipod_jellyfin_is_track_path(path);
-        if (is_nav || is_jf)
+        bool is_remote = uipod_rs_host_is_remote_uri(path);
+        if (is_remote)
         {
             if (track_list_count() > 0 &&
-                (!uipod_prefetch_allow_peek_offset(playlist_peek_offset) ||
-                 !file_exists(path)))
+                !uipod_rs_host_allow_peek_offset(playlist_peek_offset))
             {
-                /* Outside the active 3-track prefetch window, or still
-                 * downloading on the background prefetch worker while an
-                 * earlier track is already buffered/playing: pause RAM
-                 * buffering at STATE_FULL instead of blocking or skipping! */
+                /* Outside the active 3-track prefetch window while an earlier
+                 * track is already buffered/playing: pause RAM buffering at
+                 * STATE_FULL instead of blocking or skipping! */
                 struct mp3entry *ub_id3 = id3_get(UNBUFFERED_ID3);
                 playlist_peek_offset--;
                 id3_mutex_lock();
-                if (is_nav)
-                    uipod_navidrome_fill_id3(path, ub_id3);
-                else
-                    uipod_jellyfin_fill_id3(path, ub_id3);
+                uipod_legacy_fill_remote_id3(path, ub_id3);
                 id3_mutex_unlock();
                 if (filling != STATE_FULL)
                 {
@@ -1662,17 +1668,41 @@ static int audio_load_track(void)
                 }
                 return LOAD_TRACK_OK;
             }
+
             if (!file_exists(path))
             {
-                if (is_nav)
-                    uipod_navidrome_prepare_track(path, false);
-                else
-                    uipod_jellyfin_prepare_track(path, false);
+                char local_buf[MAX_PATH + 1] = "";
+                int rc = uipod_rs_host_prepare_remote_uri(path,
+                                                          local_buf,
+                                                          sizeof(local_buf));
+                if (rc >= 0 && local_buf[0] != '\0')
+                {
+                    strlcpy(path_buf, local_buf, sizeof(path_buf));
+                    path = path_buf;
+                }
+
+                if (track_list_count() > 0 && !file_exists(path))
+                {
+                    /* Still downloading on the background prefetch worker:
+                     * pause RAM buffering at STATE_FULL until `SYS_TIMEOUT`
+                     * observes `uipod_rs_host_take_prefetch_done()`. */
+                    struct mp3entry *ub_id3 = id3_get(UNBUFFERED_ID3);
+                    playlist_peek_offset--;
+                    id3_mutex_lock();
+                    uipod_legacy_fill_remote_id3(path, ub_id3);
+                    id3_mutex_unlock();
+                    if (filling != STATE_FULL)
+                    {
+                        track_list_free_info(&info);
+                        filling = STATE_FULL;
+                    }
+                    return LOAD_TRACK_OK;
+                }
             }
         }
         else if (is_nsf_playback_path(path) &&
                  track_list_count() > 0 &&
-                 !uipod_prefetch_allow_peek_offset(playlist_peek_offset) &&
+                 !uipod_rs_host_allow_peek_offset(playlist_peek_offset) &&
                  file_exists(path))
         {
             /* Keep NSF/NSFe RAM lookahead bounded to the active 3-track window
@@ -1760,10 +1790,7 @@ static int audio_load_track(void)
         {
             id3_mutex_lock();
             get_metadata(ub_id3, fd, path);
-            if (uipod_navidrome_is_track_path(path))
-                uipod_navidrome_enrich_id3(ub_id3);
-            else if (uipod_jellyfin_is_track_path(path))
-                uipod_jellyfin_enrich_id3(ub_id3);
+            uipod_legacy_enrich_remote_id3(ub_id3);
             id3_mutex_unlock();
         }
 
@@ -3240,12 +3267,8 @@ void audio_playback_handler(struct queue_event *ev)
 
         case SYS_TIMEOUT:
             LOGFQUEUE_SYS_TIMEOUT("playback < SYS_TIMEOUT");
-            {
-                bool nav_pf = tp_navidrome_take_prefetch_done();
-                bool jf_pf  = tp_jellyfin_take_prefetch_done();
-                if ((nav_pf || jf_pf) && filling == STATE_FULL)
-                    audio_on_buffering(BUFFER_EVENT_BUFFER_LOW);
-            }
+            if (uipod_rs_host_take_prefetch_done() && filling == STATE_FULL)
+                audio_on_buffering(BUFFER_EVENT_BUFFER_LOW);
             break;
 
         default:

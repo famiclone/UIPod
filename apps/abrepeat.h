@@ -55,7 +55,7 @@ static inline void ab_dummy_voidfn(void){}
 
 #define AB_MARKER_NONE 0
 
-#include "settings.h"
+#include "uipod_legacy_audio_bridge.h"
 
 bool ab_before_A_marker(unsigned int song_position);
 bool ab_after_A_marker(unsigned int song_position);

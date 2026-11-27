@@ -1,7 +1,6 @@
 # UIPod Android (arm64-v8a) self-contained cross-compilation & APK packaging toolchain:
 # - Android SDK 34 + Build-Tools 34.0.0 + NDK r26d (aarch64-linux-android26-clang)
 # - Pre-built SDL2 2.30.9 (`libSDL2.so` with AAudio + OpenSLES + HIDAPI + `org.libsdl.app.*`)
-# - Pre-built static OpenSSL 3.0.15 (`libssl.a` + `libcrypto.a`, `-fPIC`, no symbol clash)
 # - Rust stable toolchain with `aarch64-linux-android` target
 FROM --platform=linux/amd64 ubuntu:22.04
 
@@ -62,25 +61,7 @@ RUN NDK_BIN="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin" \
     && mkdir -p /opt/android-deps/lib \
     && "$NDK_BIN/llvm-ar" rcs /opt/android-deps/lib/libgcc.a
 
-# 3. Static OpenSSL 3.0.15 (`libssl.a` + `libcrypto.a`, `-fPIC`) for Navidrome, Jellyfin & AutoEQ HTTPS
-RUN mkdir -p /tmp/src /opt/android-deps/include /opt/android-deps/lib \
-    && curl -fsSL https://github.com/openssl/openssl/releases/download/openssl-3.0.15/openssl-3.0.15.tar.gz \
-        | tar -xz -C /tmp/src \
-    && cd /tmp/src/openssl-3.0.15 \
-    && ANDROID_NDK_ROOT="$ANDROID_NDK_HOME" \
-       PATH="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin:$PATH" \
-       ./Configure android-arm64 -D__ANDROID_API__=26 no-shared no-tests -fPIC \
-       --prefix=/opt/android-deps --openssldir=/opt/android-deps/ssl \
-    && ANDROID_NDK_ROOT="$ANDROID_NDK_HOME" \
-       PATH="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin:$PATH" \
-       make -j"$(nproc)" build_libs \
-    && ANDROID_NDK_ROOT="$ANDROID_NDK_HOME" \
-       PATH="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin:$PATH" \
-       make install_dev \
-    && rm -rf /tmp/src \
-    && chmod -R a+rX /opt/android-deps
-
-# 4. SDL2 2.30.9 (`libSDL2.so` via official `Android.mk` + Java glue `org/libsdl/app/*`)
+# 3. SDL2 2.30.9 (`libSDL2.so` via official `Android.mk` + Java glue `org/libsdl/app/*`)
 RUN mkdir -p /tmp/sdl /opt/android-deps/include/SDL2 /opt/sdl2-java \
     && curl -fsSL https://github.com/libsdl-org/SDL/releases/download/release-2.30.9/SDL2-2.30.9.tar.gz \
         | tar -xz -C /tmp/sdl \
