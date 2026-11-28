@@ -748,6 +748,8 @@ fn build_fast_container_meta(parsed: &ParsedNsf) -> NsfContainerMeta {
     for idx in 0..total {
         let i_usize = idx as usize;
         let title = parsed.tlbl.get(i_usize).and_then(|t| t.clone());
+        let raw_time = parsed.time_ms.get(i_usize).and_then(|&d| d);
+        let raw_fade = parsed.fade_ms.get(i_usize).and_then(|&f| f);
         let kind = parsed
             .plst
             .as_ref()
@@ -758,23 +760,23 @@ fn build_fast_container_meta(parsed: &ParsedNsf) -> NsfContainerMeta {
                     TrackKind::Sfx
                 }
             })
+            .or_else(|| {
+                let d = raw_time?;
+                if d < 4_000 && raw_fade.unwrap_or(0) == 0 {
+                    Some(TrackKind::Sfx)
+                } else {
+                    None
+                }
+            })
             .unwrap_or(TrackKind::Music);
-        let duration_ms = parsed
-            .time_ms
-            .get(i_usize)
-            .and_then(|&d| d)
-            .unwrap_or(match kind {
-                TrackKind::Music => DEFAULT_MUSIC_DURATION_MS,
-                TrackKind::Sfx => 2_000,
-            });
-        let fade_ms = parsed
-            .fade_ms
-            .get(i_usize)
-            .and_then(|&f| f)
-            .unwrap_or(match kind {
-                TrackKind::Music => DEFAULT_MUSIC_FADE_MS,
-                TrackKind::Sfx => 0,
-            });
+        let duration_ms = raw_time.unwrap_or(match kind {
+            TrackKind::Music => DEFAULT_MUSIC_DURATION_MS,
+            TrackKind::Sfx => 2_000,
+        });
+        let fade_ms = raw_fade.unwrap_or(match kind {
+            TrackKind::Music => DEFAULT_MUSIC_FADE_MS,
+            TrackKind::Sfx => 0,
+        });
         subtracks.push(SubtrackMeta {
             index: idx,
             title,

@@ -18,8 +18,8 @@ An iPod Mini-inspired offline, **Navidrome**, and **Jellyfin** media player for 
 - Full **English** and **Ukrainian** UI localization with **Japanese**, **Chinese**, and **Korean** metadata support.
 
 ### Music, Chiptunes & Video
-- Unified library merging local folders, **Navidrome**, and **Jellyfin** with background offline downloads.
-- Built-in SD file browser with delete, rename, copy, move, and file inspection.
+- Unified library with live playback queue, playlists, local folders, **Navidrome**, and **Jellyfin** offline downloads.
+- Built-in SD file browser with delete, rename, and e-book / text inspection.
 - Lossless & compressed audio, `.m4b` audiobooks with chapters, `.nsf`/`.nsfe` NES chiptunes, `.gsf` GBA audio, and MIDI with custom SoundFonts.
 - Hardware video playback for local files and Jellyfin Movies/TV with aspect toggle, audio track switching, and `.srt` subtitles.
 - Concurrent **Last.fm** (QR sign-in) and **ListenBrainz** scrobbling with persistent offline queues.
@@ -38,9 +38,9 @@ An iPod Mini-inspired offline, **Navidrome**, and **Jellyfin** media player for 
 
 ## Installation
 
-- **TrimUI Brick (NextUI):** Install via **NextUI Pak Store** (`UIPod.pak.zip`) or extract `UIPod-v0.11.0-brick.zip` into `/mnt/SDCARD/Tools/tg5040/UIPod.pak`.
-- **Android Handhelds:** Install `UIPod-v0.11.0-android-arm64.apk` (Android 8.0+ `arm64-v8a`) and grant media storage access.
-- **Browser:** Open [**famiclone.dev/UIPod**](https://famiclone.dev/UIPod) (or self-host `UIPod-v0.11.0-web.zip`).
+- **TrimUI Brick (NextUI):** Install via **NextUI Pak Store** (`UIPod.pak.zip`) or extract `UIPod-v0.12.0-brick.zip` into `/mnt/SDCARD/Tools/tg5040/UIPod.pak`.
+- **Android Handhelds:** Install `UIPod-v0.12.0-android-arm64.apk` (Android 8.0+ `arm64-v8a`) and grant media storage access.
+- **Browser:** Open [**famiclone.dev/UIPod**](https://famiclone.dev/UIPod) (or self-host `UIPod-v0.12.0-web.zip`).
 
 ## Controls
 

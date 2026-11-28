@@ -43,16 +43,23 @@ pub fn json_escape_str(s: &str) -> String {
 }
 
 fn strip_prefix_ci<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
-    if s.len() >= prefix.len() && s[..prefix.len()].eq_ignore_ascii_case(prefix) {
-        Some(&s[prefix.len()..])
+    let sb = s.as_bytes();
+    let pb = prefix.as_bytes();
+    if sb.len() >= pb.len() && pb.is_ascii() && sb[..pb.len()].eq_ignore_ascii_case(pb) {
+        s.get(pb.len()..)
     } else {
         None
     }
 }
 
 fn strip_suffix_ci<'a>(s: &'a str, suffix: &str) -> Option<&'a str> {
-    if s.len() >= suffix.len() && s[s.len() - suffix.len()..].eq_ignore_ascii_case(suffix) {
-        Some(&s[..s.len() - suffix.len()])
+    let sb = s.as_bytes();
+    let sufb = suffix.as_bytes();
+    if sb.len() >= sufb.len()
+        && sufb.is_ascii()
+        && sb[sb.len() - sufb.len()..].eq_ignore_ascii_case(sufb)
+    {
+        s.get(..sb.len() - sufb.len())
     } else {
         None
     }

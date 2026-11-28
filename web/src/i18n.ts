@@ -71,10 +71,10 @@ export const STRINGS: Record<Lang, Record<string, string>> = {
       'Audio-reactive presets synced to output latency: Cassette Deck, Analog Stereo VU Meter, Sonic Vortex, Phosphor Scope, Spectrum Matrix, Cyber Horizon, Liquid Metal, Chladni Plate, Star Warp, and LCD Plasma.',
     f_lib_title: 'Unified Library, Chiptunes & Scrobbling',
     f_lib_desc:
-      'SD file manager, unified Local + Navidrome + Jellyfin library with offline downloads, .nsf NES chiptunes, .gsf GBA audio, MIDI with custom SoundFonts, video .srt subtitles, and concurrent Last.fm & ListenBrainz scrobbling.',
+      'SD file manager, live playback queue & playlists, unified Local + Navidrome + Jellyfin library with offline downloads, .nsf NES chiptunes, .gsf GBA audio, MIDI with custom SoundFonts, video .srt subtitles, and concurrent Last.fm & ListenBrainz scrobbling.',
     f_dsp_title: 'Graphic EQ, Smart DJ & Stereo FX',
     f_dsp_desc:
-      '10-band Graphic EQ, offline AutoEQ headphone profiles, Direct DAC & 3.5mm Low-Shelf tuning, Dual-Deck Smart DJ Crossfade (Vinyl & Master Tempo sync with Bass Swap), Speed stretch, Walkman Tape Mode, Reverb, Ping-Pong Delay, Chorus, and Flanger.',
+      '10-band Graphic EQ, offline AutoEQ headphone profiles, Direct DAC & Headphone Warmth tuning, Dual-Deck Smart DJ Crossfade (Vinyl & Master Tempo sync with Bass Swap), Speed stretch, Walkman Tape Mode, Reverb, Ping-Pong Delay, Chorus, and Flanger.',
     f_plg_title: '4-Shade E-Book Reader & Games',
     f_plg_desc:
       'Built-in .epub, .fb2 & .mobi reader with chapters, footnotes, dithered illustrations & Sans/Serif fonts, plus 60 FPS games & tools: DJ Mixer, Beat Stack, Music Quiz, Sound Racer, Pulsar Vanguard, Tetris, Snake, Brick Breaker, 2048, Stopwatch & LCD Plasma.',
@@ -158,10 +158,10 @@ export const STRINGS: Record<Lang, Record<string, string>> = {
       'Аудіореактивні пресети із синхронізацією затримки: Касетна дека, Стерео VU-метр, Звуковий вихор, Осцилограф, Спектр-матриця, Кібер-горизонт, Рідкий метал, Хладні-резонанс, Зоряний стрибок та LCD Плазма.',
     f_lib_title: 'Бібліотека, чіптюн і скроблінг',
     f_lib_desc:
-      'Файловий менеджер, єдина бібліотека Local + Navidrome + Jellyfin з офлайн-завантаженнями, .nsf NES-чіптюн, .gsf GBA-аудіо, MIDI з власними SoundFont, .srt субтитри у відео та одночасний скроблінг Last.fm і ListenBrainz.',
+      'Файловий менеджер, жива черга відтворення та плейлисти, єдина бібліотека Local + Navidrome + Jellyfin з офлайн-завантаженнями, .nsf NES-чіптюн, .gsf GBA-аудіо, MIDI з власними SoundFont, .srt субтитри у відео та одночасний скроблінг Last.fm і ListenBrainz.',
     f_dsp_title: 'Графічний EQ, Smart DJ та Стерео FX',
     f_dsp_desc:
-      '10-смуговий графічний EQ, офлайн-база AutoEQ, Direct DAC та 3.5mm Low-Shelf, Dual-Deck Smart DJ Crossfade (Vinyl і Master Tempo з Bass Swap), розтягування Speed, емуляція касетної деки, Reverb, Ping-Pong Delay, Chorus і Flanger.',
+      '10-смуговий графічний EQ, офлайн-база AutoEQ, Direct DAC та теплота навушників, Dual-Deck Smart DJ Crossfade (Vinyl і Master Tempo з Bass Swap), розтягування Speed, емуляція касетної деки, Reverb, Ping-Pong Delay, Chorus і Flanger.',
     f_plg_title: '4-відтінкова Читалка та Ігри',
     f_plg_desc:
       'Вбудована читалка .epub, .fb2 і .mobi з розділами, виносками, ілюстраціями та вибором шрифту Sans/Serif, а також 60 FPS ігри й утиліти: DJ Мікшер, Beat Stack, Music Quiz, Sound Racer, Pulsar Vanguard, Tetris, Snake, Brick Breaker, 2048, Stopwatch та LCD Plasma.',

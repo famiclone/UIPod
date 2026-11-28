@@ -69,11 +69,37 @@ struct PendingFile {
     file_size: u64,
 }
 
+const MAX_SCAN_DEPTH: usize = 24;
+
+#[cfg(unix)]
+fn dir_identity(_path: &str, meta: &std::fs::Metadata) -> (u64, u64, String) {
+    use std::os::unix::fs::MetadataExt;
+    (meta.dev(), meta.ino(), String::new())
+}
+
+#[cfg(not(unix))]
+fn dir_identity(path: &str, _meta: &std::fs::Metadata) -> (u64, u64, String) {
+    let canon = std::fs::canonicalize(path)
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_else(|_| path.to_string());
+    (0, 0, canon)
+}
+
+#[inline]
+fn is_skipped_dir_or_file_name(fname: &str) -> bool {
+    fname.is_empty()
+        || fname.starts_with('.')
+        || fname.eq_ignore_ascii_case("System Volume Information")
+        || fname.eq_ignore_ascii_case("$RECYCLE.BIN")
+        || fname.eq_ignore_ascii_case("FOUND.000")
+}
+
 struct WalkContext<'a> {
     prev: &'a LibraryIndex,
     prev_dirs: HashMap<&'a str, i64>,
     prev_kids: HashMap<&'a str, Vec<&'a str>>,
     prev_files_by_dir: HashMap<&'a str, Vec<&'a str>>,
+    visited_dirs: HashSet<(u64, u64, String)>,
     force_full: bool,
     cancel: &'a AtomicBool,
     out_dirs: Vec<(String, String, u16, i64)>,
@@ -89,14 +115,29 @@ impl<'a> WalkContext<'a> {
         parent_path: &str,
         root_idx: u16,
         category: u8,
+        depth: usize,
     ) {
-        if self.cancel.load(Ordering::Relaxed) {
+        if depth > MAX_SCAN_DEPTH || self.cancel.load(Ordering::Relaxed) {
             return;
+        }
+        if let Some(leaf) = std::path::Path::new(dir_path)
+            .file_name()
+            .and_then(|n| n.to_str())
+        {
+            if depth > 0 && is_skipped_dir_or_file_name(leaf) {
+                return;
+            }
         }
         let Ok(dir_meta) = std::fs::metadata(dir_path) else {
             return;
         };
         if !dir_meta.is_dir() {
+            return;
+        }
+        // Guard against symlink loops via `(dev, ino)` (Unix) / canonical path identity
+        let _ = dir_path;
+        let ident = dir_identity(dir_path, &dir_meta);
+        if !self.visited_dirs.insert(ident) {
             return;
         }
         let (cur_dir_mtime, _) = stat_mtime_and_size(&dir_meta);
@@ -123,7 +164,7 @@ impl<'a> WalkContext<'a> {
                     }
                     if let Some(kids) = self.prev_kids.get(dir_path).cloned() {
                         for kid in kids {
-                            self.walk_dir(kid, dir_path, root_idx, category);
+                            self.walk_dir(kid, dir_path, root_idx, category, depth + 1);
                         }
                     }
                     return;
@@ -148,11 +189,11 @@ impl<'a> WalkContext<'a> {
             };
             let fname_os = entry.file_name();
             let fname = fname_os.to_string_lossy();
-            if fname.starts_with('.') {
+            if is_skipped_dir_or_file_name(&fname) {
                 continue;
             }
             let full_path = entry.path();
-            // Follow symlinks (`std::fs::metadata`) just like hosted VFS
+            // Follow symlinks (`std::fs::metadata`) just like hosted VFS (cycle-guarded above)
             let Ok(meta) = std::fs::metadata(&full_path) else {
                 continue;
             };
@@ -208,7 +249,7 @@ impl<'a> WalkContext<'a> {
 
         child_dirs.sort_unstable();
         for sub in child_dirs {
-            self.walk_dir(&sub, dir_path, root_idx, category);
+            self.walk_dir(&sub, dir_path, root_idx, category, depth + 1);
         }
     }
 }
@@ -282,6 +323,7 @@ pub fn execute_scan(
         prev_dirs,
         prev_kids,
         prev_files_by_dir,
+        visited_dirs: HashSet::with_capacity(prev.dirs.len().max(16)),
         force_full,
         cancel: &atomics.cancel,
         out_dirs: Vec::with_capacity(prev.dirs.len().max(16)),
@@ -291,7 +333,7 @@ pub fn execute_scan(
     };
 
     for (r_idx, r) in clean_roots.iter().enumerate() {
-        wctx.walk_dir(&r.path, "", r_idx as u16, r.category);
+        wctx.walk_dir(&r.path, "", r_idx as u16, r.category, 0);
     }
 
     if atomics.cancel.load(Ordering::Relaxed) {
@@ -415,6 +457,10 @@ pub fn execute_scan(
         atomics
             .indexed_tracks
             .store(raw_tracks.len() as u32, Ordering::Relaxed);
+        // Yield 1 ms every 50 probed files so SD I/O never starves audio/UI pacing
+        if (idx + 1) % 50 == 0 && !atomics.cancel.load(Ordering::Relaxed) {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
     }
 
     let new_idx = LibraryIndex::from_parts(arena_b, root_recs, dir_recs, raw_tracks);
@@ -463,45 +509,57 @@ impl LibraryCoordinator {
 
         let loaded = match LibraryIndex::load_from_file(&index_file_path) {
             Ok(idx) => {
-                if let Ok(mut guard) = self.active.write() {
-                    *guard = Arc::new(idx);
-                }
+                *self.active.write().unwrap_or_else(|e| e.into_inner()) = Arc::new(idx);
                 true
             }
             Err(_) => {
                 // Corrupt, missing, or mismatched version: remove corrupt file and start clean
                 let _ = std::fs::remove_file(&index_file_path);
-                if let Ok(mut guard) = self.active.write() {
-                    *guard = Arc::new(LibraryIndex::empty());
-                }
+                *self.active.write().unwrap_or_else(|e| e.into_inner()) =
+                    Arc::new(LibraryIndex::empty());
                 false
             }
         };
 
-        if let Ok(mut p) = self.db_path.lock() {
-            *p = Some(index_file_path);
-        }
+        *self.db_path.lock().unwrap_or_else(|e| e.into_inner()) = Some(index_file_path);
         self.generation.fetch_add(1, Ordering::Release);
         loaded
     }
 
     pub fn close(&self) {
         self.cancel_and_join();
-        if let Ok(mut guard) = self.active.write() {
-            *guard = Arc::new(LibraryIndex::empty());
+        *self.active.write().unwrap_or_else(|e| e.into_inner()) = Arc::new(LibraryIndex::empty());
+        *self.db_path.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        self.generation.fetch_add(1, Ordering::Release);
+    }
+
+    /// Clears the in-memory index and persisted `library_v*.uipod` immediately in `< 50 µs`
+    /// without spawning a background thread or touching any SD media directories.
+    pub fn clear_empty(&self) {
+        self.cancel_and_join();
+        let prev = self.snapshot();
+        if prev.roots.is_empty() && prev.tracks.is_empty() && prev.dirs.is_empty() {
+            return;
         }
-        if let Ok(mut p) = self.db_path.lock() {
-            *p = None;
+        if let Some(p) = self
+            .db_path
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+        {
+            let _ = std::fs::remove_file(p);
         }
+        *self.active.write().unwrap_or_else(|e| e.into_inner()) = Arc::new(LibraryIndex::empty());
+        self.atomics.scanned_files.store(0, Ordering::Relaxed);
+        self.atomics.total_files.store(0, Ordering::Relaxed);
+        self.atomics.indexed_tracks.store(0, Ordering::Release);
+        self.atomics.touched_rows.store(0, Ordering::Release);
         self.generation.fetch_add(1, Ordering::Release);
     }
 
     #[inline]
     pub fn snapshot(&self) -> Arc<LibraryIndex> {
-        self.active
-            .read()
-            .map(|g| Arc::clone(&g))
-            .unwrap_or_else(|_| Arc::new(LibraryIndex::empty()))
+        Arc::clone(&self.active.read().unwrap_or_else(|e| e.into_inner()))
     }
 
     #[inline]
@@ -520,10 +578,13 @@ impl LibraryCoordinator {
 
     pub fn cancel_and_join(&self) {
         self.atomics.cancel.store(true, Ordering::Release);
-        if let Ok(mut w) = self.worker.lock() {
-            if let Some(handle) = w.take() {
-                let _ = handle.join();
-            }
+        let handle_opt = self
+            .worker
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        if let Some(handle) = handle_opt {
+            let _ = handle.join();
         }
         self.atomics.is_scanning.store(false, Ordering::Release);
     }
@@ -531,6 +592,11 @@ impl LibraryCoordinator {
     /// Launches a preemptive background scan on a dedicated `std::thread`.
     pub fn start_scan(&self, roots: Vec<ConfiguredRoot>, force_full: bool) {
         self.cancel_and_join();
+
+        if roots.iter().all(|r| r.path.trim().is_empty()) {
+            self.clear_empty();
+            return;
+        }
 
         self.atomics.cancel.store(false, Ordering::Release);
         self.atomics.scanned_files.store(0, Ordering::Relaxed);
@@ -542,7 +608,11 @@ impl LibraryCoordinator {
         let active_ref = Arc::clone(&self.active);
         let gen_ref = Arc::clone(&self.generation);
         let atomics_ref = Arc::clone(&self.atomics);
-        let save_path = self.db_path.lock().ok().and_then(|g| g.clone());
+        let save_path = self
+            .db_path
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
 
         let prev_snap_bg = Arc::clone(&prev_snap);
         let roots_bg = roots.clone();
@@ -550,41 +620,45 @@ impl LibraryCoordinator {
         let spawn_res = std::thread::Builder::new()
             .name("uipod-lib-scan".to_string())
             .spawn(move || {
-                let (new_opt, _touched, changed) =
-                    execute_scan(&prev_snap_bg, &roots_bg, force_full, &atomics_ref);
-                if let Some(new_idx) = new_opt {
+                struct ScanDoneGuard<'a>(&'a AtomicBool);
+                impl Drop for ScanDoneGuard<'_> {
+                    fn drop(&mut self) {
+                        self.0.store(false, Ordering::Release);
+                    }
+                }
+                let _done_guard = ScanDoneGuard(&atomics_ref.is_scanning);
+
+                let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    execute_scan(&prev_snap_bg, &roots_bg, force_full, &atomics_ref)
+                }));
+                if let Ok((Some(new_idx), _touched, changed)) = outcome {
                     if changed {
                         if let Some(ref p) = save_path_bg {
                             let _ = new_idx.save_atomic(p);
                         }
                     }
-                    if let Ok(mut guard) = active_ref.write() {
-                        *guard = Arc::new(new_idx);
-                    }
+                    let new_arc = Arc::new(new_idx);
+                    *active_ref.write().unwrap_or_else(|e| e.into_inner()) = new_arc;
                     gen_ref.fetch_add(1, Ordering::Release);
                 }
-                atomics_ref.is_scanning.store(false, Ordering::Release);
             });
 
         match spawn_res {
             Ok(h) => {
-                if let Ok(mut w) = self.worker.lock() {
-                    *w = Some(h);
-                }
+                *self.worker.lock().unwrap_or_else(|e| e.into_inner()) = Some(h);
             }
             Err(_) => {
-                // Fallback if OS thread creation fails
-                let (new_opt, _, changed) =
-                    execute_scan(&prev_snap, &roots, force_full, &self.atomics);
-                if let Some(new_idx) = new_opt {
+                let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    execute_scan(&prev_snap, &roots, force_full, &self.atomics)
+                }));
+                if let Ok((Some(new_idx), _, changed)) = outcome {
                     if changed {
                         if let Some(ref p) = save_path {
                             let _ = new_idx.save_atomic(p);
                         }
                     }
-                    if let Ok(mut guard) = self.active.write() {
-                        *guard = Arc::new(new_idx);
-                    }
+                    let new_arc = Arc::new(new_idx);
+                    *self.active.write().unwrap_or_else(|e| e.into_inner()) = new_arc;
                     self.generation.fetch_add(1, Ordering::Release);
                 }
                 self.atomics.is_scanning.store(false, Ordering::Release);
@@ -595,10 +669,13 @@ impl LibraryCoordinator {
     /// Synchronous convenience wrapper for tests and CLI tools.
     pub fn scan_blocking(&self, roots: &[ConfiguredRoot], force_full: bool) -> u32 {
         self.start_scan(roots.to_vec(), force_full);
-        if let Ok(mut w) = self.worker.lock() {
-            if let Some(h) = w.take() {
-                let _ = h.join();
-            }
+        let handle_opt = self
+            .worker
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        if let Some(h) = handle_opt {
+            let _ = h.join();
         }
         self.atomics.touched_rows.load(Ordering::Acquire)
     }
@@ -610,12 +687,16 @@ impl LibraryCoordinator {
         self.cancel_and_join();
         let cur = self.snapshot();
         if let Some(updated) = f(&cur) {
-            if let Some(p) = self.db_path.lock().ok().and_then(|g| g.clone()) {
+            if let Some(p) = self
+                .db_path
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone()
+            {
                 let _ = updated.save_atomic(&p);
             }
-            if let Ok(mut guard) = self.active.write() {
-                *guard = Arc::new(updated);
-            }
+            let updated_arc = Arc::new(updated);
+            *self.active.write().unwrap_or_else(|e| e.into_inner()) = updated_arc;
             self.generation.fetch_add(1, Ordering::Release);
         }
     }

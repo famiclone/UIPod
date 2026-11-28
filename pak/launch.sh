@@ -168,4 +168,15 @@ cleanup() {
 trap cleanup EXIT
 trap 'SIGNAL_EXIT=1; exit' INT TERM HUP
 
-"$RBDIR/uipod" --client --zoom "$ZOOMVAL"
+if [ "${UIPOD_NO_DAEMON:-0}" = "1" ] || [ "${1:-}" = "--no-daemon" ]; then
+  "$RBDIR/uipod" --no-daemon --zoom "$ZOOMVAL"
+  CLIENT_RC=$?
+else
+  "$RBDIR/uipod" --client --zoom "$ZOOMVAL"
+  CLIENT_RC=$?
+  if [ "$CLIENT_RC" != "0" ]; then
+    rm -f /tmp/uipod.sock /tmp/uipod.pid 2>/dev/null
+    kill -9 "$(pidof uipod)" 2>/dev/null
+  fi
+fi
+exit "$CLIENT_RC"

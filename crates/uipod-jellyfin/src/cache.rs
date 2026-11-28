@@ -421,14 +421,15 @@ impl JfCacheManager {
             worker: Mutex::new(None),
         });
 
-        mgr.cleanup_stale_part_files();
-
         let worker_mgr = Arc::clone(&mgr);
         if let Ok(handle) = thread::Builder::new()
             .name("uipod-jf-bg".to_string())
-            .spawn(move || worker_mgr.worker_loop())
+            .spawn(move || {
+                worker_mgr.cleanup_stale_part_files();
+                worker_mgr.worker_loop();
+            })
         {
-            *mgr.worker.lock().unwrap() = Some(handle);
+            *mgr.worker.lock().unwrap_or_else(|e| e.into_inner()) = Some(handle);
         }
 
         mgr
@@ -436,7 +437,7 @@ impl JfCacheManager {
 
     pub fn shutdown(&self) {
         {
-            let mut q = self.queue.lock().unwrap();
+            let mut q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
             if q.stopped {
                 return;
             }
@@ -445,7 +446,7 @@ impl JfCacheManager {
             q.jobs.push_back(WorkerJob::Shutdown);
             self.queue_cv.notify_all();
         }
-        if let Some(handle) = self.worker.lock().unwrap().take() {
+        if let Some(handle) = self.worker.lock().unwrap_or_else(|e| e.into_inner()).take() {
             let _ = handle.join();
         }
     }
@@ -463,11 +464,11 @@ impl JfCacheManager {
     }
 
     pub fn is_busy(&self) -> bool {
-        !self.inflight.lock().unwrap().is_empty()
+        !self.inflight.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
     }
 
     pub fn set_config(&self, mut new_cfg: JellyfinConfig) {
-        let mut cur = self.config.lock().unwrap();
+        let mut cur = self.config.lock().unwrap_or_else(|e| e.into_inner());
         let same_creds = cur.url.trim() == new_cfg.url.trim()
             && cur.username.trim() == new_cfg.username.trim()
             && cur.password == new_cfg.password;
@@ -483,17 +484,17 @@ impl JfCacheManager {
     }
 
     pub fn get_config(&self) -> JellyfinConfig {
-        self.config.lock().unwrap().clone()
+        self.config.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
     pub fn set_auth_tokens(&self, access_token: String, user_id: String) {
-        let mut cur = self.config.lock().unwrap();
+        let mut cur = self.config.lock().unwrap_or_else(|e| e.into_inner());
         cur.access_token = access_token;
         cur.user_id = user_id;
     }
 
     pub fn clear_auth_tokens(&self) {
-        let mut cur = self.config.lock().unwrap();
+        let mut cur = self.config.lock().unwrap_or_else(|e| e.into_inner());
         cur.access_token.clear();
         cur.user_id.clear();
     }
@@ -722,7 +723,7 @@ impl JfCacheManager {
         let Some(key) = self.rel_audio_key(local_path) else {
             return false;
         };
-        let mut set = self.pinned.lock().unwrap();
+        let mut set = self.pinned.lock().unwrap_or_else(|e| e.into_inner());
         if set.insert(key) {
             self.save_pinned_manifest_locked(&set);
         }
@@ -733,11 +734,11 @@ impl JfCacheManager {
         let Some(key) = self.rel_audio_key(local_path) else {
             return false;
         };
-        self.pinned.lock().unwrap().contains(&key)
+        self.pinned.lock().unwrap_or_else(|e| e.into_inner()).contains(&key)
     }
 
     fn acquire_inflight(&self, target: &Path, cancel_fn: Option<&(dyn Fn() -> bool + Sync)>) -> Result<bool, String> {
-        let mut guard = self.inflight.lock().unwrap();
+        let mut guard = self.inflight.lock().unwrap_or_else(|e| e.into_inner());
         while guard.contains(target) {
             if let Some(cb) = cancel_fn {
                 if cb() {
@@ -747,7 +748,7 @@ impl JfCacheManager {
             let (next_guard, _) = self
                 .inflight_cv
                 .wait_timeout(guard, Duration::from_millis(100))
-                .unwrap();
+                .unwrap_or_else(|e| e.into_inner());
             guard = next_guard;
             if Self::file_ready(target) {
                 return Ok(false);
@@ -761,7 +762,7 @@ impl JfCacheManager {
     }
 
     fn release_inflight(&self, target: &Path) {
-        let mut guard = self.inflight.lock().unwrap();
+        let mut guard = self.inflight.lock().unwrap_or_else(|e| e.into_inner());
         guard.remove(target);
         self.inflight_cv.notify_all();
     }
@@ -1033,7 +1034,7 @@ impl JfCacheManager {
         if item_id.trim().is_empty() {
             return;
         }
-        let mut q = self.queue.lock().unwrap();
+        let mut q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
         if q.stopped || q.jobs.len() >= 32 {
             return;
         }
@@ -1053,7 +1054,7 @@ impl JfCacheManager {
     }
 
     pub fn clear_audio_prefetches(&self) {
-        let mut q = self.queue.lock().unwrap();
+        let mut q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
         q.jobs
             .retain(|job| !matches!(job, WorkerJob::PrefetchAudio { .. }));
     }
@@ -1076,7 +1077,7 @@ impl JfCacheManager {
         if Self::file_ready(&local_path) {
             return;
         }
-        let mut q = self.queue.lock().unwrap();
+        let mut q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
         if q.stopped || q.jobs.len() >= 24 {
             return;
         }
@@ -1107,7 +1108,7 @@ impl JfCacheManager {
         if Self::file_ready(&cp) {
             return;
         }
-        let mut q = self.queue.lock().unwrap();
+        let mut q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
         if q.stopped || q.jobs.len() >= 32 {
             return;
         }
@@ -1121,9 +1122,9 @@ impl JfCacheManager {
     fn worker_loop(&self) {
         loop {
             let job = {
-                let mut q = self.queue.lock().unwrap();
+                let mut q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
                 while q.jobs.is_empty() && !q.stopped {
-                    q = self.queue_cv.wait(q).unwrap();
+                    q = self.queue_cv.wait(q).unwrap_or_else(|e| e.into_inner());
                 }
                 if q.stopped && q.jobs.is_empty() {
                     return;
@@ -1239,7 +1240,7 @@ impl JfCacheManager {
 
         let mut files: Vec<(PathBuf, u64, SystemTime)> = Vec::new();
         let mut total_unpinned: u64 = 0;
-        let pinned_snapshot = self.pinned.lock().unwrap().clone();
+        let pinned_snapshot = self.pinned.lock().unwrap_or_else(|e| e.into_inner()).clone();
 
         Self::walk_dir(&self.audio_root, &mut |p, meta| {
             let fname = p
@@ -1326,7 +1327,7 @@ impl JfCacheManager {
     }
 
     pub fn clear_cache(&self, keep_pinned: bool) {
-        let pinned_snapshot = self.pinned.lock().unwrap().clone();
+        let pinned_snapshot = self.pinned.lock().unwrap_or_else(|e| e.into_inner()).clone();
         let mut to_delete = Vec::new();
 
         Self::walk_dir(&self.audio_root, &mut |p, _| {
@@ -1351,7 +1352,7 @@ impl JfCacheManager {
             Self::walk_dir(&self.video_root, &mut |p, _| {
                 to_delete.push(p.to_path_buf());
             });
-            self.pinned.lock().unwrap().clear();
+            self.pinned.lock().unwrap_or_else(|e| e.into_inner()).clear();
         }
 
         for p in to_delete {

@@ -61,6 +61,13 @@ static int status_reg = 0;
  */
 int set_irq_level(int level)
 {
+    if (sim_irq_mtx == NULL)
+    {
+        int oldlevel = interrupt_level;
+        interrupt_level = level;
+        return oldlevel;
+    }
+
     SDL_LockMutex(sim_irq_mtx);
 
     int oldlevel = interrupt_level;
@@ -81,6 +88,9 @@ int set_irq_level(int level)
 
 void sim_enter_irq_handler(void)
 {
+    if (sim_irq_mtx == NULL)
+        return;
+
     SDL_LockMutex(sim_irq_mtx);
     handlers_pending++;
 
@@ -96,6 +106,9 @@ void sim_enter_irq_handler(void)
 
 void sim_exit_irq_handler(void)
 {
+    if (sim_irq_mtx == NULL)
+        return;
+
     /* If any others are waiting, give the signal */
     if (--handlers_pending > 0)
         SDL_CondSignal(sim_thread_cond);
@@ -103,7 +116,8 @@ void sim_exit_irq_handler(void)
     status_reg = 0;
     SDL_UnlockMutex(sim_irq_mtx);
 #ifndef HAVE_SDL_THREADS
-    SDL_CondSignal(wfi_cond);
+    if (wfi_cond != NULL)
+        SDL_CondSignal(wfi_cond);
 #endif
 }
 
@@ -141,18 +155,38 @@ static bool sim_kernel_init(void)
 
 void sim_kernel_shutdown(void)
 {
-    SDL_RemoveTimer(tick_timer_id);
+    if (tick_timer_id != 0)
+    {
+        SDL_RemoveTimer(tick_timer_id);
+        tick_timer_id = 0;
+    }
 #ifndef HAVE_SDL_THREADS
-    SDL_DestroyCond(wfi_cond);
-    SDL_UnlockMutex(wfi_mutex);
-    SDL_DestroyMutex(wfi_mutex);
+    if (wfi_cond != NULL)
+    {
+        SDL_DestroyCond(wfi_cond);
+        wfi_cond = NULL;
+    }
+    if (wfi_mutex != NULL)
+    {
+        SDL_UnlockMutex(wfi_mutex);
+        SDL_DestroyMutex(wfi_mutex);
+        wfi_mutex = NULL;
+    }
 #endif
+    if (sim_irq_mtx == NULL)
+        return;
+
     enable_irq();
-    while(handlers_pending > 0)
-        SDL_Delay(10);
+    for (int wait_i = 0; wait_i < 20 && handlers_pending > 0; wait_i++)
+        SDL_Delay(5);
 
     SDL_DestroyMutex(sim_irq_mtx);
-    SDL_DestroyCond(sim_thread_cond);
+    sim_irq_mtx = NULL;
+    if (sim_thread_cond != NULL)
+    {
+        SDL_DestroyCond(sim_thread_cond);
+        sim_thread_cond = NULL;
+    }
 }
 
 Uint32 tick_timer(Uint32 interval, void *param)

@@ -23,3 +23,9 @@ uipod-lastfm = { path = "../uipod-lastfm" }
 uipod-listenbrainz = { path = "../uipod-listenbrainz" }
 uipod-plugin-sdk = { path = "../uipod-plugin-sdk" }
 uipod-plugins = { path = "../uipod-plugins" }
+
+[target.'cfg(not(any(target_os = "linux", target_os = "android")))'.dependencies]
+uipod-dj = { path = "../uipod-dj" }
+
+[dev-dependencies]
+uipod-dj = { path = "../uipod-dj" }

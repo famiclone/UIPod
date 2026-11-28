@@ -1,6 +1,6 @@
 # UIPod — User Manual & About
 
-Version: v0.11.0
+Version: v0.12.0
 Target: TrimUI Brick / Hammer (tg5040, NextUI) & Android Handhelds (arm64-v8a)
 Repository: github.com/famiclone/UIPod
 
@@ -26,10 +26,11 @@ UIPod is an iPod Mini-inspired offline, Navidrome, and Jellyfin media player bui
 
 ## 2. Media Library & Sources
 
-UIPod merges local SD-card folders and your personal streaming servers into a single deduplicated SQLite library (Artists, Albums, Genres, Songs, Playlists, Podcasts, Audiobooks, Videos):
+UIPod merges local SD-card folders and your personal streaming servers into a single deduplicated lock-free library index (Artists, Albums, Genres, Songs, Playlists, Podcasts, Audiobooks, Videos):
 
-• Local SD Card — Browse serves as the first Main Menu item with persistent last-opened directory memory and file management context menu (Hold A / MENU -> Play, Add to Playlist, Delete, Rename, Copy, Move, and Info opened in Text Viewer). Watched library folders are configured under Settings -> Library (supports FLAC, MP3, Opus, Ogg Vorbis, AAC/M4A, ALAC, WAV, WavPack, APE, .nsf/.nsfe NES/Famicom chiptunes with 2A03/VRC6/MMC5 expansion chips, Music & SFX subtrack browser, live Now Playing APU channel meters, Hold A -> Channels mute/solo mixer, and Endless Loop, .gsf/.minigsf GBA music, .mid/.midi/.kar/.rmi MIDI with built-in Mobile_0100_base.sf2 and custom .sf2 SoundFonts configured in Settings -> Library -> SoundFont Folders and selectable via Hold A -> SoundFont on MIDI tracks, .m4b chapters, .cue sheets, and H.264/MP4 videos).
-• Navidrome / Subsonic — Configure server URL, username, and password under Settings -> Sources -> Navidrome. Supports streaming, automatic sliding-window queue prefetching, scrobbling, Navidrome Favourites playlist, and offline pinning.
+• Local SD Card — Browse serves as the first Main Menu item with persistent last-opened directory memory and file management context menu (Hold A / MENU -> Play, Play Next, Add to Queue, Add to Playlist, Rename, Delete, and open documents in Text Viewer). Watched library folders are configured under Settings -> Library (supports FLAC, MP3, Opus, Ogg Vorbis, AAC/M4A, ALAC, WAV, WavPack, APE, .nsf/.nsfe NES/Famicom chiptunes with 2A03/VRC6/MMC5 expansion chips, Music & SFX subtrack browser, live Now Playing APU channel meters, Hold A -> APU Channels mute/solo mixer, and Endless Loop, .gsf/.minigsf GBA music, .mid/.midi/.kar/.rmi MIDI with built-in Mobile_0100_base.sf2 and custom .sf2 SoundFonts configured in Settings -> Library -> SoundFont Folders and selectable via Settings -> Sound -> SoundFont or Hold A -> SoundFont on MIDI tracks, .m4b chapters, .cue sheets, and H.264/MP4 videos).
+• Playback Queue & Playlists — Open Main Menu -> Playlists -> Queue or Hold A on Now Playing -> Queue (N) to view and edit the live playback queue (Play Now, Play Next, Remove from Queue, Clear Upcoming, Clear Queue, Save as Playlist...). Create and manage local .m3u8 playlists via Playlists -> + Add Playlist or Hold A -> Add to Playlist.
+• Navidrome / Subsonic — Configure server URL, username, and password under Settings -> Sources -> Navidrome. Supports streaming, automatic sliding-window queue prefetching, scrobbling, synced server playlists, and offline pinning.
 • Jellyfin — Configure under Settings -> Sources -> Jellyfin. Supports music libraries plus Movies and TV Shows (direct-streaming compatible 8-bit H.264/MPEG4 on hardware CedarX and automatically transcoding HEVC/10-bit/4K/DTS on the server).
 • Video Player Controls & Subtitles — During local or Jellyfin video playback, press Hold A / MENU to open Video Settings (pausing playback cleanly behind the menu): switch Aspect Fit (Fit / Stretch, or press X during playback), select embedded Audio Tracks, and toggle embedded or sidecar .srt Subtitles.
 • Last.fm Scrobbling (Settings -> Accounts -> Last.fm) — Sign in quickly via on-screen QR Code (or username/password / custom API keys in lastfm.cfg). Supports real-time Now Playing status, local & streaming scrobbling, and a persistent offline scrobble cache that automatically syncs when back online.
@@ -51,21 +52,21 @@ Open Settings -> Appearance (Display) to customize the visual experience:
 
 ## 4. Sound, Equalizer & AutoEQ
 
-Open Settings -> Sound for studio-grade Rockbox 32-bit DSP processing:
+Open Settings -> Sound for studio-grade 32-bit DSP processing:
 
-• Equalizer & AutoEQ — 10-band parametric & GPU Graphic Equalizer (Preamp + 10 vertical band sliders with X-button quick Bypass), built-in searchable offline AutoEQ headphone database (thousands of IEM and over-ear targets), custom .cfg presets in uipod/eqs/, and Precut anti-clipping.
-• Effects — Real-time creative stereo DSP suite with a master Enable Effects switch (also accessible from the Now Playing context menu, indicated by the FX header badge):
-  - Speed (Texture Warp) — 6-voice granular time-stretching (from 1/16x ultra-slow ambient drone up to 1.5x) with adaptive grain size and Flux shimmer so any song can become an ambient soundscape without pitch drop.
+• Equalizer & AutoEQ (Settings -> Sound -> Equalizer) — Enable EQ toggle, 10-band GPU Graphic Equalizer (Preamp + 10 vertical band sliders with X-button momentary Bypass), searchable AutoEQ headphone database (Search + thousands of real over-ear & IEM targets that automatically save .cfg profiles into eqs/ for offline Browse Presets), Browse Presets, and Reset EQ.
+• Effects (Settings -> Sound -> Effects, or Hold A on Now Playing -> Effects) — Real-time creative stereo DSP suite with a master Enable switch (indicated by the FX header badge):
+  - Speed (Texture Warp) — 6-voice granular time-stretching using classic multiplier & fractional steps (1/16x, 1/12x, 1/8x, 1/6x, 1/4x, 1/3x, 0.5x, 0.65x, 0.75x, 0.85x, 1.0x, 1.15x, 1.25x, 1.5x) so any song can become an ambient soundscape without pitch drop.
   - Tape Mode — Full Walkman cassette transport & analog tape submenu with independent controls for Enable, Wow & Flutter (pitch swimming), Tape Hiss, Tape Crinkles (mylar folds & spacing-loss dropouts), Saturation & Head-Bump, HF Roll-Off, Stop / Start FX (motor spin-down on Pause & spin-up on Resume), and Seek Motor Sound (electro-mechanical motor & spool whir when fast-forwarding/rewinding).
   - Reverb — Stereo algorithmic room/hall reverb with Size, Damping, Pre-Delay, Width, and Mix.
   - Delay — Stereo / Ping-Pong echo with Delay Time, Feedback, Tone filter, Ping-Pong toggle, and Mix.
   - Chorus — Lush stereo modulation with Rate, Depth, and Mix.
   - Flanger — Resonant jet-sweep flanger with Rate, Depth, Feedback, and Mix.
-• Crossfade & Auto-DJ — Dual-Deck Smart DJ transition engine with Off, Classic, DJ Vinyl (cubic pitch resampler), and DJ Master Tempo (pitch-preserving stereo WSOLA) modes, 4 Bars / 8 Bars / 12s transition lengths, ±6% / ±10% / ±12% max tempo stretch (with 0.5x/2x octave folding and native .nsf tick-rate sync), Equal-Power center-phrase Bass Swap (20 Hz <-> 250 Hz), automatic DJ Filter Wash + Ping-Pong Tail fallback on incompatible BPMs, Keep Album Gapless protection, Quick Cut on Next (single R1 tap = ~2s DJ Filter Fade, double-tap R1 = instant cut), and a live Now Playing status pill (DJ SYNC / DJ WASH / FADE).
+• Crossfade — Dual-Deck Smart DJ transition engine with Off, Classic, DJ Vinyl (cubic pitch resampler), and DJ Master Tempo (pitch-preserving stereo WSOLA) modes, 4 Bars / 8 Bars / 12s transition lengths, ±6% / ±10% / ±12% max tempo stretch (with 0.5x/2x octave folding and native .nsf tick-rate sync), Equal-Power center-phrase Bass Swap (20 Hz <-> 250 Hz), automatic DJ Filter Wash + Ping-Pong Tail fallback on incompatible BPMs, Keep Album Gapless protection, Quick Cut on Next (single R1 tap = ~2s DJ Filter Fade, double-tap R1 = instant cut), and a live Now Playing status pill (DJ SYNC / DJ WASH / FADE).
 • ReplayGain — Automatic track or album loudness normalization with clipping prevention.
-• 3.5mm Low-Shelf & Direct DAC (hw:0,0) — Optional wired headphone bass compensation (Off, Subtle +2.5 dB, Warm +4.0 dB, Deep +6.0 dB) for AC-coupled 3.5mm jacks, plus Direct DAC (hw:0,0) hardware ALSA output bypassing software dmix.
-• Balance, Channels & Crossfeed — L/R channel balance, mono/swap routing, and Meier headphone crossfeed for vintage stereo recordings.
-• Menu Click — Authentic iPod-style tactile click sound when scrolling menus and adjusting inline settings.
+• SoundFont — Select the built-in Mobile_0100_base.sf2 or any custom .sf2 SoundFont for MIDI synthesis.
+• Headphone Warmth & Direct DAC — Optional wired headphone bass shelf compensation (Off, Subtle +2.5 dB, Warm +4.0 dB, Deep +6.0 dB) for AC-coupled 3.5mm jacks, plus Direct DAC (hw:0,0) hardware ALSA output bypassing software dmix.
+• Balance & Menu Click — L/R channel balance (-100%..+100%) and authentic iPod-style tactile click sound when scrolling menus and adjusting inline settings.
 • Audio Outputs — Automatic hot-switching between internal speaker, 3.5mm headphone jack, USB-C DACs, and Bluetooth A2DP headphones (paired in NextUI).
 
 ## 5. Extras & Native Plugins (.uipod)
@@ -82,7 +83,7 @@ Open Extras -> Plugins to launch native 60 FPS GPU-accelerated Rust plugins:
   - Brick Breaker — Arkanoid-style paddle & multi-brick arcade game.
   - 2048 — Sliding tile puzzle with automatic board state persistence.
 • Apps & Demos:
-  - DJ Mixer — Live Manual Dual-Deck DJ console (exit & options via START / MENU) supporting FLAC, MP3, Opus, Ogg Vorbis, WAV, AAC/M4A, .nsf/.nsfe, .gsf, and MIDI with side-by-side 4-beat discrete bar waveforms, zero-gap playlist handoff, equal-power crossfader + 180 Hz Bass Swap (Left/Right), resonant bipolar LPF/HPF filter with center 0 detent (Up/Down), quantized Play (A), instant RAM Cue / Stutter / Set Cue (B), gapless 4/2/1/0.5 Beat Loops (X), WSOLA Master Tempo & Vinyl Beat Sync (Y), ±4% phase nudge / ±4-beat paused cue scrub (L1/R1), and L2/R2 Quick Track Loader (Queue, Library, Favourites).
+  - DJ Mixer — Live Manual Dual-Deck DJ console (exit & options via START / MENU) supporting FLAC, MP3, Opus, Ogg Vorbis, WAV, AAC/M4A, .nsf/.nsfe, .gsf, and MIDI with side-by-side 4-beat discrete bar waveforms, zero-gap playlist handoff, equal-power crossfader + 180 Hz Bass Swap (Left/Right), resonant bipolar LPF/HPF filter with center 0 detent (Up/Down), quantized Play (A), instant RAM Cue / Stutter / Set Cue (B), gapless 4/2/1/0.5 Beat Loops (X), WSOLA Master Tempo & Vinyl Beat Sync (Y), ±4% phase nudge / ±4-beat paused cue scrub (L1/R1), and L2/R2 Quick Track Loader (Queue, Library, Playlists).
   - Stopwatch — Precision millisecond lap timer (exit with B).
   - LCD Plasma — 60 FPS 4-shade procedural demoscene shader effect (exit with B).
 • Viewers:
@@ -92,8 +93,8 @@ Custom third-party .uipod plugins can be installed by placing compiled .uipod fi
 
 ## 6. Visualizers, USB MTP & Device Power
 
-• 4-Shade Audio Visualizers — Built-in Bayer-dithered GPU presets including Cassette Deck, Analog Stereo VU Meter, Sonic Vortex, Phosphor Scope, Spectrum Matrix, and LCD Plasma (press Y on Now Playing, or open Settings -> Visualizers / Now Playing -> Start Visualizer), rendered strictly in your active 4-shade theme palette (or inverted via Invert Visualizer) and synced to speaker/Bluetooth latency. Press Left/Right to skip tracks (hold to rewind/fast-forward), L2/R2 to switch visualizer presets, MENU for quick visualizer options (Invert Visualizer, Preset, Exit), START to play/pause, and Y or B to exit.
-• Minimize to Background (TrimUI Brick / NextUI) — Press MENU + START anywhere (or choose Minimize to Background on the Main Menu / Now Playing context menu) to return to NextUI and play emulator games while local, chiptune, Navidrome/Jellyfin, AutoEQ, and Smart DJ audio continues uninterrupted via shared ALSA mixing. Re-launching UIPod from NextUI instantly re-attaches the window at the exact previous screen. Choose Quit UIPod on the Main Menu (or Settings -> Exit) to stop background playback completely; if left paused/stopped in the background for 15 minutes, the daemon automatically saves state and exits to preserve battery.
+• 4-Shade Audio Visualizers — Built-in Bayer-dithered GPU presets including Cassette Deck, Analog Stereo VU Meter, Sonic Vortex, Phosphor Scope, Spectrum Matrix, and LCD Plasma (press Y on Now Playing, or open Settings -> Visualizers), rendered strictly in your active 4-shade theme palette (or inverted via Invert Visualizer) and synced to speaker/Bluetooth latency. Press Left/Right to skip tracks (hold to rewind/fast-forward), L2/R2 to switch visualizer presets, MENU for quick visualizer options (Invert Visualizer, Preset, Exit), START to play/pause, and Y or B to exit.
+• Minimize to Background (TrimUI Brick / NextUI) — Press MENU + START anywhere (or choose Settings -> Minimize to Background) to return to NextUI and play emulator games while local, chiptune, Navidrome/Jellyfin, AutoEQ, and Smart DJ audio continues uninterrupted via shared ALSA mixing. Re-launching UIPod from NextUI instantly re-attaches the window at the exact previous screen. Choose Settings -> Quit UIPod to stop background playback completely; if left paused/stopped in the background for 15 minutes, the daemon automatically saves state and exits to preserve battery.
 • USB MTP File Transfer — Plug in a USB-C cable to your computer while UIPod is running to mount /mnt/SDCARD over MTP without stopping playback.
 • Device & Battery Care (Settings -> Device) — Configure Auto Screen Off, Sleep Timer (deep suspend-to-RAM), CPU Governor (Powersave / Dynamic / Performance), and AXP2202 Battery Charge Limit (75%–95%).
 

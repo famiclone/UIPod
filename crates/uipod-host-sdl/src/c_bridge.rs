@@ -127,7 +127,7 @@ impl UipodLegacyDspParams {
             _ => 0, // Off
         };
         let speed_permille = if fx_on {
-            ((d.speed_pct as i32) * 10).clamp(62, 1500)
+            (d.speed_permille as i32).clamp(62, 1500)
         } else {
             1000
         };
@@ -202,6 +202,14 @@ pub struct UipodLegacyTrackStatus {
     pub sample_rate_hz: u32,
     pub bitrate_kbps: u32,
     pub codec_id: i32,
+    pub seek_gen: u32,
+    pub dj_active: u8,
+    pub dj_mix_kind: u8,
+    pub dj_bass_swap_flash: u8,
+    pub _pad_dj: u8,
+    pub dj_progress: f32,
+    pub dj_bpm_a: f32,
+    pub dj_bpm_b: f32,
     pub path: [c_char; 512],
     pub title: [c_char; 256],
     pub artist: [c_char; 256],
@@ -218,6 +226,14 @@ impl Default for UipodLegacyTrackStatus {
             sample_rate_hz: 44_100,
             bitrate_kbps: 0,
             codec_id: 0,
+            seek_gen: 0,
+            dj_active: 0,
+            dj_mix_kind: 0,
+            dj_bass_swap_flash: 0,
+            _pad_dj: 0,
+            dj_progress: 0.0,
+            dj_bpm_a: 0.0,
+            dj_bpm_b: 0.0,
             path: [0; 512],
             title: [0; 256],
             artist: [0; 256],
@@ -322,9 +338,12 @@ mod raw_c {
         pub fn uipod_legacy_audio_next();
         pub fn uipod_legacy_audio_prev();
         pub fn uipod_legacy_audio_seek_ms(target_ms: u32);
+        pub fn uipod_legacy_audio_invalidate_lookahead();
+        #[allow(dead_code)]
         pub fn uipod_legacy_audio_set_ff_rewind_motor(active: bool);
         pub fn uipod_legacy_audio_set_ff_rewind_dir(dir: c_int);
         pub fn uipod_legacy_audio_trigger_click();
+        pub fn uipod_legacy_audio_is_manual_skip() -> bool;
         pub fn uipod_legacy_audio_status() -> u32;
         pub fn uipod_legacy_audio_get_track_status(out: *mut UipodLegacyTrackStatus) -> bool;
         pub fn uipod_legacy_audio_read_viz_pcm(
@@ -430,10 +449,40 @@ mod raw_c {
 mod stub_c {
     use super::*;
 
+    pub struct StubDjSession {
+        pub mixer: uipod_dj::DualDeckMixer,
+        pub deck_a_track: Option<TrackItem>,
+        pub deck_b_track: Option<TrackItem>,
+        pub downstream_frames: usize,
+        pub dj_last_pcmbuf_frame: u64,
+        pub speaker_pcmbuf_frame: u64,
+        pub scrub_captured_deck_b: Option<bool>,
+    }
+
+    impl Default for StubDjSession {
+        fn default() -> Self {
+            Self {
+                mixer: uipod_dj::DualDeckMixer::new(44_100),
+                deck_a_track: None,
+                deck_b_track: None,
+                downstream_frames: 0,
+                dj_last_pcmbuf_frame: 0,
+                speaker_pcmbuf_frame: 0,
+                scrub_captured_deck_b: None,
+            }
+        }
+    }
+
     #[derive(Default)]
     pub struct StubHwAudio {
         pub status_flags: u32,
         pub elapsed_ms: u32,
+        pub seek_gen: u32,
+        pub scrub_dir: i8,
+        pub manual_skip: bool,
+        pub audible_track: Option<TrackItem>,
+        pub prefilled_next_uri: Option<String>,
+        pub dj: StubDjSession,
         pub volume_ddb: i32,
         pub bg_trim_ddb: i32,
         pub brightness_step: i32,
@@ -445,6 +494,8 @@ mod stub_c {
         pub video_pos_ms: i32,
         pub video_dur_ms: i32,
         pub manual_dj_acquired: bool,
+        pub backlight_on_writes: u64,
+        pub hw_poll_reads: u64,
     }
 
     pub fn stub_state() -> &'static Mutex<StubHwAudio> {
@@ -498,14 +549,26 @@ pub fn c_audio_play_current(start_elapsed_ms: u32) -> bool {
     }
     #[cfg(any(test, not(any(target_os = "linux", target_os = "android"))))]
     {
-        let has_track = with_bridge(|b| b.current_track().is_some());
-        if has_track {
+        let cur_track = with_bridge(|b| b.current_track().cloned());
+        if let Some(trk) = cur_track {
             if let Ok(mut s) = stub_c::stub_state().lock() {
                 s.status_flags = 1;
                 s.elapsed_ms = start_elapsed_ms;
+                s.scrub_dir = 0;
+                s.audible_track = Some(trk);
+                s.prefilled_next_uri = None;
+                s.dj.mixer.reset();
+                s.dj.deck_a_track = None;
+                s.dj.deck_b_track = None;
+                s.dj.downstream_frames = 0;
+                s.dj.dj_last_pcmbuf_frame = 0;
+                s.dj.speaker_pcmbuf_frame = 0;
+                s.dj.scrub_captured_deck_b = None;
             }
+            true
+        } else {
+            false
         }
-        has_track
     }
 }
 
@@ -531,6 +594,7 @@ pub fn c_audio_resume() {
     if let Ok(mut s) = stub_c::stub_state().lock() {
         if (s.status_flags & 1) != 0 {
             s.status_flags = 1;
+            s.scrub_dir = 0;
         }
     }
 }
@@ -544,6 +608,16 @@ pub fn c_audio_stop() {
     if let Ok(mut s) = stub_c::stub_state().lock() {
         s.status_flags = 0;
         s.elapsed_ms = 0;
+        s.scrub_dir = 0;
+        s.audible_track = None;
+        s.prefilled_next_uri = None;
+        s.dj.mixer.reset();
+        s.dj.deck_a_track = None;
+        s.dj.deck_b_track = None;
+        s.dj.downstream_frames = 0;
+        s.dj.dj_last_pcmbuf_frame = 0;
+        s.dj.speaker_pcmbuf_frame = 0;
+        s.dj.scrub_captured_deck_b = None;
     }
 }
 
@@ -556,9 +630,26 @@ pub fn c_audio_next(quick_cut: bool) {
     #[cfg(any(test, not(any(target_os = "linux", target_os = "android"))))]
     {
         let _ = quick_cut;
-        let _ = uipod_rs_host_queue_advance(1);
         if let Ok(mut s) = stub_c::stub_state().lock() {
-            s.elapsed_ms = 0;
+            s.scrub_dir = 0;
+        }
+        STUB_MANUAL_SKIP.store(true, Ordering::Release);
+        let adv = uipod_rs_host_queue_advance(1);
+        STUB_MANUAL_SKIP.store(false, Ordering::Release);
+        let next_trk = (adv >= 0).then(|| with_bridge(|b| b.current_track().cloned())).flatten();
+        if let Ok(mut s) = stub_c::stub_state().lock() {
+            if let Some(trk) = next_trk {
+                s.elapsed_ms = 0;
+                s.audible_track = Some(trk);
+                s.prefilled_next_uri = None;
+                s.dj.mixer.reset();
+                s.dj.deck_a_track = None;
+                s.dj.deck_b_track = None;
+                s.dj.downstream_frames = 0;
+                s.dj.dj_last_pcmbuf_frame = 0;
+                s.dj.speaker_pcmbuf_frame = 0;
+                s.dj.scrub_captured_deck_b = None;
+            }
         }
     }
 }
@@ -571,9 +662,26 @@ pub fn c_audio_prev() {
     }
     #[cfg(any(test, not(any(target_os = "linux", target_os = "android"))))]
     {
-        let _ = uipod_rs_host_queue_advance(-1);
         if let Ok(mut s) = stub_c::stub_state().lock() {
-            s.elapsed_ms = 0;
+            s.scrub_dir = 0;
+        }
+        STUB_MANUAL_SKIP.store(true, Ordering::Release);
+        let adv = uipod_rs_host_queue_advance(-1);
+        STUB_MANUAL_SKIP.store(false, Ordering::Release);
+        let prev_trk = (adv >= 0).then(|| with_bridge(|b| b.current_track().cloned())).flatten();
+        if let Ok(mut s) = stub_c::stub_state().lock() {
+            if let Some(trk) = prev_trk {
+                s.elapsed_ms = 0;
+                s.audible_track = Some(trk);
+                s.prefilled_next_uri = None;
+                s.dj.mixer.reset();
+                s.dj.deck_a_track = None;
+                s.dj.deck_b_track = None;
+                s.dj.downstream_frames = 0;
+                s.dj.dj_last_pcmbuf_frame = 0;
+                s.dj.speaker_pcmbuf_frame = 0;
+                s.dj.scrub_captured_deck_b = None;
+            }
         }
     }
 }
@@ -584,23 +692,127 @@ pub fn c_audio_seek_ms(target_ms: u32) {
         raw_c::uipod_legacy_audio_seek_ms(target_ms);
     }
     #[cfg(any(test, not(any(target_os = "linux", target_os = "android"))))]
-    if let Ok(mut s) = stub_c::stub_state().lock() {
-        s.elapsed_ms = target_ms;
+    {
+        let mut need_promote_b = false;
+        let mut need_rewind_a_uri: Option<String> = None;
+        if let Ok(mut s) = stub_c::stub_state().lock() {
+            let dj_active = s.dj.mixer.phase() != uipod_dj::MixerPhase::Idle
+                || (s.dj.dj_last_pcmbuf_frame > 0
+                    && s.dj.speaker_pcmbuf_frame < s.dj.dj_last_pcmbuf_frame);
+            let was_deck_b = if let Some(cap) = s.dj.scrub_captured_deck_b.take() {
+                cap
+            } else if dj_active && s.dj.mixer.has_playhead_history() {
+                let ds = if s.dj.dj_last_pcmbuf_frame > 0 {
+                    s.dj.dj_last_pcmbuf_frame
+                        .saturating_sub(s.dj.speaker_pcmbuf_frame) as usize
+                } else {
+                    s.dj.downstream_frames
+                };
+                s.dj.mixer.playhead_at_delay_frames(ds).is_deck_b_foreground
+            } else {
+                false
+            };
+
+            if dj_active {
+                if was_deck_b {
+                    if let Some(trk_b) = s.dj.deck_b_track.clone() {
+                        let cur_is_b = s
+                            .audible_track
+                            .as_ref()
+                            .is_some_and(|t| t.uri == trk_b.uri);
+                        if !cur_is_b {
+                            need_promote_b = true;
+                        }
+                        s.audible_track = Some(trk_b);
+                    }
+                } else if let Some(trk_a) = s.dj.deck_a_track.clone() {
+                    let cur_is_a = s
+                        .audible_track
+                        .as_ref()
+                        .is_some_and(|t| t.uri == trk_a.uri);
+                    if !cur_is_a {
+                        need_rewind_a_uri = Some(trk_a.uri.clone());
+                    }
+                    s.audible_track = Some(trk_a);
+                }
+            }
+
+            let cur_dur = s
+                .audible_track
+                .as_ref()
+                .map(|t| t.duration_ms)
+                .unwrap_or(0);
+            s.dj.mixer.on_seek(target_ms, cur_dur);
+            s.dj.deck_a_track = None;
+            s.dj.deck_b_track = None;
+            s.dj.downstream_frames = 0;
+            s.dj.dj_last_pcmbuf_frame = 0;
+            s.dj.speaker_pcmbuf_frame = 0;
+            s.elapsed_ms = target_ms;
+            s.scrub_dir = 0;
+            s.prefilled_next_uri = None;
+            s.seek_gen = s.seek_gen.wrapping_add(1).max(1);
+        }
+        if need_promote_b {
+            let _ = uipod_rs_host_queue_advance(1);
+        } else if need_rewind_a_uri.is_some() {
+            STUB_MANUAL_SKIP.store(true, Ordering::Release);
+            let _ = uipod_rs_host_queue_advance(-1);
+            STUB_MANUAL_SKIP.store(false, Ordering::Release);
+        }
     }
 }
 
-pub fn c_audio_set_ff_rewind_dir(dir: i8, active: bool) {
+pub fn c_audio_invalidate_lookahead() {
     #[cfg(all(not(test), any(target_os = "linux", target_os = "android")))]
     unsafe {
-        if active {
-            raw_c::uipod_legacy_audio_set_ff_rewind_dir(if dir < 0 { -1 } else { 1 });
-        } else {
-            raw_c::uipod_legacy_audio_set_ff_rewind_motor(false);
+        raw_c::uipod_legacy_audio_invalidate_lookahead();
+    }
+    #[cfg(any(test, not(any(target_os = "linux", target_os = "android"))))]
+    if let Ok(mut s) = stub_c::stub_state().lock() {
+        s.prefilled_next_uri = None;
+    }
+}
+
+pub fn c_audio_set_ff_rewind_dir(dir: i8, _motor_sound_on: bool) {
+    let norm = if dir > 0 { 1 } else if dir < 0 { -1 } else { 0 };
+    #[cfg(all(not(test), any(target_os = "linux", target_os = "android")))]
+    unsafe {
+        raw_c::uipod_legacy_audio_set_ff_rewind_dir(norm as c_int);
+    }
+    #[cfg(any(test, not(any(target_os = "linux", target_os = "android"))))]
+    if let Ok(mut s) = stub_c::stub_state().lock() {
+        let prev = s.scrub_dir;
+        s.scrub_dir = norm;
+        if norm != 0 && prev == 0 {
+            let dj_active = s.dj.mixer.phase() != uipod_dj::MixerPhase::Idle
+                || (s.dj.dj_last_pcmbuf_frame > 0
+                    && s.dj.speaker_pcmbuf_frame < s.dj.dj_last_pcmbuf_frame);
+            if dj_active && s.dj.mixer.has_playhead_history() {
+                let ds = if s.dj.dj_last_pcmbuf_frame > 0 {
+                    s.dj.dj_last_pcmbuf_frame
+                        .saturating_sub(s.dj.speaker_pcmbuf_frame) as usize
+                } else {
+                    s.dj.downstream_frames
+                };
+                s.dj.scrub_captured_deck_b =
+                    Some(s.dj.mixer.playhead_at_delay_frames(ds).is_deck_b_foreground);
+            }
         }
+    }
+}
+
+#[cfg(any(test, not(any(target_os = "linux", target_os = "android"))))]
+static STUB_MANUAL_SKIP: AtomicBool = AtomicBool::new(false);
+
+pub fn c_audio_is_manual_skip() -> bool {
+    #[cfg(all(not(test), any(target_os = "linux", target_os = "android")))]
+    unsafe {
+        raw_c::uipod_legacy_audio_is_manual_skip()
     }
     #[cfg(any(test, not(any(target_os = "linux", target_os = "android"))))]
     {
-        let _ = (dir, active);
+        STUB_MANUAL_SKIP.load(Ordering::Acquire)
     }
 }
 
@@ -637,32 +849,224 @@ pub fn c_audio_get_track_status() -> Option<UipodLegacyTrackStatus> {
     }
     #[cfg(any(test, not(any(target_os = "linux", target_os = "android"))))]
     {
-        let (flags, elapsed) = stub_c::stub_state()
-            .lock()
-            .map(|s| (s.status_flags, s.elapsed_ms))
-            .unwrap_or((0, 0));
-        if (flags & 1) == 0 {
+        let bridge_cur = with_bridge(|b| b.current_track().cloned());
+        let Ok(s) = stub_c::stub_state().lock() else {
+            return None;
+        };
+        if (s.status_flags & 1) == 0 {
             return None;
         }
-        with_bridge(|b| {
-            let trk = b.current_track()?;
-            let mut st = UipodLegacyTrackStatus {
-                status_flags: flags,
-                elapsed_ms: elapsed,
-                length_ms: trk.duration_ms,
-                sample_rate_hz: 44_100,
-                bitrate_kbps: 320,
-                codec_id: 0,
-                ..Default::default()
+        let dj_draining = s.dj.dj_last_pcmbuf_frame > 0
+            && s.dj.speaker_pcmbuf_frame < s.dj.dj_last_pcmbuf_frame;
+        let dj_active = (s.dj.mixer.phase() != uipod_dj::MixerPhase::Idle || dj_draining)
+            && s.dj.mixer.has_playhead_history();
+
+        let (trk, elapsed, dj_tel) = if dj_active {
+            let ds = if s.dj.dj_last_pcmbuf_frame > 0 {
+                s.dj.dj_last_pcmbuf_frame
+                    .saturating_sub(s.dj.speaker_pcmbuf_frame) as usize
+            } else {
+                s.dj.downstream_frames
             };
-            write_c_arr(&mut st.path, &trk.uri);
-            write_c_arr(&mut st.title, &trk.title);
-            write_c_arr(&mut st.artist, &trk.artist);
-            write_c_arr(&mut st.album, &trk.album);
-            write_c_arr(&mut st.codec_name, &trk.codec);
-            Some(st)
-        })
+            let ph = s.dj.mixer.playhead_at_delay_frames(ds);
+            let fg_trk = if ph.is_deck_b_foreground {
+                s.dj.deck_b_track
+                    .clone()
+                    .or_else(|| s.audible_track.clone())
+                    .or(bridge_cur)?
+            } else {
+                s.dj.deck_a_track
+                    .clone()
+                    .or_else(|| s.audible_track.clone())
+                    .or(bridge_cur)?
+            };
+            let fg_el = if ph.is_deck_b_foreground {
+                ph.deck_b_elapsed_ms
+            } else {
+                ph.deck_a_elapsed_ms
+            };
+            (fg_trk, fg_el, ph.telemetry)
+        } else {
+            let fg_trk = s.audible_track.clone().or(bridge_cur)?;
+            (fg_trk, s.elapsed_ms, uipod_dj::DjTelemetry::default())
+        };
+
+        let mut st = UipodLegacyTrackStatus {
+            status_flags: s.status_flags,
+            elapsed_ms: elapsed,
+            length_ms: trk.duration_ms,
+            sample_rate_hz: 44_100,
+            bitrate_kbps: 320,
+            codec_id: 0,
+            seek_gen: s.seek_gen,
+            dj_active: dj_tel.active,
+            dj_mix_kind: dj_tel.mix_kind,
+            dj_bass_swap_flash: dj_tel.bass_swap_flash,
+            dj_progress: dj_tel.progress,
+            dj_bpm_a: dj_tel.bpm_a,
+            dj_bpm_b: dj_tel.bpm_b,
+            ..Default::default()
+        };
+        write_c_arr(&mut st.path, &trk.uri);
+        write_c_arr(&mut st.title, &trk.title);
+        write_c_arr(&mut st.artist, &trk.artist);
+        write_c_arr(&mut st.album, &trk.album);
+        write_c_arr(&mut st.codec_name, &trk.codec);
+        Some(st)
     }
+}
+
+/// Test/host simulation of Rockbox `playback.c` cooperative audio progression:
+/// models the `~2.5s` `pcmbuf` gapless lookahead (`playlist_peek(1, buf, cap)`) BEFORE speaker EOF,
+/// followed at speaker EOF by `playlist_peek(1, NULL, 0)` -> `playlist_next(1)` -> `PLAYING_ID3` update!
+#[cfg(any(test, not(any(target_os = "linux", target_os = "android"))))]
+pub fn stub_advance_playback_ms(mut delta_ms: u32) {
+    while delta_ms > 0 {
+        let (flags, scrub_dir, cur_elapsed, cur_dur, need_prefill) = {
+            let Ok(s) = stub_c::stub_state().lock() else {
+                return;
+            };
+            if (s.status_flags & 1) == 0 || (s.status_flags & 2) != 0 || s.scrub_dir != 0 {
+                return;
+            }
+            let dur = s
+                .audible_track
+                .as_ref()
+                .map(|t| t.duration_ms)
+                .unwrap_or(0)
+                .max(1);
+            (
+                s.status_flags,
+                s.scrub_dir,
+                s.elapsed_ms,
+                dur,
+                s.prefilled_next_uri.is_none(),
+            )
+        };
+        let _ = (flags, scrub_dir);
+
+        let rem = cur_dur.saturating_sub(cur_elapsed);
+        let step = delta_ms.min(rem.max(1));
+        let new_elapsed = cur_elapsed.saturating_add(step);
+        delta_ms -= step;
+
+        // `pcmbuf` ~2.5s lookahead prefill (`audio_on_codec_complete` -> `playlist_peek(1, buf)`):
+        // MUST NOT mutate `b.cursor` or `audible_track` (`PLAYING_ID3`)!
+        if need_prefill && cur_dur.saturating_sub(new_elapsed) <= 2_500 {
+            let mut uri_buf = [0 as c_char; 512];
+            let peeked = unsafe { uipod_rs_host_queue_peek(1, uri_buf.as_mut_ptr(), uri_buf.len()) };
+            if peeked {
+                let next_u = c_arr_to_string(&uri_buf);
+                if let Ok(mut s) = stub_c::stub_state().lock() {
+                    s.prefilled_next_uri = Some(next_u);
+                }
+            }
+        }
+
+        if new_elapsed < cur_dur {
+            if let Ok(mut s) = stub_c::stub_state().lock() {
+                s.elapsed_ms = new_elapsed;
+            }
+            continue;
+        }
+
+        // Speaker crossed track boundary (`Q_AUDIO_TRACK_CHANGED` -> `audio_finalise_track_change`):
+        // If `pcmbuf` already prefetched a specific `track_list[+1]` URI and it was NOT invalidated
+        // via `c_audio_invalidate_lookahead()`, transition to that buffered track!
+        let prefilled = stub_c::stub_state()
+            .lock()
+            .ok()
+            .and_then(|mut s| s.prefilled_next_uri.take());
+        if let Some(buf_uri) = prefilled {
+            let buffered_trk = with_bridge(|b| {
+                let len = b.order.len();
+                if len == 0 {
+                    return None;
+                }
+                let cand = (b.cursor + 1) % len;
+                let matched_ord = if b
+                    .order
+                    .get(cand)
+                    .and_then(|&p| b.tracks.get(p))
+                    .is_some_and(|t| t.uri == buf_uri)
+                {
+                    Some(cand)
+                } else {
+                    (0..len).find(|&ord| {
+                        b.order
+                            .get(ord)
+                            .and_then(|&p| b.tracks.get(p))
+                            .is_some_and(|t| t.uri == buf_uri)
+                    })
+                };
+                if let Some(ord) = matched_ord {
+                    b.cursor = ord;
+                    b.current_track().cloned()
+                } else {
+                    None
+                }
+            });
+            if let Some(trk) = buffered_trk {
+                if let Ok(mut s) = stub_c::stub_state().lock() {
+                    s.elapsed_ms = 0;
+                    s.audible_track = Some(trk);
+                    s.prefilled_next_uri = None;
+                }
+                continue;
+            }
+        }
+
+        // 1. `playlist_peek(1, NULL, 0)` -> `uipod_rs_host_queue_check(1)`
+        let check_ok = uipod_rs_host_queue_check(1);
+        if !check_ok {
+            // End of playlist (`Repeat Off`): stop cleanly at EOF!
+            if let Ok(mut s) = stub_c::stub_state().lock() {
+                s.status_flags = 0;
+                s.elapsed_ms = 0;
+                s.audible_track = None;
+                s.prefilled_next_uri = None;
+            }
+            return;
+        }
+
+        // 2. `playlist_next(1)` -> `uipod_rs_host_queue_advance(1)`
+        let next_ord = uipod_rs_host_queue_advance(1);
+        let next_trk = (next_ord >= 0)
+            .then(|| with_bridge(|b| b.current_track().cloned()))
+            .flatten();
+        if let Some(trk) = next_trk {
+            // 3. `id3_write(PLAYING_ID3, track_id3)`
+            if let Ok(mut s) = stub_c::stub_state().lock() {
+                s.elapsed_ms = 0;
+                s.audible_track = Some(trk);
+                s.prefilled_next_uri = None;
+            }
+        } else {
+            if let Ok(mut s) = stub_c::stub_state().lock() {
+                s.status_flags = 0;
+                s.elapsed_ms = 0;
+                s.audible_track = None;
+                s.prefilled_next_uri = None;
+            }
+            return;
+        }
+    }
+}
+
+#[cfg(any(test, not(any(target_os = "linux", target_os = "android"))))]
+pub fn stub_scrub_dir() -> i8 {
+    stub_c::stub_state()
+        .lock()
+        .map(|s| s.scrub_dir)
+        .unwrap_or(0)
+}
+
+#[cfg(test)]
+pub fn stub_with_hw_audio<R>(f: impl FnOnce(&mut stub_c::StubHwAudio) -> R) -> R {
+    let mut g = stub_c::stub_state()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    f(&mut g)
 }
 
 pub fn c_audio_read_viz_pcm(ahead_ms: u32, out_stereo: &mut [i16]) -> usize {
@@ -689,6 +1093,13 @@ pub fn c_audio_apply_dsp(params: &UipodLegacyDspParams) {
     #[cfg(any(test, not(any(target_os = "linux", target_os = "android"))))]
     if let Ok(mut s) = stub_c::stub_state().lock() {
         s.volume_ddb = params.volume_ddb;
+        s.dj.mixer.set_config(uipod_dj::DjConfig {
+            mode: uipod_dj::CrossfadeMode::from_u8(params.crossfade_mode.clamp(0, 3) as u8),
+            length: uipod_dj::TransitionLength::from_u8(params.dj_transition_len.clamp(0, 2) as u8),
+            max_stretch: uipod_dj::MaxTempoStretch::from_u8(params.dj_max_stretch.clamp(0, 2) as u8),
+            keep_album_gapless: params.dj_keep_gapless,
+            quick_cut_on_next: params.dj_quick_cut,
+        });
     }
 }
 
@@ -732,6 +1143,9 @@ pub fn c_audio_get_sink_kind() -> i32 {
     }
     #[cfg(any(test, not(any(target_os = "linux", target_os = "android"))))]
     {
+        if let Ok(mut s) = stub_c::stub_state().lock() {
+            s.hw_poll_reads += 1;
+        }
         0
     }
 }
@@ -791,6 +1205,10 @@ pub fn c_hw_set_brightness(step_1_to_17: i32) {
 }
 
 pub fn c_hw_backlight_on() {
+    // Strict no-op unless UIPod itself previously blanked the panel (`panel_dark == true`)!
+    if !c_hw_is_panel_dark() {
+        return;
+    }
     #[cfg(all(not(test), any(target_os = "linux", target_os = "android")))]
     unsafe {
         raw_c::uipod_legacy_hw_backlight_on();
@@ -798,6 +1216,7 @@ pub fn c_hw_backlight_on() {
     #[cfg(any(test, not(any(target_os = "linux", target_os = "android"))))]
     if let Ok(mut s) = stub_c::stub_state().lock() {
         s.panel_dark = false;
+        s.backlight_on_writes += 1;
     }
 }
 
@@ -853,6 +1272,9 @@ pub fn c_hw_battery_status() -> (u8, bool) {
     }
     #[cfg(any(test, not(any(target_os = "linux", target_os = "android"))))]
     {
+        if let Ok(mut s) = stub_c::stub_state().lock() {
+            s.hw_poll_reads += 1;
+        }
         (87, false)
     }
 }
@@ -864,6 +1286,9 @@ pub fn c_hw_usb_host_connected() -> bool {
     }
     #[cfg(any(test, not(any(target_os = "linux", target_os = "android"))))]
     {
+        if let Ok(mut s) = stub_c::stub_state().lock() {
+            s.hw_poll_reads += 1;
+        }
         false
     }
 }
@@ -918,8 +1343,28 @@ pub fn c_hw_charge_limit_pct() -> Option<u8> {
         stub_c::stub_state()
             .lock()
             .ok()
-            .map(|s| s.charge_limit.clamp(50, 100) as u8)
+            .map(|mut s| {
+                s.hw_poll_reads += 1;
+                s.charge_limit.clamp(50, 100) as u8
+            })
     }
+}
+
+#[cfg(test)]
+pub fn reset_stub_hw_counters() {
+    if let Ok(mut s) = stub_c::stub_state().lock() {
+        s.backlight_on_writes = 0;
+        s.hw_poll_reads = 0;
+        s.panel_dark = false;
+    }
+}
+
+#[cfg(test)]
+pub fn stub_hw_counters() -> (u64, u64) {
+    stub_c::stub_state()
+        .lock()
+        .map(|s| (s.backlight_on_writes, s.hw_poll_reads))
+        .unwrap_or((0, 0))
 }
 
 pub fn c_hw_charge_limit_cycle(dir: i8) {
@@ -1427,6 +1872,7 @@ pub struct SharedBridgeState {
     pub cursor: usize,
     pub repeat_mode: u8,
     pub shuffle: bool,
+    pub queue_context: Option<String>,
 
     pub lib_coord: Arc<LibraryCoordinator>,
     pub nav_catalog: Arc<Mutex<NavidromeCatalog>>,
@@ -1452,6 +1898,7 @@ impl Default for SharedBridgeState {
             cursor: 0,
             repeat_mode: 0,
             shuffle: false,
+            queue_context: None,
             lib_coord: Arc::new(LibraryCoordinator::new()),
             nav_catalog: Arc::new(Mutex::new(NavidromeCatalog::default())),
             jf_catalog: Arc::new(Mutex::new(JellyfinCatalog::default())),
@@ -1469,6 +1916,23 @@ impl Default for SharedBridgeState {
 }
 
 impl SharedBridgeState {
+    pub fn set_ordered_queue(
+        &mut self,
+        items: Vec<TrackItem>,
+        current_idx: usize,
+        context: Option<String>,
+    ) {
+        let n = items.len();
+        self.tracks = items;
+        self.order = (0..n).collect();
+        self.cursor = if n == 0 {
+            0
+        } else {
+            current_idx.min(n - 1)
+        };
+        self.queue_context = context;
+    }
+
     pub fn set_queue(&mut self, items: Vec<TrackItem>, start_idx: usize, seed: u64) {
         self.tracks = items;
         let n = self.tracks.len();
@@ -1558,15 +2022,22 @@ impl SharedBridgeState {
         if steps == 0 {
             return (self.cursor < n).then_some(self.cursor);
         }
-        // REPEAT_ONE (2): single-step forward/back stays on current track for auto-advance,
-        // while still wrapping cleanly across the queue when needed.
-        if self.repeat_mode == 2 && steps == 1 {
-            return Some(self.cursor);
-        }
+        // Match Rockbox `playlist.c:get_next_index`: in `REPEAT_ONE (2)`, all non-manual
+        // lookahead/auto-advance steps repeat `self.cursor`, while manual Next/Prev steps
+        // across the queue like `REPEAT_ALL (1)`.
+        let eff_repeat = if self.repeat_mode == 2 {
+            if c_audio_is_manual_skip() {
+                1
+            } else {
+                return (self.cursor < n).then_some(self.cursor);
+            }
+        } else {
+            self.repeat_mode
+        };
         let raw = (self.cursor as isize) + (steps as isize);
         if raw >= 0 && (raw as usize) < n {
             Some(raw as usize)
-        } else if self.repeat_mode == 1 || self.repeat_mode == 3 {
+        } else if eff_repeat == 1 || eff_repeat == 3 {
             // REPEAT_ALL (1) or REPEAT_SHUFFLE (3)
             Some((raw.rem_euclid(n as isize)) as usize)
         } else {
@@ -1624,6 +2095,56 @@ impl SharedBridgeState {
 fn bridge_slot() -> &'static Mutex<SharedBridgeState> {
     static STATE: OnceLock<Mutex<SharedBridgeState>> = OnceLock::new();
     STATE.get_or_init(|| Mutex::new(SharedBridgeState::default()))
+}
+
+/// Builds or retrieves the cached `Arc<MergedCatalogView>` WITHOUT holding `bridge_slot().lock()`
+/// across `MergedCatalogView::build`, so UI/audio callbacks never contend with catalog merging.
+pub fn ensure_merged_view_lock_free() -> Arc<MergedCatalogView> {
+    let (l_gen, r_gen, offline, lib_coord, nav_arc, jf_arc) = {
+        let guard = bridge_slot().lock().unwrap_or_else(|e| e.into_inner());
+        let l_gen = guard.lib_coord.generation();
+        let r_gen = guard.remote_gen;
+        let offline = guard.offline_mode;
+        if let Some(ref existing) = guard.merged_cache {
+            if existing.local_gen == l_gen
+                && existing.remote_gen == r_gen
+                && existing.offline_mode == offline
+            {
+                return Arc::clone(existing);
+            }
+        }
+        (
+            l_gen,
+            r_gen,
+            offline,
+            Arc::clone(&guard.lib_coord),
+            Arc::clone(&guard.nav_catalog),
+            Arc::clone(&guard.jf_catalog),
+        )
+    };
+
+    let local_snap = lib_coord.snapshot();
+    let built = {
+        let nav = nav_arc.lock().unwrap_or_else(|e| e.into_inner());
+        let jf = jf_arc.lock().unwrap_or_else(|e| e.into_inner());
+        Arc::new(MergedCatalogView::build(
+            &local_snap,
+            &nav,
+            &jf,
+            offline,
+            l_gen,
+            r_gen,
+        ))
+    };
+
+    let mut guard = bridge_slot().lock().unwrap_or_else(|e| e.into_inner());
+    if guard.lib_coord.generation() == l_gen
+        && guard.remote_gen == r_gen
+        && guard.offline_mode == offline
+    {
+        guard.merged_cache = Some(Arc::clone(&built));
+    }
+    built
 }
 
 pub fn with_bridge<R>(f: impl FnOnce(&mut SharedBridgeState) -> R) -> R {

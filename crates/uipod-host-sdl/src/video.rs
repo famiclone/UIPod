@@ -77,13 +77,13 @@ pub struct VideoController {
     active_cues: Vec<SubtitleCue>,
     jf_session: Option<ActiveJfSession>,
     bookmarks: BookmarkLru,
+    bookmarks_loaded: bool,
     bookmark_file: PathBuf,
 }
 
 impl VideoController {
     pub fn new(paths: &HostPaths) -> Self {
         let bookmark_file = paths.data_dir.join("video_resume.tsv");
-        let bookmarks = BookmarkLru::load_from(&bookmark_file);
         Self {
             active: false,
             paused: false,
@@ -103,8 +103,16 @@ impl VideoController {
             sub_idx: 0,
             active_cues: Vec::new(),
             jf_session: None,
-            bookmarks,
+            bookmarks: BookmarkLru::default(),
+            bookmarks_loaded: false,
             bookmark_file,
+        }
+    }
+
+    pub fn ensure_bookmarks_loaded(&mut self) {
+        if !self.bookmarks_loaded {
+            self.bookmarks_loaded = true;
+            self.bookmarks = BookmarkLru::load_from(&self.bookmark_file);
         }
     }
 
@@ -114,6 +122,7 @@ impl VideoController {
     }
 
     pub fn start(&mut self, uri: &str, _title: &str) -> Result<(), String> {
+        self.ensure_bookmarks_loaded();
         self.stop();
         // Release ALSA/OpenSL audio before hardware video opens audio sink
         c_audio_stop();

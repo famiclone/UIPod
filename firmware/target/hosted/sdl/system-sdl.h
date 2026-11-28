@@ -48,6 +48,7 @@ void sim_kernel_shutdown(void);
 void sys_poweroff(void);
 void sys_handle_argv(int argc, char *argv[]);
 void sim_do_exit(void) NORETURN_ATTR;
+void sim_emergency_exit(int code) NORETURN_ATTR;
 void sdl_sys_quit(void);
 
 extern const char *audiodev;

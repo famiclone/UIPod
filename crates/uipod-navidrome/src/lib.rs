@@ -184,7 +184,10 @@ fn write_str_to_c_buf(s: &str, out: &mut [u8]) -> usize {
         return 0;
     }
     let bytes = s.as_bytes();
-    let max_copy = bytes.len().min(out.len() - 1);
+    let mut max_copy = bytes.len().min(out.len() - 1);
+    while max_copy > 0 && !s.is_char_boundary(max_copy) {
+        max_copy -= 1;
+    }
     out[..max_copy].copy_from_slice(&bytes[..max_copy]);
     out[max_copy] = 0;
     max_copy
@@ -396,8 +399,8 @@ pub fn sync_catalog_with_cache(
 
 fn init_with_transport(cache_root: PathBuf, transport: Arc<dyn HttpTransport>) -> bool {
     let cache = Arc::new(CacheManager::new(cache_root, transport));
-    *cache_arc_slot().lock().unwrap() = Some(Arc::clone(&cache));
-    let mut guard = engine_slot().lock().unwrap();
+    *cache_arc_slot().lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::clone(&cache));
+    let mut guard = engine_slot().lock().unwrap_or_else(|e| e.into_inner());
     *guard = Some(Engine {
         cache,
         tree: VirtualFolderTree::new(),
@@ -419,14 +422,14 @@ pub unsafe extern "C" fn tp_navidrome_init(cache_root_utf8: *const c_char) -> bo
 
 #[no_mangle]
 pub extern "C" fn tp_navidrome_shutdown() {
-    *cache_arc_slot().lock().unwrap() = None;
-    let mut guard = engine_slot().lock().unwrap();
+    *cache_arc_slot().lock().unwrap_or_else(|e| e.into_inner()) = None;
+    let mut guard = engine_slot().lock().unwrap_or_else(|e| e.into_inner());
     *guard = None;
 }
 
-fn apply_nav_config(cfg: NavidromeConfig) -> bool {
+fn apply_nav_config_inner(cfg: NavidromeConfig, enforce_lru_now: bool) -> bool {
     let maybe_root = cfg.effective_cache_root();
-    let mut guard = engine_slot().lock().unwrap();
+    let mut guard = engine_slot().lock().unwrap_or_else(|e| e.into_inner());
     let Some(eng) = guard.as_mut() else {
         return false;
     };
@@ -434,21 +437,33 @@ fn apply_nav_config(cfg: NavidromeConfig) -> bool {
         if eng.cache.cache_root() != desired_root.as_path() {
             let transport = Arc::clone(eng.cache.transport());
             let new_cache = Arc::new(CacheManager::new(desired_root, transport));
-            new_cache.set_config(cfg);
-            *cache_arc_slot().lock().unwrap() = Some(Arc::clone(&new_cache));
+            if enforce_lru_now {
+                new_cache.set_config(cfg);
+            } else {
+                new_cache.set_config_no_evict(cfg);
+            }
+            *cache_arc_slot().lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::clone(&new_cache));
             eng.cache = new_cache;
             return true;
         }
     }
-    eng.cache.set_config(cfg);
+    if enforce_lru_now {
+        eng.cache.set_config(cfg);
+    } else {
+        eng.cache.set_config_no_evict(cfg);
+    }
     true
+}
+
+fn apply_nav_config(cfg: NavidromeConfig) -> bool {
+    apply_nav_config_inner(cfg, true)
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn tp_navidrome_load_config_text(ini_utf8: *const c_char) -> bool {
     let text = unsafe { opt_cstr(ini_utf8) };
     let cfg = NavidromeConfig::parse_ini(&text);
-    apply_nav_config(cfg)
+    apply_nav_config_inner(cfg, false)
 }
 
 #[no_mangle]
@@ -460,7 +475,7 @@ pub unsafe extern "C" fn tp_navidrome_format_config_text(
         return 0;
     }
     let ini = {
-        let guard = engine_slot().lock().unwrap();
+        let guard = engine_slot().lock().unwrap_or_else(|e| e.into_inner());
         let Some(eng) = guard.as_ref() else {
             return 0;
         };
@@ -476,7 +491,7 @@ pub unsafe extern "C" fn tp_navidrome_get_config(out_cfg: *mut TpNavConfigC) -> 
         return false;
     }
     let (cfg, cur_root) = {
-        let guard = engine_slot().lock().unwrap();
+        let guard = engine_slot().lock().unwrap_or_else(|e| e.into_inner());
         let Some(eng) = guard.as_ref() else {
             return false;
         };
@@ -536,7 +551,7 @@ pub unsafe extern "C" fn tp_navidrome_get_cache_root(
         return 0;
     }
     let root = {
-        let guard = engine_slot().lock().unwrap();
+        let guard = engine_slot().lock().unwrap_or_else(|e| e.into_inner());
         let Some(eng) = guard.as_ref() else {
             return 0;
         };
@@ -548,13 +563,13 @@ pub unsafe extern "C" fn tp_navidrome_get_cache_root(
 
 #[no_mangle]
 pub extern "C" fn tp_navidrome_is_busy() -> bool {
-    let guard = engine_slot().lock().unwrap();
+    let guard = engine_slot().lock().unwrap_or_else(|e| e.into_inner());
     guard.as_ref().map(|e| e.cache.is_busy()).unwrap_or(false)
 }
 
 #[no_mangle]
 pub extern "C" fn tp_navidrome_is_configured() -> bool {
-    let guard = engine_slot().lock().unwrap();
+    let guard = engine_slot().lock().unwrap_or_else(|e| e.into_inner());
     guard
         .as_ref()
         .map(|e| e.cache.get_config().is_configured())
@@ -615,7 +630,7 @@ unsafe fn tp_navidrome_sync_catalog_impl(
     // Snapshot config + cache root + transport so the global mutex is NEVER held during network I/O
     // or C callbacks (`tp_navidrome_tree_insert`, etc.)!
     let (cache_root, cfg, transport) = {
-        let guard = engine_slot().lock().unwrap();
+        let guard = engine_slot().lock().unwrap_or_else(|e| e.into_inner());
         let Some(eng) = guard.as_ref() else {
             unsafe { write_err_ptr(err_buf, err_cap, "Not initialized") };
             return -1;
@@ -1168,7 +1183,7 @@ fn cache_arc_slot() -> &'static Mutex<Option<Arc<CacheManager>>> {
 }
 
 fn current_cache() -> Option<Arc<CacheManager>> {
-    cache_arc_slot().lock().unwrap().clone()
+    cache_arc_slot().lock().unwrap_or_else(|e| e.into_inner()).clone()
 }
 
 unsafe fn tp_navidrome_ensure_track_cached_unlocked(
@@ -1307,7 +1322,7 @@ pub extern "C" fn tp_navidrome_clear_cache() -> bool {
 
 #[no_mangle]
 pub extern "C" fn tp_navidrome_tree_clear() {
-    if let Some(eng) = engine_slot().lock().unwrap().as_mut() {
+    if let Some(eng) = engine_slot().lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
         eng.tree.clear();
     }
 }
@@ -1321,14 +1336,14 @@ pub unsafe extern "C" fn tp_navidrome_tree_insert(
     let sp = unsafe { opt_cstr(server_path_utf8) };
     let lp = unsafe { opt_cstr(local_track_path_utf8) };
     let ft = unsafe { opt_cstr(fallback_title_utf8) };
-    if let Some(eng) = engine_slot().lock().unwrap().as_mut() {
+    if let Some(eng) = engine_slot().lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
         eng.tree.insert_track(&sp, &lp, &ft);
     }
 }
 
 #[no_mangle]
 pub extern "C" fn tp_navidrome_tree_finalize() {
-    if let Some(eng) = engine_slot().lock().unwrap().as_mut() {
+    if let Some(eng) = engine_slot().lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
         eng.tree.finalize();
     }
 }
@@ -1354,7 +1369,7 @@ pub unsafe extern "C" fn tp_navidrome_tree_list_get(
         return false;
     }
     let dir = unsafe { opt_cstr(rel_dir_utf8) };
-    let guard = engine_slot().lock().unwrap();
+    let guard = engine_slot().lock().unwrap_or_else(|e| e.into_inner());
     let Some(eng) = guard.as_ref() else {
         return false;
     };
@@ -1379,7 +1394,7 @@ pub unsafe extern "C" fn tp_navidrome_tree_collect_tracks(
     let Some(cb_fn) = cb else { return };
     let dir = unsafe { opt_cstr(rel_dir_utf8) };
     let paths = {
-        let guard = engine_slot().lock().unwrap();
+        let guard = engine_slot().lock().unwrap_or_else(|e| e.into_inner());
         let Some(eng) = guard.as_ref() else {
             return;
         };

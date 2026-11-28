@@ -1,8 +1,6 @@
 //! Pure-Rust thread-safe tag & duration prober combining `lofty`, `uipod-codecs`
 //! (`.nsf`/`.nsfe` multi-subtrack, `.gsf`/`.minigsf`, `.mid`/`.midi`), and `chiptune`.
 
-use std::fs::File;
-use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 
 use lofty::config::{ParseOptions, ParsingMode};
@@ -11,39 +9,34 @@ use lofty::picture::PictureType;
 use lofty::probe::Probe;
 use lofty::tag::{Accessor, ItemKey};
 use uipod_codecs::midi::ParsedMidi;
-use uipod_codecs::nsf_bridge::format_nsf_subtrack_title;
-use uipod_codecs::psf::{
-    infer_track_and_title_from_path, resolve_sibling_path, PsfFile, PsfHeader, PsfTags,
-    PSF_VERSION_GSF,
+use uipod_codecs::nsf_bridge::{format_nsf_subtrack_title, inspect_nsf_file_header_only};
+use uipod_codecs::psf::infer_track_and_title_from_path;
+use uipod_codecs::parse_gsf_metadata_from_file;
+use uipod_core::{
+    is_companion_audio_bank, is_midi_extension, is_nsf_container_extension, is_soundfont_extension,
+    is_standalone_audio_extension,
 };
-use uipod_nsf::{format_subtrack_uri, scan_nsf_container, TrackKind};
+use uipod_nsf::{format_subtrack_uri, TrackKind};
 
 use crate::chiptune::{extract_year_4digit, probe_chiptune};
 
-/// Supported audio extensions matching `apps/filetypes.c` (`inbuilt_audio_filetypes`),
-/// with video extensions (`mp4`, `wmv`) excluded just like `!filetype_is_video`.
+#[inline]
+fn is_hidden_or_appledouble(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.is_empty() || n.starts_with('.'))
+}
+
+/// Supported standalone audio extensions from `uipod_core`'s canonical registry,
+/// excluding companion banks (`.gsflib`), SoundFonts (`.sf2`), and video containers.
 pub fn is_indexable_audio_path(path: &Path) -> bool {
+    if is_hidden_or_appledouble(path) {
+        return false;
+    }
     let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
         return false;
     };
-    let e = ext.to_ascii_lowercase();
-    if matches!(
-        e.as_str(),
-        "mp4" | "m4v" | "mkv" | "avi" | "mov" | "webm" | "mpg" | "mpeg" | "ts" | "wmv" | "rmvb"
-    ) {
-        return false;
-    }
-    matches!(
-        e.as_str(),
-        "mp3" | "mp2" | "mpa" | "mp1" | "ogg" | "oga" | "wma" | "asf" | "wav" | "flac"
-            | "ac3" | "a52" | "mpc" | "wv" | "m4a" | "m4b" | "mod" | "mpga" | "shn"
-            | "aif" | "aiff" | "spx" | "opus" | "sid" | "adx" | "nsf" | "nsfe" | "spc"
-            | "ape" | "mac" | "sap" | "rm" | "ra" | "cmc" | "cm3" | "cmr" | "cms" | "dmc"
-            | "dlt" | "mpt" | "mpd" | "rmt" | "tmc" | "tm8" | "tm2" | "oma" | "aa3"
-            | "at3" | "mmf" | "au" | "snd" | "vox" | "w64" | "tta" | "ay" | "vtx" | "gbs"
-            | "hes" | "sgc" | "vgm" | "vgz" | "kss" | "aac" | "gsf" | "minigsf" | "mid"
-            | "midi" | "kar" | "rmi"
-    )
+    is_standalone_audio_extension(ext)
 }
 
 #[derive(Debug, Clone)]
@@ -102,10 +95,8 @@ fn stem_fallback(path: &Path) -> String {
 }
 
 fn probe_nsf_file(path: &Path, path_str: &str) -> Vec<ProbedTrack> {
-    let Ok(bytes) = std::fs::read(path) else {
-        return Vec::new();
-    };
-    let Ok(meta) = scan_nsf_container(&bytes) else {
+    // Header-only `.nsf`/`.nsfe` inspection (zero 6502 CPU emulation during background scan!)
+    let Some(meta) = inspect_nsf_file_header_only(path_str) else {
         return Vec::new();
     };
     let artist = meta.artist.trim().to_string();
@@ -148,57 +139,20 @@ fn probe_nsf_file(path: &Path, path_str: &str) -> Vec<ProbedTrack> {
     out
 }
 
-fn read_gsflib_trailer(base_dir: &Path, lib_rel: &str) -> Option<PsfTags> {
-    let lib_path = resolve_sibling_path(base_dir, lib_rel)?;
-    let mut f = File::open(lib_path).ok()?;
-    let flen = f.metadata().ok()?.len();
-    if flen < 16 {
-        return None;
-    }
-    let mut hdr_b = [0u8; 16];
-    f.read_exact(&mut hdr_b).ok()?;
-    let hdr = PsfHeader::parse(&hdr_b).ok()?;
-    let tag_off = hdr.tag_offset()?;
-    if tag_off >= flen {
-        return None;
-    }
-    let tag_len = (flen - tag_off).min(32_768) as usize;
-    f.seek(SeekFrom::Start(tag_off)).ok()?;
-    let mut tag_buf = vec![0u8; tag_len];
-    f.read_exact(&mut tag_buf).ok()?;
-    Some(PsfTags::parse_tag_section(&tag_buf))
-}
-
 fn probe_gsf_file(path: &Path, path_str: &str) -> Option<ProbedTrack> {
-    let bytes = std::fs::read(path).ok()?;
-    let mut tags = PsfFile::parse_tags_from_slice(&bytes, Some(PSF_VERSION_GSF)).ok()?;
-    if let (Some(parent_dir), Some(ref lib_rel)) = (path.parent(), &tags.lib) {
-        if let Some(parent_tags) = read_gsflib_trailer(parent_dir, lib_rel) {
-            tags.merge_fallback_from(&parent_tags);
-        }
-    }
-    let (inf_trk, inf_title) = infer_track_and_title_from_path(path_str);
+    let parsed = parse_gsf_metadata_from_file(path)?;
     let mut trk = ProbedTrack::base_single(path_str);
-    trk.title = tags
-        .title
-        .clone()
-        .or(inf_title)
-        .unwrap_or_else(|| stem_fallback(path));
-    trk.artist = tags.artist.clone().unwrap_or_default();
-    trk.album = tags.game.clone().unwrap_or_default();
-    trk.genre = tags
-        .genre
-        .clone()
-        .unwrap_or_else(|| "Chiptune".to_string());
-    trk.composer = tags.copyright.clone().unwrap_or_default();
-    trk.year = tags
-        .year
-        .unwrap_or(0)
-        .clamp(i16::MIN as i32, i16::MAX as i32) as i16;
-    trk.track_num = tags.track_num.or(inf_trk).unwrap_or(0) as u16;
-    trk.duration_ms = tags.total_duration_ms();
-    trk.bitrate_kbps = 1411;
-    trk.sample_rate = 44_100;
+    trk.title = parsed.title.unwrap_or_else(|| stem_fallback(path));
+    trk.artist = parsed.artist.unwrap_or_default();
+    trk.album = parsed.album.unwrap_or_default();
+    trk.genre = parsed.genre.unwrap_or_else(|| "Chiptune".to_string());
+    trk.composer = parsed.composer.unwrap_or_default();
+    trk.year = parsed.year.clamp(i16::MIN as i32, i16::MAX as i32) as i16;
+    trk.track_num = parsed.track_num.max(0) as u16;
+    trk.duration_ms = parsed.duration_ms;
+    trk.bitrate_kbps = parsed.bitrate_kbps.min(u16::MAX as u32) as u16;
+    trk.sample_rate = parsed.sample_rate;
+    apply_folder_and_stem_fallbacks(path, &mut trk);
     Some(trk)
 }
 
@@ -219,7 +173,28 @@ fn probe_midi_file(path: &Path, path_str: &str) -> Option<ProbedTrack> {
     trk.duration_ms = parsed.meta.duration_ms;
     trk.bitrate_kbps = 1411;
     trk.sample_rate = 44_100;
+    apply_folder_and_stem_fallbacks(path, &mut trk);
     Some(trk)
+}
+
+fn apply_folder_and_stem_fallbacks(path: &Path, trk: &mut ProbedTrack) {
+    if trk.title.is_empty() {
+        trk.title = stem_fallback(path);
+    }
+    if trk.album.is_empty() {
+        if let Some(folder) = path
+            .parent()
+            .and_then(|p| p.file_name())
+            .and_then(|s| s.to_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            trk.album = folder.to_string();
+        }
+    }
+    if trk.artist.is_empty() && !trk.album_artist.is_empty() {
+        trk.artist = trk.album_artist.clone();
+    }
 }
 
 fn probe_with_lofty(path: &Path, path_str: &str) -> Option<ProbedTrack> {
@@ -313,12 +288,16 @@ fn probe_with_lofty(path: &Path, path_str: &str) -> Option<ProbedTrack> {
         }
     }
 
+    apply_folder_and_stem_fallbacks(path, &mut trk);
     Some(trk)
 }
 
 /// Probes an audio file on disk and returns `1..=N` `ProbedTrack` records (`N` subtracks for `.nsf`/`.nsfe`).
 /// Never touches Rockbox VFS; 100% safe to run on background OS threads.
 pub fn probe_audio_file(path: &Path) -> Vec<ProbedTrack> {
+    if is_hidden_or_appledouble(path) {
+        return Vec::new();
+    }
     let path_str = path.to_string_lossy();
     let ext_lc = path
         .extension()
@@ -326,7 +305,11 @@ pub fn probe_audio_file(path: &Path) -> Vec<ProbedTrack> {
         .unwrap_or("")
         .to_ascii_lowercase();
 
-    if ext_lc == "nsf" || ext_lc == "nsfe" {
+    if is_companion_audio_bank(&ext_lc) || is_soundfont_extension(&ext_lc) {
+        return Vec::new();
+    }
+
+    if is_nsf_container_extension(&ext_lc) {
         return probe_nsf_file(path, &path_str);
     }
 
@@ -337,7 +320,7 @@ pub fn probe_audio_file(path: &Path) -> Vec<ProbedTrack> {
         return Vec::new();
     }
 
-    if matches!(ext_lc.as_str(), "mid" | "midi" | "kar" | "rmi") {
+    if is_midi_extension(&ext_lc) {
         if let Some(t) = probe_midi_file(path, &path_str) {
             return vec![t];
         }
@@ -378,7 +361,7 @@ pub fn probe_audio_file(path: &Path) -> Vec<ProbedTrack> {
     // as long as the file exists and is non-empty on disk.
     if std::fs::metadata(path).is_ok_and(|m| m.is_file() && m.len() > 0) {
         let mut trk = ProbedTrack::base_single(&path_str);
-        trk.title = stem_fallback(path);
+        apply_folder_and_stem_fallbacks(path, &mut trk);
         vec![trk]
     } else {
         Vec::new()

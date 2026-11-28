@@ -12,6 +12,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 #include "kernel.h"
 #include "kernel/kernel-internal.h"
@@ -52,6 +53,8 @@
 extern unsigned pcm_viz_read_synced(int16_t *out, unsigned max_frames, unsigned *sample_rate_out);
 extern unsigned pcm_viz_latest(int16_t *out, unsigned max_frames);
 extern void     pcm_alsa_set_direct_hw(bool enabled);
+extern unsigned int pcm_alsa_output_delay_us(void);
+extern bool     audio_is_codec_seeking(void);
 
 struct user_settings global_settings;
 struct system_status global_status;
@@ -289,6 +292,29 @@ void sound_settings_apply(void)
  * Lifecycle & Cooperative Coroutine Pump
  * ============================================================================ */
 
+static uint64_t monotonic_ns(void)
+{
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) == 0)
+        return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
+    return (uint64_t)SDL_GetTicks() * 1000000ULL;
+}
+
+static bool has_other_runnable_coroutine(void)
+{
+#ifndef HAVE_SDL_THREADS
+    struct core_entry *corep = __core_id_entry(CURRENT_CORE);
+    if (!TIME_BEFORE(current_tick, corep->next_tmo_check))
+        return true;
+    struct thread_entry *cur = corep->running;
+    if (cur != NULL && corep->rtr.head != NULL && RTR_THREAD_NEXT(cur) != cur)
+        return true;
+    return false;
+#else
+    return true;
+#endif
+}
+
 void uipod_legacy_audio_init(int argc, char **argv)
 {
     if (s_initialized)
@@ -299,9 +325,12 @@ void uipod_legacy_audio_init(int argc, char **argv)
     system_init();
     core_allocator_init();
     kernel_init();
+    /* CRITICAL: `kernel_init()` starts with IRQs disabled (`interrupt_level != 0`).
+     * Enable IRQs immediately so the 100 Hz `tick_timer` never blocks on `sim_irq_mtx`
+     * and `current_tick` advances before `pcm_init` / `powermgmt_init` / `audio_init`. */
+    enable_irq();
     uipod_rs_net_register_coroutine_yield(yield);
     paths_init();
-    enable_irq();
 
     init_default_audio_settings();
     unicode_init();
@@ -324,11 +353,11 @@ void uipod_legacy_audio_init(int argc, char **argv)
     setvol();
 
     /* `audio_init()` spawns `audio` (which calls `playback_init()` -> `buffering_init()`)
-     * and `codec` coroutines, then waits via `SYNCREPLY` until ready. */
+     * and `codec` coroutines. Let newly spawned coroutines reach their initial wait states. */
     audio_init();
     uipod_track_intel_init();
 
-    for (int i = 0; i < 8; i++)
+    for (int i = 0; i < 6 && has_other_runnable_coroutine(); i++)
         yield();
 }
 
@@ -336,6 +365,7 @@ void uipod_legacy_audio_shutdown(void)
 {
     if (!s_initialized)
         return;
+    enable_irq();
     audio_hard_stop();
     audiohw_close();
     sim_kernel_shutdown();
@@ -349,21 +379,23 @@ void uipod_legacy_audio_pump(uint32_t budget_us)
 
     enable_irq();
 
-    const uint64_t freq  = SDL_GetPerformanceFrequency();
-    const uint64_t start = SDL_GetPerformanceCounter();
-    const uint64_t limit = (freq > 0 && budget_us > 0)
-                         ? ((uint64_t)budget_us * freq) / 1000000ULL
-                         : 0ULL;
+    if (!has_other_runnable_coroutine())
+        return;
 
-    for (int i = 0; i < 32; i++)
+    const uint64_t start_ns  = monotonic_ns();
+    const uint64_t budget_ns = (uint64_t)budget_us * 1000ULL;
+
+    /* Strictly cap cooperative `yield()` slices per frame (`<= 12`) using `CLOCK_MONOTONIC`
+     * (never `current_tick`) and exit immediately once all worker coroutines are sleeping/blocked. */
+    for (int i = 0; i < 12; i++)
     {
         yield();
 
-        if (i < 3)
-            continue;
-        if (!(audio_status() & AUDIO_STATUS_PLAY))
+        if (!has_other_runnable_coroutine())
             break;
-        if (limit == 0 || (SDL_GetPerformanceCounter() - start) >= limit)
+        if (!(audio_status() & AUDIO_STATUS_PLAY) && i >= 1)
+            break;
+        if (budget_ns == 0 || (monotonic_ns() - start_ns) >= budget_ns)
             break;
     }
 }
@@ -371,6 +403,17 @@ void uipod_legacy_audio_pump(uint32_t budget_us)
 /* ============================================================================
  * Transport, Status, Visualizer Tap & DSP Sync
  * ============================================================================ */
+
+extern bool audio_pending_track_skip_is_manual(void);
+extern void audio_flush_and_reload_tracks(void);
+static volatile bool     s_ui_manual_skip      = false;
+static int               s_scrub_dir           = 0;
+static volatile uint32_t s_seek_gen            = 0;
+static volatile uint32_t s_last_seek_target_ms = 0;
+static volatile uint64_t s_last_seek_mono_ns   = 0;
+static bool              s_scrub_dj_captured   = false;
+static bool              s_scrub_was_deck_b    = false;
+static char              s_scrub_deck_a_path[512] = "";
 
 bool uipod_legacy_audio_play_current(uint32_t start_elapsed_ms)
 {
@@ -388,6 +431,11 @@ bool uipod_legacy_audio_play_current(uint32_t start_elapsed_ms)
             return false;
     }
 
+    s_scrub_dir         = 0;
+    s_scrub_dj_captured = false;
+    s_scrub_was_deck_b  = false;
+    s_scrub_deck_a_path[0] = '\0';
+    s_last_seek_mono_ns = 0;
     uipod_dj_reset();
     tape_deck_fx_set_ffmode(0);
     audio_play((unsigned long)start_elapsed_ms, 0);
@@ -426,6 +474,11 @@ void uipod_legacy_audio_stop(void)
 {
     if (!s_initialized)
         return;
+    s_scrub_dir         = 0;
+    s_scrub_dj_captured = false;
+    s_scrub_was_deck_b  = false;
+    s_scrub_deck_a_path[0] = '\0';
+    s_last_seek_mono_ns = 0;
     tape_deck_fx_set_ffmode(0);
     uipod_dj_reset();
     audio_stop();
@@ -433,12 +486,30 @@ void uipod_legacy_audio_stop(void)
         yield();
 }
 
+void uipod_legacy_audio_invalidate_lookahead(void)
+{
+    if (!s_initialized)
+        return;
+    if (!(audio_status() & AUDIO_STATUS_PLAY))
+        return;
+    if (!uipod_dj_invalidate_next_track())
+        return;
+    audio_flush_and_reload_tracks();
+    for (int i = 0; i < 4 && has_other_runnable_coroutine(); i++)
+        yield();
+}
+
 void uipod_legacy_audio_next(void)
 {
     if (!s_initialized)
         return;
+    s_scrub_dir         = 0;
+    s_scrub_dj_captured = false;
+    s_last_seek_mono_ns = 0;
     tape_deck_fx_set_ffmode(0);
+    s_ui_manual_skip = true;
     audio_next();
+    s_ui_manual_skip = false;
     for (int i = 0; i < 6; i++)
         yield();
 }
@@ -447,10 +518,28 @@ void uipod_legacy_audio_prev(void)
 {
     if (!s_initialized)
         return;
+    s_scrub_dir         = 0;
+    s_scrub_dj_captured = false;
+    s_last_seek_mono_ns = 0;
     tape_deck_fx_set_ffmode(0);
-    audio_prev_or_restart();
+    s_ui_manual_skip = true;
+    audio_prev();
+    s_ui_manual_skip = false;
     for (int i = 0; i < 6; i++)
         yield();
+}
+
+bool uipod_legacy_audio_is_manual_skip(void)
+{
+    return s_ui_manual_skip || audio_pending_track_skip_is_manual();
+}
+
+static void bump_seek_gen(void)
+{
+    uint32_t next_gen = __atomic_load_n(&s_seek_gen, __ATOMIC_RELAXED) + 1U;
+    if (next_gen == 0U)
+        next_gen = 1U;
+    __atomic_store_n(&s_seek_gen, next_gen, __ATOMIC_RELEASE);
 }
 
 void uipod_legacy_audio_seek_ms(uint32_t target_ms)
@@ -461,24 +550,121 @@ void uipod_legacy_audio_seek_ms(uint32_t target_ms)
     if (!(st & AUDIO_STATUS_PLAY))
         return;
 
-    if (st & AUDIO_STATUS_PAUSE)
-        audio_pre_ff_rewind();
+    bool was_scrubbing = (s_scrub_dir != 0);
+    s_scrub_dir = 0;
+    tape_deck_fx_set_ffmode(0);
+
+    bool dj_had_state  = false;
+    bool was_deck_b_fg = false;
+    char deck_a_path[512] = "";
+    if (s_scrub_dj_captured)
+    {
+        dj_had_state  = true;
+        was_deck_b_fg = s_scrub_was_deck_b;
+        strlcpy(deck_a_path, s_scrub_deck_a_path, sizeof(deck_a_path));
+        s_scrub_dj_captured = false;
+        s_scrub_was_deck_b  = false;
+        s_scrub_deck_a_path[0] = '\0';
+    }
     else
+    {
+        struct uipod_rs_dj_playhead dj_ph;
+        const struct uipod_dj_deck_meta *meta_a = NULL;
+        if (uipod_dj_query_playhead_meta(&dj_ph, &meta_a, NULL))
+        {
+            dj_had_state  = true;
+            was_deck_b_fg = (dj_ph.is_deck_b_foreground != 0);
+            if (meta_a && meta_a->path[0])
+                strlcpy(deck_a_path, meta_a->path, sizeof(deck_a_path));
+        }
+    }
+
+    struct mp3entry *cur_id3 = audio_current_track();
+
+    /* If a crossfade transition had just crossed DMA (`PLAYING_ID3` == Track 2) BEFORE
+     * the audible midpoint reached the speaker (`!was_deck_b_fg`), rewind the premature
+     * queue advance back to Track 1 so seeking inside Track 1 stays on Track 1! */
+    if (dj_had_state && !was_deck_b_fg && deck_a_path[0] &&
+        cur_id3 && cur_id3->path[0] && strcmp(cur_id3->path, deck_a_path) != 0)
+    {
+        s_ui_manual_skip = true;
+        int adv = uipod_rs_host_queue_advance(-1);
+        s_ui_manual_skip = false;
+        if (adv >= 0)
+        {
+            uipod_dj_on_seek(target_ms, 0U);
+            __atomic_store_n(&s_last_seek_target_ms, target_ms, __ATOMIC_RELEASE);
+            __atomic_store_n(&s_last_seek_mono_ns, monotonic_ns(), __ATOMIC_RELEASE);
+            audio_play((unsigned long)target_ms, 0);
+            if (st & AUDIO_STATUS_PAUSE)
+                audio_pause();
+            for (int i = 0; i < 8 && has_other_runnable_coroutine(); i++)
+                yield();
+            bump_seek_gen();
+            return;
+        }
+    }
+
+    uipod_dj_note_seek_promote_deck_b(dj_had_state && was_deck_b_fg);
+    uint32_t cur_len = cur_id3 ? (uint32_t)cur_id3->length : 0U;
+    uipod_dj_on_seek(target_ms, cur_len);
+
+    if ((st & AUDIO_STATUS_PAUSE) && !was_scrubbing)
+        audio_pre_ff_rewind();
+    else if (!was_scrubbing)
         pcmbuf_seamless_seek_splice();
 
+    __atomic_store_n(&s_last_seek_target_ms, target_ms, __ATOMIC_RELEASE);
+    __atomic_store_n(&s_last_seek_mono_ns, monotonic_ns(), __ATOMIC_RELEASE);
     audio_ff_rewind((long)target_ms);
-    for (int i = 0; i < 4; i++)
+
+    const uint64_t seek_pump_start = monotonic_ns();
+    for (int i = 0; i < 16; i++)
+    {
         yield();
+        if (i >= 3 && !audio_is_codec_seeking())
+            break;
+        if (!has_other_runnable_coroutine())
+            break;
+        if ((monotonic_ns() - seek_pump_start) >= 4000000ULL)
+            break;
+    }
+    bump_seek_gen();
 }
 
 void uipod_legacy_audio_set_ff_rewind_motor(bool active)
 {
-    tape_deck_fx_set_ffmode(active ? 1 : 0);
+    uipod_legacy_audio_set_ff_rewind_dir(active ? 1 : 0);
 }
 
 void uipod_legacy_audio_set_ff_rewind_dir(int dir)
 {
-    tape_deck_fx_set_ffmode(dir > 0 ? 1 : (dir < 0 ? -1 : 0));
+    int norm = dir > 0 ? 1 : (dir < 0 ? -1 : 0);
+    int prev = s_scrub_dir;
+    s_scrub_dir = norm;
+    tape_deck_fx_set_ffmode(norm);
+    if (norm != 0 && prev == 0 && s_initialized && (audio_status() & AUDIO_STATUS_PLAY))
+    {
+        struct uipod_rs_dj_playhead dj_ph;
+        const struct uipod_dj_deck_meta *meta_a = NULL;
+        if (uipod_dj_query_playhead_meta(&dj_ph, &meta_a, NULL))
+        {
+            s_scrub_dj_captured = true;
+            s_scrub_was_deck_b  = (dj_ph.is_deck_b_foreground != 0);
+            strlcpy(s_scrub_deck_a_path,
+                    (meta_a && meta_a->path[0]) ? meta_a->path : "",
+                    sizeof(s_scrub_deck_a_path));
+            uipod_dj_note_seek_promote_deck_b(s_scrub_was_deck_b);
+        }
+        else
+        {
+            s_scrub_dj_captured = false;
+            s_scrub_was_deck_b  = false;
+            s_scrub_deck_a_path[0] = '\0';
+        }
+        audio_pre_ff_rewind();
+        yield();
+    }
 }
 
 void uipod_legacy_audio_trigger_click(void)
@@ -501,6 +687,8 @@ bool uipod_legacy_audio_get_track_status(struct uipod_legacy_track_status *out)
     if (!s_initialized)
         return false;
 
+    out->seek_gen = __atomic_load_n(&s_seek_gen, __ATOMIC_ACQUIRE);
+
     int st = audio_status();
     out->status_flags = (uint32_t)(st & (AUDIO_STATUS_PLAY | AUDIO_STATUS_PAUSE));
     if (!(st & AUDIO_STATUS_PLAY))
@@ -511,22 +699,75 @@ bool uipod_legacy_audio_get_track_status(struct uipod_legacy_track_status *out)
         return false;
 
     struct uipod_rs_dj_playhead dj_ph;
-    const char *dj_path_b = NULL;
-    if (uipod_dj_query_playhead(&dj_ph, NULL, &dj_path_b))
+    const struct uipod_dj_deck_meta *meta_a = NULL;
+    const struct uipod_dj_deck_meta *meta_b = NULL;
+    if (uipod_dj_query_playhead_meta(&dj_ph, &meta_a, &meta_b))
     {
-        if (dj_ph.is_deck_b_foreground && dj_path_b && dj_path_b[0] &&
-            strcmp(id3->path, dj_path_b) != 0)
+        const bool show_deck_b = (dj_ph.is_deck_b_foreground != 0);
+        const struct uipod_dj_deck_meta *fg = show_deck_b ? meta_b : meta_a;
+        const struct mp3entry *fb_id3 = id3;
+
+        if (show_deck_b && fg && fg->path[0] && strcmp(id3->path, fg->path) != 0)
         {
             struct mp3entry *nid3 = audio_next_track();
             if (nid3 && nid3->path[0])
-                id3 = nid3;
+                fb_id3 = nid3;
         }
-        out->elapsed_ms = dj_ph.audible_elapsed_ms;
-        out->length_ms  = (uint32_t)id3->length;
+
+        out->elapsed_ms         = show_deck_b ? dj_ph.deck_b_elapsed_ms : dj_ph.deck_a_elapsed_ms;
+        out->length_ms          = (fg && fg->length_ms > 0) ? fg->length_ms : (uint32_t)fb_id3->length;
+        out->dj_active          = dj_ph.telemetry.active;
+        out->dj_mix_kind        = dj_ph.telemetry.mix_kind;
+        out->dj_bass_swap_flash = dj_ph.telemetry.bass_swap_flash;
+        out->dj_progress        = dj_ph.telemetry.progress;
+        out->dj_bpm_a           = dj_ph.telemetry.bpm_a;
+        out->dj_bpm_b           = dj_ph.telemetry.bpm_b;
+
+        if (fg && fg->path[0])
+        {
+            out->sample_rate_hz = fg->sample_rate_hz > 0 ? fg->sample_rate_hz : (uint32_t)fb_id3->frequency;
+            out->bitrate_kbps   = fg->bitrate_kbps > 0 ? fg->bitrate_kbps : (uint32_t)fb_id3->bitrate;
+            out->codec_id       = fg->codec_id;
+            strlcpy(out->path, fg->path, sizeof(out->path));
+            if (fg->title[0])
+                strlcpy(out->title, fg->title, sizeof(out->title));
+            if (fg->artist[0])
+                strlcpy(out->artist, fg->artist, sizeof(out->artist));
+            if (fg->album[0])
+                strlcpy(out->album, fg->album, sizeof(out->album));
+            if (fg->codec_name[0])
+                strlcpy(out->codec_name, fg->codec_name, sizeof(out->codec_name));
+            return true;
+        }
+        id3 = (struct mp3entry *)fb_id3;
     }
     else
     {
-        out->elapsed_ms = (uint32_t)id3->elapsed;
+        uint32_t pos_ms = (uint32_t)id3->elapsed;
+        uint32_t seek_target = __atomic_load_n(&s_last_seek_target_ms, __ATOMIC_ACQUIRE);
+        uint64_t seek_ns     = __atomic_load_n(&s_last_seek_mono_ns, __ATOMIC_ACQUIRE);
+        if (audio_is_codec_seeking())
+        {
+            pos_ms = seek_target;
+        }
+        else if (!(st & AUDIO_STATUS_PAUSE))
+        {
+            uint32_t hw_delay_ms =
+                (pcm_alsa_output_delay_us() + tape_deck_fx_delay_us()) / 1000U;
+            if (hw_delay_ms > 2000U)
+                hw_delay_ms = 2000U;
+            if (pos_ms >= hw_delay_ms)
+                pos_ms -= hw_delay_ms;
+            else
+                pos_ms = 0U;
+
+            if (seek_ns > 0 && (monotonic_ns() - seek_ns) < 500000000ULL &&
+                pos_ms < seek_target && (uint32_t)id3->elapsed + 500U >= seek_target)
+            {
+                pos_ms = seek_target;
+            }
+        }
+        out->elapsed_ms = pos_ms;
         out->length_ms  = (uint32_t)id3->length;
     }
 
@@ -596,26 +837,13 @@ void uipod_legacy_audio_apply_dsp(const struct uipod_legacy_dsp_params *params)
     global_settings.replaygain_settings.noclip = params->rg_noclip;
     global_settings.replaygain_settings.preamp = params->rg_preamp_tenths_db;
 
-    /* 0=Off, 1=Classic, 2=DjVinyl, 3=DjMasterTempo */
-    switch (params->crossfade_mode)
-    {
-    case 1:
-        global_settings.dj_crossfade_mode = 0;
-        global_settings.crossfade         = CROSSFADE_ENABLE_ALWAYS;
-        break;
-    case 2:
-        global_settings.dj_crossfade_mode = 1;
-        global_settings.crossfade         = CROSSFADE_ENABLE_OFF;
-        break;
-    case 3:
-        global_settings.dj_crossfade_mode = 2;
-        global_settings.crossfade         = CROSSFADE_ENABLE_OFF;
-        break;
-    default:
-        global_settings.dj_crossfade_mode = 0;
-        global_settings.crossfade         = CROSSFADE_ENABLE_OFF;
-        break;
-    }
+    /* 0=Off, 1=Classic, 2=DjVinyl, 3=DjMasterTempo — all driven by `uipod_dj` (`DualDeckMixer`);
+     * keep legacy Rockbox `pcmbuf` crossfader permanently disabled (`CROSSFADE_ENABLE_OFF`). */
+    global_settings.dj_crossfade_mode =
+        (params->crossfade_mode >= 1 && params->crossfade_mode <= 3)
+            ? params->crossfade_mode
+            : 0;
+    global_settings.crossfade = CROSSFADE_ENABLE_OFF;
 
     global_settings.crossfade_fade_in_duration =
         params->crossfade_in_sec >= 0 ? params->crossfade_in_sec : 2;
@@ -800,6 +1028,8 @@ void uipod_legacy_hw_set_brightness(int step_1_to_17)
 
 void uipod_legacy_hw_backlight_on(void)
 {
+    if (!uipod_legacy_hw_is_panel_dark())
+        return;
     backlight_hw_on();
 }
 
@@ -981,7 +1211,7 @@ bool playlist_check(int steps)
 const char *playlist_peek(int steps, char *buf, size_t buf_size)
 {
     if (!buf || buf_size == 0)
-        return NULL;
+        return uipod_rs_host_queue_check(steps) ? "" : NULL;
     buf[0] = '\0';
     if (!uipod_rs_host_queue_peek(steps, buf, buf_size) || buf[0] == '\0')
         return NULL;

@@ -140,7 +140,7 @@ impl NavidromeConfig {
             if (val.starts_with('"') && val.ends_with('"') && val.len() >= 2)
                 || (val.starts_with('\'') && val.ends_with('\'') && val.len() >= 2)
             {
-                val = &val[1..val.len() - 1];
+                val = val.get(1..val.len() - 1).unwrap_or(val);
             }
 
             match key.as_str() {

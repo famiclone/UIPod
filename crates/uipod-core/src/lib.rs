@@ -4,24 +4,41 @@
 //! Zero OS/FFI dependencies and 100% `wasm32`-clean.
 
 pub mod app;
+pub mod autoeq;
 pub mod chapters;
 pub mod config;
+pub mod filetypes;
 pub mod host;
 pub mod i18n;
 pub mod playlists;
+pub mod queue;
 pub mod themes;
 
 pub use app::{
-    derive_4shade_ui, find_chapter_in_slice, fmt_ms, palette_to_ui_colors, skip_chapter_in_slice,
-    ui_colors_to_palette, KbdLang, KbdTarget, NpCtxAction, PendingConfirm, Screen, UIPodApp,
+    compute_scrub_rate_ms_per_sec, derive_4shade_ui, find_chapter_in_slice, fmt_ms,
+    palette_to_ui_colors, skip_chapter_in_slice, ui_colors_to_palette, KbdLang, KbdTarget,
+    NpCtxAction, PendingConfirm, QueueCtxAction, Screen, UIPodApp,
+};
+pub use autoeq::{
+    bundled_autoeq_items, convert_parametric_eq_to_10band, format_rockbox_eq_cfg,
+    parse_autoeq_index_md, percent_decode, percent_encode_path_segment, sanitize_preset_stem,
+    search_autoeq_items, IndexedAutoEqItem, BUNDLED_AUTOEQ_INDEX_MD,
 };
 pub use chapters::{
     extract_m4b_chapters_bytes, extract_m4b_chapters_from_reader, parse_cue_timestamp_ms,
     parse_cuesheet_bytes, ChapterTrack, CueSheet, DEFAULT_CHAPTER_SKIP_THRESH_MS,
 };
 pub use config::{
-    DspConfig, EqBandSetting, UipodSettings, AUTOEQ_CURVES_TENTHS, AUTOEQ_PRESETS,
-    DEFAULT_EQ_BANDS, EQ_BAND_CFG_KEYS,
+    format_fx_speed, nearest_fx_speed_index, step_fx_speed, DspConfig, EqBandSetting,
+    UipodSettings, DEFAULT_EQ_BANDS, EQ_BAND_CFG_KEYS, FX_SPEED_STEPS,
+};
+pub use filetypes::{
+    classify_fs_extension, file_icon_for_fs_entry, is_companion_audio_bank,
+    is_companion_audio_bank_path, is_midi_extension, is_nsf_container_extension,
+    is_playable_audio_extension, is_playable_audio_path, is_playlist_extension,
+    is_soundfont_extension, is_soundfont_path, is_standalone_audio_extension,
+    is_standalone_audio_path, is_video_extension, path_extension_str, resolve_fs_entry_kind,
+    PLAYABLE_AUDIO_EXTENSIONS,
 };
 pub use host::{
     btn, AudioSinkKind, AudioTelemetry, AutoEqEntry, BackgroundTaskStatus, DownloadItemState,
@@ -41,6 +58,9 @@ pub use playlists::{
 };
 #[cfg(not(target_arch = "wasm32"))]
 pub use playlists::write_m3u8_atomic;
+pub use queue::{
+    PlaybackQueue, QueueContext, QueueEntry, QueueInsertOutcome, QueueRemoveOutcome,
+};
 pub use themes::{
     derive_4shade_palette, find_theme_by_id_or_name, find_theme_index, format_hex_rgb, lerp_rgb,
     migrate_legacy_2color, parse_hex_rgb, Theme, ThemePalette, THEME_PRESETS, UIPOD_INK_DARK,
@@ -246,7 +266,8 @@ FILE \"SideA.flac\" WAVE\r\n\
         assert_eq!(t(Lang::Uk, StrKey::QuitUipod), "Вийти з UIPod");
         assert_eq!(t(Lang::Uk, StrKey::OutputHeadphones), "Навушники 3.5 мм");
         assert_eq!(t(Lang::Uk, StrKey::OutputUsbDac), "USB-C ЦАП");
-        assert_eq!(t(Lang::Uk, StrKey::SearchHeadphone), "Пошук навушників...");
+        assert_eq!(t(Lang::En, StrKey::AutoEqSearch), "Search");
+        assert_eq!(t(Lang::Uk, StrKey::AutoEqSearch), "Пошук");
 
         // Verify Ukrainian ЙЦУКЕН 3x12/12/11 grid includes і, ї, є, ґ in both cases
         let uk_lower = build_keyboard_row_labels(true, false, false, KbdLang::Uk);
@@ -274,11 +295,20 @@ FILE \"SideA.flac\" WAVE\r\n\
         nsf_chip: Option<ChipFlags>,
         chapters: Vec<ChapterTrack>,
         seeks: Vec<u32>,
+        seek_motor_calls: Vec<(i8, bool)>,
+        played_queues: Vec<(Vec<TrackItem>, usize, u32)>,
+        synced_queues: Vec<(Vec<TrackItem>, usize, Option<String>, bool)>,
+        modals: Vec<HostModalRequest>,
         renamed: Option<(String, String)>,
         deleted: Vec<String>,
         created_playlists: Vec<String>,
+        playlist_items: std::collections::HashMap<String, Vec<TrackItem>>,
         deleted_playlists: Vec<String>,
         fs_entries: Vec<FsEntry>,
+        dir_map: std::collections::HashMap<String, Vec<FsEntry>>,
+        albums: Vec<String>,
+        songs: Vec<TrackItem>,
+        eq_presets: Vec<(String, String, [EqBandSetting; 10], i16)>,
     }
 
     impl PlatformHost for MockNativeHost {
@@ -292,15 +322,56 @@ FILE \"SideA.flac\" WAVE\r\n\
             self.tel.clone()
         }
         fn play_queue(&mut self, tracks: &[TrackItem], start_idx: usize, start_ms: u32) {
+            self.played_queues
+                .push((tracks.to_vec(), start_idx, start_ms));
             if let Some(t) = tracks.get(start_idx) {
                 self.tel.playing = true;
+                self.tel.paused = false;
                 self.tel.pos_ms = start_ms;
                 self.tel.dur_ms = t.duration_ms;
                 self.tel.title = t.title.clone();
+                self.tel.artist = t.artist.clone();
+                self.tel.album = t.album.clone();
                 self.tel.current_uri = t.uri.clone();
+                self.tel.codec = t.codec.clone();
+                self.tel.is_nsf = t.is_nsf;
+                self.tel.nsf_chip_flags = t.nsf_chip_flags;
                 self.tel.queue_len = tracks.len();
                 self.tel.queue_index = start_idx;
             }
+        }
+        fn sync_queue_state(
+            &mut self,
+            tracks: &[TrackItem],
+            current_idx: usize,
+            context_subtitle: Option<&str>,
+            invalidate_lookahead: bool,
+        ) {
+            self.synced_queues.push((
+                tracks.to_vec(),
+                current_idx,
+                context_subtitle.map(str::to_owned),
+                invalidate_lookahead,
+            ));
+            self.tel.queue_len = tracks.len();
+            self.tel.queue_index = current_idx;
+            if tracks.is_empty() {
+                self.tel.playing = false;
+                self.tel.paused = false;
+                self.tel.current_uri.clear();
+                self.tel.title.clear();
+                self.tel.codec.clear();
+                self.tel.is_nsf = false;
+            } else if let Some(t) = tracks.get(current_idx) {
+                self.tel.current_uri = t.uri.clone();
+                self.tel.title = t.title.clone();
+                self.tel.codec = t.codec.clone();
+                self.tel.is_nsf = t.is_nsf;
+                self.tel.nsf_chip_flags = t.nsf_chip_flags;
+            }
+        }
+        fn on_modal_request(&mut self, req: &HostModalRequest) {
+            self.modals.push(req.clone());
         }
         fn play_uri_at(&mut self, uri: &str, start_ms: u32) {
             self.tel.playing = true;
@@ -322,7 +393,11 @@ FILE \"SideA.flac\" WAVE\r\n\
         }
         fn seek_ms(&mut self, pos_ms: u32) {
             self.tel.pos_ms = pos_ms;
+            self.tel.seek_gen = self.tel.seek_gen.wrapping_add(1).max(1);
             self.seeks.push(pos_ms);
+        }
+        fn set_seek_motor_dir(&mut self, dir: i8, active: bool) {
+            self.seek_motor_calls.push((dir, active));
         }
         fn set_volume_ddb(&mut self, _ddb: i32) {}
         fn apply_dsp(&mut self, _settings: &UipodSettings) {}
@@ -339,8 +414,99 @@ FILE \"SideA.flac\" WAVE\r\n\
         fn current_chapters(&mut self) -> &[ChapterTrack] {
             &self.chapters
         }
-        fn list_dir(&mut self, _path: &str) -> Result<Vec<FsEntry>, String> {
+        fn list_dir(&mut self, path: &str) -> Result<Vec<FsEntry>, String> {
+            if let Some(list) = self.dir_map.get(path) {
+                return Ok(list.clone());
+            }
             Ok(self.fs_entries.clone())
+        }
+        fn library_albums(&mut self, _artist_filter: Option<&str>) -> Vec<String> {
+            self.albums.clone()
+        }
+        fn library_songs(&mut self, filter: &LibrarySongFilter) -> Vec<TrackItem> {
+            self.songs
+                .iter()
+                .filter(|t| {
+                    filter.artist.as_ref().map_or(true, |a| &t.artist == a)
+                        && filter.album.as_ref().map_or(true, |al| &t.album == al)
+                        && filter.genre.as_ref().map_or(true, |g| &t.genre == g)
+                })
+                .cloned()
+                .collect()
+        }
+        fn list_playlists(&mut self) -> Vec<PlaylistSummary> {
+            let mut out = Vec::new();
+            for name in &self.created_playlists {
+                let len = self.playlist_items.get(name).map(Vec::len).unwrap_or(0);
+                out.push(PlaylistSummary {
+                    id: name.clone(),
+                    name: name.clone(),
+                    track_count: len,
+                    is_remote: false,
+                });
+            }
+            out
+        }
+        fn list_eq_presets(&mut self) -> Vec<EqPresetItem> {
+            self.eq_presets
+                .iter()
+                .map(|(id, name, _, _)| EqPresetItem {
+                    id: id.clone(),
+                    name: name.clone(),
+                })
+                .collect()
+        }
+        fn load_eq_preset(&mut self, id: &str) -> Option<([EqBandSetting; 10], i16)> {
+            self.eq_presets
+                .iter()
+                .find(|(pid, _, _, _)| pid == id)
+                .map(|(_, _, bands, pre)| (*bands, *pre))
+        }
+        fn save_eq_preset(
+            &mut self,
+            name: &str,
+            bands: &[EqBandSetting; 10],
+            preamp_tenths: i16,
+        ) -> Result<(), String> {
+            let cleaned = sanitize_preset_stem(name);
+            let id = format!("eq:{}", cleaned.to_ascii_lowercase());
+            if let Some(ex) = self.eq_presets.iter_mut().find(|(pid, _, _, _)| pid == &id) {
+                ex.1 = cleaned;
+                ex.2 = *bands;
+                ex.3 = preamp_tenths;
+            } else {
+                self.eq_presets.push((id, cleaned, *bands, preamp_tenths));
+            }
+            Ok(())
+        }
+        fn playlist_tracks(&mut self, playlist_id: &str) -> Vec<TrackItem> {
+            self.playlist_items
+                .get(playlist_id)
+                .cloned()
+                .unwrap_or_default()
+        }
+        fn add_track_to_playlist(
+            &mut self,
+            playlist_id: &str,
+            track: &TrackItem,
+        ) -> Result<(), String> {
+            self.playlist_items
+                .entry(playlist_id.to_string())
+                .or_default()
+                .push(track.clone());
+            Ok(())
+        }
+        fn remove_track_from_playlist(
+            &mut self,
+            playlist_id: &str,
+            idx: usize,
+        ) -> Result<(), String> {
+            if let Some(v) = self.playlist_items.get_mut(playlist_id) {
+                if idx < v.len() {
+                    v.remove(idx);
+                }
+            }
+            Ok(())
         }
         fn rename_path(&mut self, path: &str, new_name: &str) -> Result<String, String> {
             self.renamed = Some((path.to_string(), new_name.to_string()));
@@ -392,8 +558,8 @@ FILE \"SideA.flac\" WAVE\r\n\
             Some(Screen::BrowseContextMenu { .. })
         ));
 
-        // Row 3 = Rename
-        for _ in 0..3 {
+        // Row 4 = Rename (`[Play, Play Next, Add to Queue, Add to Playlist..., Rename, Delete]`)
+        for _ in 0..4 {
             tap(&mut app, &mut host, btn::DOWN);
         }
         tap(&mut app, &mut host, btn::A);
@@ -430,9 +596,9 @@ FILE \"SideA.flac\" WAVE\r\n\
             ))
         );
 
-        // 2. Context Menu -> Delete -> HudStack Confirm -> A confirms delete!
+        // 2. Context Menu -> Delete (Row 5) -> HudStack Confirm -> A confirms delete!
         app.button_long_press(btn::A, &mut host, None);
-        for _ in 0..4 {
+        for _ in 0..5 {
             tap(&mut app, &mut host, btn::DOWN);
         }
         tap(&mut app, &mut host, btn::A); // spawns confirm
@@ -475,8 +641,17 @@ FILE \"SideA.flac\" WAVE\r\n\
         assert_eq!(host.seeks.last().copied(), Some(120_000));
 
         let ctx_actions = app.now_playing_context_actions(&mut host);
-        assert!(ctx_actions.contains(&NpCtxAction::Chapters));
-        assert!(ctx_actions.contains(&NpCtxAction::MinimizeToBackground));
+        assert_eq!(
+            ctx_actions,
+            vec![
+                NpCtxAction::Queue,
+                NpCtxAction::AddToPlaylist,
+                NpCtxAction::Effects,
+                NpCtxAction::Shuffle,
+                NpCtxAction::Repeat,
+                NpCtxAction::SleepTimer,
+            ]
+        );
 
         // 4. Settings -> Quit UIPod emits HostModalRequest::QuitApp { poweroff: false }
         app.jump_to_screen("main", &mut host, None, None);
@@ -499,5 +674,981 @@ FILE \"SideA.flac\" WAVE\r\n\
             app.take_modal_request(),
             HostModalRequest::QuitApp { poweroff: false }
         );
+    }
+
+    #[test]
+    fn seek_hold_accelerates_inertia_and_signals_scrub_mute_with_tape_off() {
+        // 1. Verify inertia curve ramps smoothly over 0.5s -> 2.0s -> 5.5s for both a 3m song
+        //    and a 3h audiobook!
+        let song_dur = 180_000;
+        let r_song_05 = compute_scrub_rate_ms_per_sec(0.5, song_dur);
+        let r_song_20 = compute_scrub_rate_ms_per_sec(2.0, song_dur);
+        let r_song_55 = compute_scrub_rate_ms_per_sec(5.5, song_dur);
+        assert!(r_song_05 >= 3_000.0 && r_song_05 <= 8_000.0);
+        assert!(r_song_20 > r_song_05);
+        assert!(r_song_55 > r_song_20 && r_song_55 >= 60_000.0);
+
+        let book_dur = 3 * 3600 * 1_000; // 3-hour .m4b audiobook
+        let r_book_05 = compute_scrub_rate_ms_per_sec(0.5, book_dur);
+        let r_book_25 = compute_scrub_rate_ms_per_sec(2.5, book_dur);
+        let r_book_55 = compute_scrub_rate_ms_per_sec(5.5, book_dur);
+        assert!(r_book_05 <= 8_000.0, "first 0.8s of audiobook scrub stays fine-grained");
+        assert!(r_book_25 > 30_000.0);
+        assert!(r_book_55 >= 300_000.0, "5s+ hold reaches multi-minute/sec scrub on 3h book");
+
+        // 2. End-to-end `Now Playing` hold with Tape Mode OFF:
+        let mut host = MockNativeHost {
+            brick: true,
+            tel: AudioTelemetry {
+                playing: true,
+                pos_ms: 5_000,
+                dur_ms: 240_000,
+                queue_len: 3,
+                queue_index: 1,
+                title: "Track 2".to_string(),
+                current_uri: "/Music/Track2.flac".to_string(),
+                codec: "FLAC".to_string(),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut app = UIPodApp::from_host(&mut host);
+        app.settings.dsp.tape_enabled = false;
+        app.settings.dsp.tape_ff_sound = false;
+        app.jump_to_screen("now_playing", &mut host, None, None);
+
+        // Short tap Left when pos_ms > 3_000 restarts at 0ms; when <= 3_000 steps to prev track!
+        tap(&mut app, &mut host, btn::LEFT);
+        assert_eq!(host.seeks.last().copied(), Some(0));
+        host.tel.pos_ms = 1_500;
+        app.sync_from_telemetry(host.tel.clone());
+        tap(&mut app, &mut host, btn::LEFT);
+        assert_eq!(host.tel.queue_index, 0);
+
+        // Hold Right across 0.5s -> 2.0s -> 5.0s:
+        app.button_down(btn::RIGHT, &host);
+        for _ in 0..35 {
+            app.step_headless(0.02, &mut host); // 0.70s total (`0.40s` past `0.30s` threshold)
+        }
+        assert_eq!(
+            host.seek_motor_calls.first().copied(),
+            Some((1, false)),
+            "scrub engage must notify host with dir=+1 even when Tape Mode is OFF"
+        );
+        let pos_after_early = app.pos_ms;
+        let step_early = pos_after_early - 1_500;
+
+        for _ in 0..50 {
+            app.step_headless(0.02, &mut host); // +1.0s deeper into hold
+        }
+        let step_mid = app.pos_ms - pos_after_early;
+        let pos_after_mid = app.pos_ms;
+
+        for _ in 0..50 {
+            app.step_headless(0.08, &mut host); // +4.0s deeper into hold (accelerating!)
+        }
+        let step_late = app.pos_ms - pos_after_mid;
+        assert!(
+            step_late > step_mid && step_mid > step_early,
+            "scrub step must accelerate ({step_early} -> {step_mid} -> {step_late})"
+        );
+
+        let target = app.pos_ms;
+        app.button_up(btn::RIGHT, &mut host);
+        assert_eq!(
+            host.seek_motor_calls.last().copied(),
+            Some((0, false)),
+            "releasing Right must clear scrub mute dir=0"
+        );
+        assert_eq!(host.seeks.last().copied(), Some(target));
+    }
+
+    #[test]
+    fn visualizer_left_right_control_tracks_and_seek_while_up_down_switch_presets() {
+        let mut host = MockNativeHost {
+            brick: true,
+            tel: AudioTelemetry {
+                playing: true,
+                pos_ms: 1_000,
+                dur_ms: 180_000,
+                queue_len: 4,
+                queue_index: 1,
+                title: "Song B".to_string(),
+                current_uri: "/Music/SongB.flac".to_string(),
+                codec: "FLAC".to_string(),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut app = UIPodApp::from_host(&mut host);
+        app.jump_to_screen("visualizer", &mut host, None, None);
+        assert!(matches!(app.stack.last(), Some(Screen::VisualizerActive)));
+
+        let p0 = app.viz_preset;
+        // 1. Right / Left short tap switches tracks WITHOUT changing preset!
+        tap(&mut app, &mut host, btn::RIGHT);
+        assert_eq!(host.tel.queue_index, 2);
+        assert_eq!(app.viz_preset, p0);
+
+        tap(&mut app, &mut host, btn::LEFT);
+        assert_eq!(host.tel.queue_index, 1);
+        assert_eq!(app.viz_preset, p0);
+
+        // 2. Right hold on Visualizer engages accelerated FF + scrub mute!
+        app.button_down(btn::RIGHT, &host);
+        for _ in 0..30 {
+            app.step_headless(0.02, &mut host); // 0.60s
+        }
+        assert_eq!(host.seek_motor_calls.last().copied(), Some((1, false)));
+        assert!(app.pos_ms > 1_000);
+        let scrubbed_to = app.pos_ms;
+        app.button_up(btn::RIGHT, &mut host);
+        assert_eq!(host.seek_motor_calls.last().copied(), Some((0, false)));
+        assert_eq!(host.seeks.last().copied(), Some(scrubbed_to));
+
+        // 3. Down / Up switches visualizer presets!
+        tap(&mut app, &mut host, btn::DOWN);
+        let p1 = app.viz_preset;
+        assert_ne!(p1, p0);
+        tap(&mut app, &mut host, btn::UP);
+        assert_eq!(app.viz_preset, p0);
+
+        // 4. A and START each toggle Play/Pause cleanly once!
+        tap(&mut app, &mut host, btn::A);
+        assert!(!host.tel.playing);
+        tap(&mut app, &mut host, btn::START);
+        assert!(host.tel.playing);
+
+        // 5. Y (or B) returns from Visualizer to previous screen
+        tap(&mut app, &mut host, btn::Y);
+        assert!(!matches!(app.stack.last(), Some(Screen::VisualizerActive)));
+    }
+
+    #[test]
+    fn continuous_60fps_virtual_scrub_inertia_and_stale_elapsed_immunity() {
+        let dt = 1.0f32 / 60.0;
+
+        for (label, dur_ms, screen_id) in [
+            ("4min_song_now_playing", 240_000u32, "now_playing"),
+            ("60min_audiobook_now_playing", 3_600_000u32, "now_playing"),
+            ("4min_song_visualizer", 240_000u32, "visualizer"),
+            ("60min_audiobook_visualizer", 3_600_000u32, "visualizer"),
+        ] {
+            let mut host = MockNativeHost {
+                brick: true,
+                tel: AudioTelemetry {
+                    playing: true,
+                    pos_ms: 8_000,
+                    dur_ms,
+                    queue_len: 3,
+                    queue_index: 0,
+                    title: label.to_string(),
+                    current_uri: format!("/Media/{label}.m4b"),
+                    codec: "AAC".to_string(),
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let mut app = UIPodApp::from_host(&mut host);
+            app.jump_to_screen(screen_id, &mut host, None, None);
+
+            // 1. Hold Right for 0.15s (`9` frames at 60 FPS, `< 0.28s` tap window) -> Next Track, zero seek!
+            app.sync_held_buttons(btn::RIGHT, &mut host);
+            for _ in 0..9 {
+                app.step_headless(dt, &mut host);
+            }
+            assert!(
+                !app.seek_active,
+                "[{label}] 0.15s hold must stay inside tap window (< 0.28s)"
+            );
+            app.sync_held_buttons(0, &mut host);
+            assert_eq!(
+                host.tel.queue_index, 1,
+                "[{label}] release at 0.15s must trigger Next Track"
+            );
+            assert!(
+                host.seeks.is_empty(),
+                "[{label}] release at 0.15s must perform zero seeks"
+            );
+
+            // Reset playhead to 5_000 ms for the continuous 4.50s (`270` frames) inertia run
+            host.tel.pos_ms = 5_000;
+            app.sync_from_telemetry(host.tel.clone());
+
+            // 2. Hold `BTN_RIGHT` continuously at 60 FPS for 4.50s while forcing stale
+            //    `host.tel.pos_ms = 0` mid-scrub to verify `scrub_pos_ms` never snaps backward!
+            app.sync_held_buttons(btn::RIGHT, &mut host);
+            let mut prev_scrub_f = app.pos_ms as f64;
+            let mut pos_at_03 = 0.0f64;
+            let mut pos_at_13 = 0.0f64;
+            let mut pos_at_20 = 0.0f64;
+            let mut pos_at_30 = 0.0f64;
+            let mut pos_at_35 = 0.0f64;
+            let mut pos_at_45 = 0.0f64;
+
+            for frame in 1..=270 {
+                if app.seek_active {
+                    // Simulate lagging/stale audio decoder reporting `elapsed_ms = 0` every frame
+                    host.tel.pos_ms = 0;
+                }
+                // Also simulate duplicate key-down repeat noise every 5 frames while held:
+                if frame % 5 == 0 {
+                    app.button_down(btn::RIGHT, &host);
+                }
+                app.sync_held_buttons(btn::RIGHT, &mut host);
+                app.step_headless(dt, &mut host);
+
+                let cur_f = if app.seek_active {
+                    app.scrub_pos_ms
+                } else {
+                    app.pos_ms as f64
+                };
+                assert!(
+                    cur_f >= prev_scrub_f,
+                    "[{label}] frame {frame}: stale host.elapsed_ms=0 pulled scrub playhead backward ({prev_scrub_f} -> {cur_f})"
+                );
+                prev_scrub_f = cur_f;
+
+                match frame {
+                    18 => pos_at_03 = cur_f,  // 0.30s
+                    78 => pos_at_13 = cur_f,  // 1.30s
+                    120 => pos_at_20 = cur_f, // 2.00s
+                    180 => pos_at_30 = cur_f, // 3.00s
+                    210 => pos_at_35 = cur_f, // 3.50s
+                    270 => pos_at_45 = cur_f, // 4.50s
+                    _ => {}
+                }
+            }
+
+            let dist_03_13 = pos_at_13 - pos_at_03;
+            let dist_20_30 = pos_at_30 - pos_at_20;
+            let dist_35_45 = pos_at_45 - pos_at_35;
+            assert!(
+                dist_03_13 > 2_000.0,
+                "[{label}] expected meaningful initial nudge in 0.3..1.3s, got {dist_03_13:.1} ms"
+            );
+            assert!(
+                dist_20_30 > dist_03_13 * 3.0,
+                "[{label}] distance in 2.0..3.0s ({dist_20_30:.1} ms) must be > 3x 0.3..1.3s ({dist_03_13:.1} ms)"
+            );
+            assert!(
+                dist_35_45 > dist_03_13 * 7.0,
+                "[{label}] distance in 3.5..4.5s ({dist_35_45:.1} ms) must be > 7x 0.3..1.3s ({dist_03_13:.1} ms)"
+            );
+
+            // 3. Continue holding to track boundary (`dur_ms`) -> clamps cleanly without wrapping or skipping!
+            let idx_before_clamp = host.tel.queue_index;
+            for _ in 0..480 {
+                host.tel.pos_ms = 0;
+                app.step_headless(dt, &mut host);
+            }
+            assert_eq!(app.pos_ms, dur_ms, "[{label}] must clamp cleanly at dur_ms");
+            assert_eq!(
+                host.tel.queue_index, idx_before_clamp,
+                "[{label}] boundary clamp while held must never auto-skip tracks"
+            );
+            assert!(
+                host.seeks.is_empty(),
+                "[{label}] commit-on-release strategy must not spam seeks while held"
+            );
+
+            // Release Right -> commits exact `seek_ms(dur_ms)` once and unmutes (`dir = 0`)
+            app.sync_held_buttons(0, &mut host);
+            assert_eq!(host.seeks, vec![dur_ms]);
+            assert_eq!(host.seek_motor_calls.last().copied(), Some((0, false)));
+        }
+    }
+
+    #[test]
+    fn canonical_audio_extension_registry_and_companion_banks() {
+        for ext in [
+            "minigsf", "MINIGSF", ".minigsf", "gsf", "nsf", "nsfe", "spc", "vgm", "vgz", "opus",
+            "m4b", "wv", "gbs", "hes", "kss", "sgc", "ay", "vtx", "sid", "sap", "cmc", "cm3",
+            "cmr", "cms", "dmc", "dlt", "mpt", "mpd", "rmt", "tmc", "tm8", "tm2", "mod", "mid",
+            "midi", "kar", "rmi", "mp1", "mp2", "mp3", "mpa", "mpga", "flac", "ogg", "oga", "spx",
+            "wav", "w64", "aif", "aiff", "au", "snd", "m4a", "mp4", "aac", "ape", "mac", "mpc",
+            "tta", "shn", "wma", "asf", "ac3", "a52", "adx",
+        ] {
+            assert!(
+                is_playable_audio_extension(ext),
+                "expected {ext:?} to be a playable audio extension"
+            );
+        }
+
+        for non_audio in ["gsflib", "GSFLIB", ".gsflib", "sf2", "epub", "txt", "m3u8", ""] {
+            assert!(
+                !is_playable_audio_extension(non_audio),
+                "expected {non_audio:?} NOT to be a standalone playable audio extension"
+            );
+        }
+
+        assert!(is_companion_audio_bank("gsflib"));
+        assert!(is_companion_audio_bank("GSFLIB"));
+        assert!(is_companion_audio_bank(".gsflib"));
+        assert!(!is_companion_audio_bank("minigsf"));
+        assert!(!is_companion_audio_bank("sf2"));
+
+        assert_eq!(
+            uipod_ui::FileIconKind::from_tag("MINIGSF"),
+            uipod_ui::FileIconKind::Audio("GSF".to_string())
+        );
+        assert_eq!(
+            uipod_ui::FileIconKind::from_tag("GSFLIB"),
+            uipod_ui::FileIconKind::Text("LIB".to_string())
+        );
+    }
+
+    #[test]
+    fn folder_browser_minigsf_plays_2_track_queue_skipping_gsflib_without_viewer_modal() {
+        let dir = "/mnt/SDCARD/Music/GBA";
+        let make_entry = |name: &str| {
+            let ext = path_extension_str(name);
+            let (kind, icon_tag) = classify_fs_extension(ext);
+            FsEntry {
+                name: name.to_string(),
+                path: format!("{dir}/{name}"),
+                kind,
+                size_bytes: 2048,
+                icon_tag,
+                right_hint: None,
+            }
+        };
+
+        let mut host = MockNativeHost {
+            brick: true,
+            fs_entries: vec![
+                make_entry("01 Main Theme.minigsf"),
+                make_entry("02 Battle.minigsf"),
+                make_entry("game.gsflib"),
+            ],
+            ..Default::default()
+        };
+        let mut app = UIPodApp::from_host(&mut host);
+
+        // Open `Files` (`Screen::Browse`) -> `game.gsflib` is hidden; row 0 is `01 Main Theme.minigsf`
+        app.push_screen(
+            Screen::Browse {
+                path: dir.to_string(),
+                sel: 0,
+            },
+            &mut host,
+            None,
+        );
+        let visible = UIPodApp::browse_visible_entries(&mut host, dir);
+        assert_eq!(
+            visible.iter().map(|e| e.name.as_str()).collect::<Vec<_>>(),
+            vec!["01 Main Theme.minigsf", "02 Battle.minigsf"]
+        );
+
+        // Press `A` on `01 Main Theme.minigsf` -> starts 2-track queue (`01`, `02`, excluding `game.gsflib`)
+        tap(&mut app, &mut host, btn::A);
+        assert!(matches!(app.stack.last(), Some(Screen::NowPlaying)));
+        assert!(app.audio_playing);
+        assert!(
+            host.modals.is_empty(),
+            "must NEVER emit OpenFileWithViewer / 'Viewer plugin not found': {:?}",
+            host.modals
+        );
+        assert_eq!(app.peek_modal_request(), &HostModalRequest::None);
+
+        assert_eq!(host.played_queues.len(), 1);
+        let (ref queue, start_idx, start_ms) = host.played_queues[0];
+        assert_eq!(start_idx, 0);
+        assert_eq!(start_ms, 0);
+        assert_eq!(
+            queue.iter().map(|t| t.uri.as_str()).collect::<Vec<_>>(),
+            vec![
+                "/mnt/SDCARD/Music/GBA/01 Main Theme.minigsf",
+                "/mnt/SDCARD/Music/GBA/02 Battle.minigsf",
+            ]
+        );
+    }
+
+    #[test]
+    fn first_class_playback_queue_play_next_add_to_queue_now_playing_and_editing() {
+        let make_track = |id: &str, title: &str, artist: &str, album: &str| TrackItem {
+            id: id.to_string(),
+            uri: format!("/Music/{id}.flac"),
+            title: title.to_string(),
+            artist: artist.to_string(),
+            album: album.to_string(),
+            codec: "FLAC".to_string(),
+            duration_ms: 180_000,
+            is_cached: true,
+            ..Default::default()
+        };
+        let album_tracks = vec![
+            make_track("T1", "Track 1", "Daft Punk", "Discovery"),
+            make_track("T2", "Track 2", "Daft Punk", "Discovery"),
+            make_track("T3", "Track 3", "Daft Punk", "Discovery"),
+            make_track("T4", "Track 4", "Daft Punk", "Discovery"),
+            make_track("T5", "Track 5", "Daft Punk", "Discovery"),
+        ];
+        let extra_song = make_track("S1", "Bonus Song", "Justice", "Cross");
+
+        let mut dir_map = std::collections::HashMap::new();
+        dir_map.insert(
+            "/mnt/SDCARD".to_string(),
+            vec![FsEntry {
+                name: "SynthFolder".to_string(),
+                path: "/mnt/SDCARD/SynthFolder".to_string(),
+                kind: FsEntryKind::Dir,
+                size_bytes: 0,
+                icon_tag: "DIR".to_string(),
+                right_hint: None,
+            }],
+        );
+        dir_map.insert(
+            "/mnt/SDCARD/SynthFolder".to_string(),
+            vec![
+                FsEntry {
+                    name: "F1.flac".to_string(),
+                    path: "/mnt/SDCARD/SynthFolder/F1.flac".to_string(),
+                    kind: FsEntryKind::Audio,
+                    size_bytes: 1024,
+                    icon_tag: "FLAC".to_string(),
+                    right_hint: None,
+                },
+                FsEntry {
+                    name: "F2.flac".to_string(),
+                    path: "/mnt/SDCARD/SynthFolder/F2.flac".to_string(),
+                    kind: FsEntryKind::Audio,
+                    size_bytes: 1024,
+                    icon_tag: "FLAC".to_string(),
+                    right_hint: None,
+                },
+                FsEntry {
+                    name: "F3.flac".to_string(),
+                    path: "/mnt/SDCARD/SynthFolder/F3.flac".to_string(),
+                    kind: FsEntryKind::Audio,
+                    size_bytes: 1024,
+                    icon_tag: "FLAC".to_string(),
+                    right_hint: None,
+                },
+                FsEntry {
+                    name: "bank.gsflib".to_string(),
+                    path: "/mnt/SDCARD/SynthFolder/bank.gsflib".to_string(),
+                    kind: FsEntryKind::CompanionBank,
+                    size_bytes: 2048,
+                    icon_tag: "GSFLIB".to_string(),
+                    right_hint: None,
+                },
+            ],
+        );
+
+        let mut all_songs = album_tracks.clone();
+        all_songs.push(extra_song);
+
+        let mut host = MockNativeHost {
+            brick: true,
+            albums: vec!["Discovery".to_string()],
+            songs: all_songs,
+            dir_map,
+            ..Default::default()
+        };
+        let mut app = UIPodApp::from_host(&mut host);
+
+        // 0. Before playback starts, `Playlists` pins `Queue` at index 0 with count `0`
+        let pl_empty = app.playlists_items_summary(&mut host);
+        assert_eq!(pl_empty[0], ("Queue".to_string(), "0".to_string()));
+        let (_, empty_legend, empty_rows) = app.queue_view_summary(0);
+        assert_eq!(empty_legend, "");
+        assert_eq!(empty_rows, vec![("Queue is empty".to_string(), String::new())]);
+
+        // 1. Start playback on Album (`5` tracks) at Track 2 (`sel = 1`)
+        app.push_screen(
+            Screen::AlbumSongs {
+                album: "Discovery".to_string(),
+                sel: 1,
+            },
+            &mut host,
+            None,
+        );
+        tap(&mut app, &mut host, btn::A);
+        assert!(matches!(app.stack.last(), Some(Screen::NowPlaying)));
+        assert_eq!(app.queue.len(), 5);
+        assert_eq!(app.queue.current_index(), 1);
+        assert_eq!(
+            app.queue.context().display_label(Lang::En).as_deref(),
+            Some("Discovery")
+        );
+
+        // 2. Navigate to `Files` (`/mnt/SDCARD`), `Hold A` on `SynthFolder` (3 audio files + 1 `.gsflib`),
+        //    select `Play Next` (row 2: `[Play, Shuffle, Play Next, Add to Queue, ...]`)!
+        app.push_screen(
+            Screen::Browse {
+                path: "/mnt/SDCARD".to_string(),
+                sel: 0,
+            },
+            &mut host,
+            None,
+        );
+        app.button_long_press(btn::A, &mut host, None);
+        assert!(matches!(
+            app.stack.last(),
+            Some(Screen::BrowseContextMenu { .. })
+        ));
+        tap(&mut app, &mut host, btn::DOWN);
+        tap(&mut app, &mut host, btn::DOWN); // row 2 = Play Next
+        tap(&mut app, &mut host, btn::A);
+        assert_eq!(
+            host.synced_queues.last().map(|s| s.3),
+            Some(true),
+            "Play Next must signal invalidate_lookahead = true"
+        );
+
+        // 3. Navigate to `AllSongs`, focus `S1` (index 5), `Hold A` -> `Add to Queue`
+        //    (row 2: `[Play, Play Next, Add to Queue, ...]`)
+        app.push_screen(Screen::AllSongs { sel: 5 }, &mut host, None);
+        app.button_long_press(btn::A, &mut host, None);
+        tap(&mut app, &mut host, btn::DOWN);
+        tap(&mut app, &mut host, btn::DOWN); // row 2 = Add to Queue
+        tap(&mut app, &mut host, btn::A);
+
+        // Exact queue check (Spec 4.1): `[T1, T2 (active), F1, F2, F3, T3, T4, T5, S1]`!
+        let uris: Vec<&str> = app.queue.entries().iter().map(|e| e.uri.as_str()).collect();
+        assert_eq!(
+            uris,
+            vec![
+                "/Music/T1.flac",
+                "/Music/T2.flac",
+                "/mnt/SDCARD/SynthFolder/F1.flac",
+                "/mnt/SDCARD/SynthFolder/F2.flac",
+                "/mnt/SDCARD/SynthFolder/F3.flac",
+                "/Music/T3.flac",
+                "/Music/T4.flac",
+                "/Music/T5.flac",
+                "/Music/S1.flac",
+            ]
+        );
+        assert_eq!(app.queue.current_index(), 1);
+        assert_eq!(app.queue.context(), &QueueContext::Custom);
+
+        // 4. `Now Playing` `Hold A` opens multi-action context menu led by `Queue (9)` (NO `PlayPause`!)
+        app.jump_to_screen("now_playing", &mut host, None, None);
+        app.button_long_press(btn::A, &mut host, None);
+        assert!(matches!(
+            app.stack.last(),
+            Some(Screen::NowPlayingContext { sel: 0 })
+        ));
+        let np_actions = app.now_playing_context_actions(&mut host);
+        assert_eq!(np_actions[0], NpCtxAction::Queue);
+        assert_eq!(np_actions[1], NpCtxAction::AddToPlaylist);
+        let np_items = app.now_playing_context_items_summary(&mut host);
+        assert_eq!(np_items[0].0, "Queue (9)");
+        assert_eq!(np_items[1].0, "Add to Playlist");
+        assert!(!np_items.iter().any(|(lbl, _)| lbl == "Pause" || lbl == "Resume"));
+
+        // `Playlists` top row shows `Queue` (`9`) followed directly by `+ Add Playlist`
+        let pl_populated = app.playlists_items_summary(&mut host);
+        assert_eq!(pl_populated[0], ("Queue".to_string(), "9".to_string()));
+        assert_eq!(pl_populated[1].0, "+ Add Playlist");
+
+        // Press `A` on `Queue (9)` -> opens `Screen::Queue` pre-positioned on `current_index == 1`!
+        tap(&mut app, &mut host, btn::A);
+        assert!(matches!(app.stack.last(), Some(Screen::Queue { sel: 1 })));
+        let (q_title, q_legend, q_rows) = app.queue_view_summary(1);
+        assert_eq!(q_title, "Queue · Custom");
+        assert_eq!(q_legend, "2 / 9");
+        assert!(q_rows[1].0.starts_with("» Track 2"));
+
+        // 5. Queue editing inside `Screen::Queue` (Spec 4.3):
+        // - `Play Next` is hidden on `idx == current_index (1)` and `idx == current_index + 1 (2)`
+        assert!(!app.queue_context_actions(1).contains(&QueueCtxAction::PlayNext));
+        assert!(!app.queue_context_actions(2).contains(&QueueCtxAction::PlayNext));
+        assert!(app.queue_context_actions(0).contains(&QueueCtxAction::PlayNext));
+        assert!(app.queue_context_actions(8).contains(&QueueCtxAction::PlayNext));
+
+        // - Move `T1` (`idx = 0 < current_index = 1`) via `Play Next`:
+        //   `current_index` adjusts to `0` (`T2` stays active!) and `T1` lands at `1`!
+        tap(&mut app, &mut host, btn::UP); // sel = 0 (`T1`)
+        app.button_long_press(btn::A, &mut host, None);
+        tap(&mut app, &mut host, btn::DOWN); // row 1 = `Play Next`
+        tap(&mut app, &mut host, btn::A);
+        assert_eq!(app.queue.current_index(), 0);
+        assert_eq!(app.queue.entries()[0].uri, "/Music/T2.flac");
+        assert_eq!(app.queue.entries()[1].uri, "/Music/T1.flac");
+
+        // - Tap `A` on row `3` (`F2`) -> jumps immediately to `3` without clearing rest of queue!
+        if let Some(Screen::Queue { sel }) = app.stack.last_mut() {
+            *sel = 3;
+        }
+        tap(&mut app, &mut host, btn::A);
+        assert_eq!(app.queue.current_index(), 3);
+        assert_eq!(app.queue.len(), 9);
+
+        // - Remove before `current_index` (`idx = 0`) -> `current_index` decrements `3 -> 2`
+        if let Some(Screen::Queue { sel }) = app.stack.last_mut() {
+            *sel = 0;
+        }
+        app.button_long_press(btn::A, &mut host, None);
+        // actions for idx=0 (current=3): `[PlayNow, PlayNext, RemoveFromQueue, ...]` -> row 2
+        tap(&mut app, &mut host, btn::DOWN);
+        tap(&mut app, &mut host, btn::DOWN);
+        tap(&mut app, &mut host, btn::A);
+        assert_eq!(app.queue.len(), 8);
+        assert_eq!(app.queue.current_index(), 2);
+        assert_eq!(
+            app.queue.entries()[2].uri,
+            "/mnt/SDCARD/SynthFolder/F2.flac"
+        );
+
+        // - Remove AT `current_index` (`idx = 2`) -> advances cleanly to next track (`F3` now at `2`)!
+        if let Some(Screen::Queue { sel }) = app.stack.last_mut() {
+            *sel = 2;
+        }
+        app.button_long_press(btn::A, &mut host, None);
+        // actions for idx=2 == current_index: `[PlayNow, RemoveFromQueue, ...]` (PlayNext hidden -> row 1!)
+        tap(&mut app, &mut host, btn::DOWN);
+        tap(&mut app, &mut host, btn::A);
+        assert_eq!(app.queue.len(), 7);
+        assert_eq!(app.queue.current_index(), 2);
+        assert_eq!(
+            app.queue.entries()[2].uri,
+            "/mnt/SDCARD/SynthFolder/F3.flac"
+        );
+
+        // - Remove AFTER `current_index` (`idx = 3` = `T3`) -> `current_index` stays `2`
+        if let Some(Screen::Queue { sel }) = app.stack.last_mut() {
+            *sel = 3;
+        }
+        app.button_long_press(btn::A, &mut host, None);
+        // idx = 3 == current_index + 1 -> PlayNext hidden -> row 1 = RemoveFromQueue
+        tap(&mut app, &mut host, btn::DOWN);
+        tap(&mut app, &mut host, btn::A);
+        assert_eq!(app.queue.len(), 6);
+        assert_eq!(app.queue.current_index(), 2);
+
+        // - `Clear Upcoming` -> truncates `current_index + 1 ..`, leaving `[T1, F1, F3]` (`len = 3`)!
+        if let Some(Screen::Queue { sel }) = app.stack.last_mut() {
+            *sel = 2;
+        }
+        app.button_long_press(btn::A, &mut host, None);
+        // `[PlayNow, RemoveFromQueue, ClearUpcoming, ClearQueue, SaveAsPlaylist]` -> row 2
+        tap(&mut app, &mut host, btn::DOWN);
+        tap(&mut app, &mut host, btn::DOWN);
+        tap(&mut app, &mut host, btn::A);
+        assert_eq!(app.queue.len(), 3);
+        assert_eq!(app.queue.current_index(), 2);
+
+        // - `Save as Playlist...` -> opens Virtual Keyboard -> saves `<name>.m3u8` with all 3 queue tracks!
+        app.button_long_press(btn::A, &mut host, None);
+        // row 4 = SaveAsPlaylist
+        for _ in 0..4 {
+            tap(&mut app, &mut host, btn::DOWN);
+        }
+        tap(&mut app, &mut host, btn::A);
+        assert!(matches!(
+            app.stack.last(),
+            Some(Screen::Keyboard {
+                target: KbdTarget::SaveQueueAsPlaylist,
+                ..
+            })
+        ));
+        if let Some(Screen::Keyboard { text, row, col, .. }) = app.stack.last_mut() {
+            *text = "Roadtrip".to_string();
+            *row = 4;
+            *col = 5; // enter
+        }
+        tap(&mut app, &mut host, btn::A);
+        assert_eq!(host.created_playlists, vec!["Roadtrip".to_string()]);
+        assert_eq!(
+            host.playlist_items
+                .get("Roadtrip")
+                .unwrap()
+                .iter()
+                .map(|t| t.uri.as_str())
+                .collect::<Vec<_>>(),
+            vec![
+                "/Music/T1.flac",
+                "/mnt/SDCARD/SynthFolder/F1.flac",
+                "/mnt/SDCARD/SynthFolder/F3.flac",
+            ]
+        );
+    }
+
+    #[test]
+    fn now_playing_context_menu_pcm_vs_nsf_mid_and_effects_navigation() {
+        let mut host = MockNativeHost::default();
+        let mut app = UIPodApp::from_host(&mut host);
+
+        let pcm_tracks = vec![
+            TrackItem {
+                id: "1".into(),
+                uri: "/Music/Track1.flac".into(),
+                title: "Track 1".into(),
+                codec: "FLAC".into(),
+                duration_ms: 180_000,
+                ..Default::default()
+            },
+            TrackItem {
+                id: "2".into(),
+                uri: "/Music/Track2.mp3".into(),
+                title: "Track 2".into(),
+                codec: "MP3".into(),
+                duration_ms: 200_000,
+                ..Default::default()
+            },
+            TrackItem {
+                id: "3".into(),
+                uri: "/Music/Track3.wav".into(),
+                title: "Track 3".into(),
+                codec: "WAV".into(),
+                duration_ms: 150_000,
+                ..Default::default()
+            },
+        ];
+
+        // 1. Standard PCM (.flac / .mp3 / .wav) -> exact 6 items
+        for start_idx in 0..pcm_tracks.len() {
+            app.start_playback_from_source(&pcm_tracks, start_idx, 0, false, None, &mut host);
+            app.jump_to_screen("now_playing", &mut host, None, None);
+            app.button_long_press(btn::A, &mut host, None);
+            let labels: Vec<String> = app
+                .now_playing_context_items_summary(&mut host)
+                .into_iter()
+                .map(|(l, _)| l)
+                .collect();
+            assert_eq!(
+                labels,
+                vec![
+                    "Queue (3)",
+                    "Add to Playlist",
+                    "Effects",
+                    "Shuffle",
+                    "Repeat",
+                    "Sleep Timer",
+                ]
+            );
+        }
+
+        // Verify `Repeat` inline cycle: Off -> All -> One -> Off (never "Shuffle"!)
+        assert_eq!(app.now_playing_context_items_summary(&mut host)[4].1, "Off");
+        if let Some(Screen::NowPlayingContext { sel }) = app.stack.last_mut() {
+            *sel = 4;
+        }
+        tap(&mut app, &mut host, btn::RIGHT);
+        assert_eq!(app.now_playing_context_items_summary(&mut host)[4].1, "All");
+        tap(&mut app, &mut host, btn::RIGHT);
+        assert_eq!(app.now_playing_context_items_summary(&mut host)[4].1, "One");
+        tap(&mut app, &mut host, btn::RIGHT);
+        assert_eq!(app.now_playing_context_items_summary(&mut host)[4].1, "Off");
+
+        // Verify `Effects` pushes `EffectsMenu` directly and `B` returns cleanly to `NowPlaying`
+        if let Some(Screen::NowPlayingContext { sel }) = app.stack.last_mut() {
+            *sel = 2;
+        }
+        tap(&mut app, &mut host, btn::A);
+        assert!(matches!(app.stack.last(), Some(Screen::EffectsMenu { sel: 0 })));
+        tap(&mut app, &mut host, btn::B);
+        assert!(matches!(app.stack.last(), Some(Screen::NowPlaying)));
+
+        // 2. Switch to `.nsf` track -> conditional `APU Channels` & `Endless Loop` appear
+        let nsf_track = TrackItem {
+            id: "nsf1".into(),
+            uri: "/Music/MegaMan2.nsf#0".into(),
+            title: "Dr. Wily Stage 1".into(),
+            codec: "NSF".into(),
+            is_nsf: true,
+            nsf_chip_flags: 0,
+            duration_ms: 120_000,
+            ..Default::default()
+        };
+        host.nsf_chip = Some(ChipFlags(0));
+        app.start_playback_from_source(&[nsf_track], 0, 0, false, None, &mut host);
+        let nsf_labels: Vec<String> = app
+            .now_playing_context_items_summary(&mut host)
+            .into_iter()
+            .map(|(l, _)| l)
+            .collect();
+        assert_eq!(
+            nsf_labels,
+            vec![
+                "Queue (1)",
+                "Add to Playlist",
+                "APU Channels",
+                "Endless Loop",
+                "Effects",
+                "Shuffle",
+                "Repeat",
+                "Sleep Timer",
+            ]
+        );
+
+        // 3. Switch to `.mid` track -> `APU Channels` disappears and `SoundFont` appears
+        host.nsf_chip = None;
+        let mid_track = TrackItem {
+            id: "mid1".into(),
+            uri: "/Music/Doom_E1M1.mid".into(),
+            title: "At Doom's Gate".into(),
+            codec: "MIDI".into(),
+            duration_ms: 105_000,
+            ..Default::default()
+        };
+        app.start_playback_from_source(&[mid_track], 0, 0, false, None, &mut host);
+        let mid_labels: Vec<String> = app
+            .now_playing_context_items_summary(&mut host)
+            .into_iter()
+            .map(|(l, _)| l)
+            .collect();
+        assert_eq!(
+            mid_labels,
+            vec![
+                "Queue (1)",
+                "Add to Playlist",
+                "SoundFont",
+                "Effects",
+                "Shuffle",
+                "Repeat",
+                "Sleep Timer",
+            ]
+        );
+
+        // 4. Switch back to `.flac` -> format-specific items disappear again
+        app.start_playback_from_source(&pcm_tracks[..1], 0, 0, false, None, &mut host);
+        let back_to_flac: Vec<String> = app
+            .now_playing_context_items_summary(&mut host)
+            .into_iter()
+            .map(|(l, _)| l)
+            .collect();
+        assert_eq!(
+            back_to_flac,
+            vec![
+                "Queue (1)",
+                "Add to Playlist",
+                "Effects",
+                "Shuffle",
+                "Repeat",
+                "Sleep Timer",
+            ]
+        );
+    }
+
+    #[test]
+    fn zero_favourites_in_playlists_and_add_to_playlist_picker() {
+        let mut host = MockNativeHost::default();
+        let _ = host.create_playlist("Night Drive");
+        let app = UIPodApp::from_host(&mut host);
+
+        let pl_rows = app.playlists_items_summary(&mut host);
+        let pl_names: Vec<&str> = pl_rows.iter().map(|(l, _)| l.as_str()).collect();
+        assert_eq!(pl_names, vec!["Queue", "+ Add Playlist", "Night Drive"]);
+        assert!(!pl_names.iter().any(|n| n.to_ascii_lowercase().contains("favourit")));
+
+        let picker_rows = app.add_to_playlist_items_summary(&mut host);
+        let picker_names: Vec<&str> = picker_rows.iter().map(|(l, _)| l.as_str()).collect();
+        assert_eq!(picker_names, vec!["Night Drive", "+ Add Playlist"]);
+        assert!(!picker_names.iter().any(|n| n.to_ascii_lowercase().contains("favourit")));
+    }
+
+    #[test]
+    fn settings_sound_exact_tree_autoeq_browse_presets_and_speed_steps() {
+        let mut host = MockNativeHost::default();
+        let mut app = UIPodApp::from_host(&mut host);
+
+        // 1. Exact 9 items in `Settings -> Sound`
+        let sound_labels: Vec<String> = app
+            .sound_menu_items_summary()
+            .into_iter()
+            .map(|(l, _)| l)
+            .collect();
+        assert_eq!(
+            sound_labels,
+            vec![
+                "Equalizer",
+                "Effects",
+                "Crossfade",
+                "ReplayGain",
+                "SoundFont",
+                "Headphone Warmth",
+                "Direct DAC",
+                "Balance",
+                "Menu Click",
+            ]
+        );
+
+        // 2. Exact 5 items in `Equalizer`
+        let eq_labels: Vec<String> = app
+            .equalizer_menu_items_summary()
+            .into_iter()
+            .map(|(l, _)| l)
+            .collect();
+        assert_eq!(
+            eq_labels,
+            vec![
+                "Enable EQ",
+                "Graphic Equalizer",
+                "AutoEQ",
+                "Browse Presets",
+                "Reset EQ",
+            ]
+        );
+
+        // 3. `AutoEQ`: Row 0 is exact `"Search"`, rows 1.. are real AutoEQ DB entries (no fake "Bundled" / "Studio Warm")
+        let autoeq_all = app.autoeq_items_summary("", &mut host);
+        assert!(autoeq_all.len() > 1000, "expected real AutoEQ database entries");
+        assert_eq!(autoeq_all[0].0, "Search");
+        assert!(!autoeq_all.iter().any(|(l, r)| l == "Studio Warm" || r == "Bundled"));
+
+        // Search for "HD 650" -> select row 1 -> saves to `eqs` (`Browse Presets`) & enables EQ
+        app.push_screen(
+            Screen::EqualizerMenu { sel: 2 },
+            &mut host,
+            None,
+        );
+        tap(&mut app, &mut host, btn::A); // opens AutoEqList
+        assert!(matches!(app.stack.last(), Some(Screen::AutoEqList { .. })));
+        if let Some(Screen::AutoEqList { query, sel }) = app.stack.last_mut() {
+            *query = "Sennheiser HD 650".to_string();
+            *sel = 1;
+        }
+        tap(&mut app, &mut host, btn::A);
+        assert!(app.settings.dsp.eq_enabled);
+        assert_eq!(app.settings.autoeq_profile, "Sennheiser HD 650");
+        assert_eq!(
+            app.eq_presets_items_summary(&mut host),
+            vec!["Sennheiser HD 650".to_string()]
+        );
+
+        // `Reset EQ` (row 4 of Equalizer) resets preamp + all 10 bands to 0.0 dB
+        if let Some(Screen::EqualizerMenu { sel }) = app.stack.last_mut() {
+            *sel = 4;
+        }
+        tap(&mut app, &mut host, btn::A);
+        assert_eq!(app.settings.dsp.eq_preamp_tenths_db, 0);
+        assert_eq!(app.settings.dsp.eq_bands_tenths_db, [0; 10]);
+
+        // 4. Exact 7 items in `Effects` with classic multiplier & fraction `Speed` (`1.0x` .. `1/16x`)
+        let fx_rows = app.effects_menu_items_summary();
+        let fx_labels: Vec<&str> = fx_rows.iter().map(|(l, _)| l.as_str()).collect();
+        assert_eq!(
+            fx_labels,
+            vec![
+                "Enable",
+                "Speed",
+                "Tape Mode",
+                "Reverb",
+                "Delay",
+                "Chorus",
+                "Flanger",
+            ]
+        );
+        assert_eq!(fx_rows[1].1, "1.0x");
+
+        app.push_screen(Screen::EffectsMenu { sel: 1 }, &mut host, None);
+        // Step LEFT down through `0.5x` all the way to `1/16x`
+        let mut seen_speeds = vec![app.effects_menu_items_summary()[1].1.clone()];
+        for _ in 0..10 {
+            tap(&mut app, &mut host, btn::LEFT);
+            seen_speeds.push(app.effects_menu_items_summary()[1].1.clone());
+        }
+        assert_eq!(
+            seen_speeds,
+            vec![
+                "1.0x", "0.85x", "0.75x", "0.65x", "0.5x", "1/3x", "1/4x", "1/6x", "1/8x",
+                "1/12x", "1/16x"
+            ]
+        );
+        assert_eq!(app.settings.dsp.speed_permille, 62);
     }
 }

@@ -31,7 +31,9 @@ use std::time::Duration;
 
 #[cfg(all(not(test), any(target_os = "linux", target_os = "android")))]
 fn install_uipod_panic_hook() {
-    std::panic::set_hook(Box::new(|info| {
+    let main_tid = std::thread::current().id();
+    std::panic::set_hook(Box::new(move |info| {
+        let is_main = std::thread::current().id() == main_tid;
         let msg = if let Some(s) = info.payload().downcast_ref::<&str>() {
             *s
         } else if let Some(s) = info.payload().downcast_ref::<String>() {
@@ -40,15 +42,42 @@ fn install_uipod_panic_hook() {
             "unknown panic payload"
         };
         if let Some(loc) = info.location() {
-            eprintln!(
-                "uipod panic at {}:{}:{}: {}",
+            let formatted = format!(
+                "[PANIC] {}:{}:{}: {}",
                 loc.file(),
                 loc.line(),
                 loc.column(),
                 msg
             );
+            uipod_host_sdl::daemon::boot_log(&formatted);
+            eprintln!("{formatted}");
         } else {
-            eprintln!("uipod panic: {}", msg);
+            let formatted = format!("[PANIC] {msg}");
+            uipod_host_sdl::daemon::boot_log(&formatted);
+            eprintln!("{formatted}");
+        }
+
+        // If the main UI/daemon thread itself panics, unlink `/tmp/uipod.sock` + `/tmp/uipod.pid`
+        // and terminate via `_exit(1)` immediately so NextUI regains control instead of wedging!
+        if is_main {
+            #[cfg(all(unix, not(target_os = "android")))]
+            unsafe {
+                use uipod_host_sdl::daemon::posix_ipc::{
+                    _exit, resolve_env_path_raw, unlink_daemon_files_raw, DEFAULT_PID_PATH,
+                    DEFAULT_SOCK_PATH, SUN_PATH_CAP,
+                };
+                let mut sock_p = [0u8; SUN_PATH_CAP];
+                let mut pid_p = [0u8; SUN_PATH_CAP];
+                resolve_env_path_raw(b"UIPOD_SOCK_PATH\0", DEFAULT_SOCK_PATH, &mut sock_p);
+                resolve_env_path_raw(b"UIPOD_PID_PATH\0", DEFAULT_PID_PATH, &mut pid_p);
+                unlink_daemon_files_raw(&sock_p, &pid_p);
+                unlink_daemon_files_raw(DEFAULT_SOCK_PATH, DEFAULT_PID_PATH);
+                _exit(1);
+            }
+            #[cfg(target_os = "android")]
+            {
+                std::process::abort();
+            }
         }
     }));
 }
@@ -94,6 +123,7 @@ static DJ_MIXER: Mutex<Option<DualDeckMixer>> = Mutex::new(None);
 static DJ_CFG_MODE: AtomicU8 = AtomicU8::new(0);
 static DJ_CFG_KEEP_GAPLESS: AtomicU8 = AtomicU8::new(1);
 static DJ_ACTIVE_PHASE: AtomicU8 = AtomicU8::new(0);
+static DJ_HAS_PLAYHEAD: AtomicBool = AtomicBool::new(false);
 
 // Lock-free 60 FPS DJ Playhead + Telemetry SeqLock for Now Playing UI
 static DJ_TEL_SEQ: AtomicU32 = AtomicU32::new(0);
@@ -176,12 +206,6 @@ fn publish_dj_playhead(ph: UipodRsDjPlayhead) {
 fn publish_dj_telemetry(tel: DjTelemetry) {
     let mut ph = read_dj_playhead();
     ph.telemetry = tel;
-    if tel.active == 0 {
-        ph = UipodRsDjPlayhead {
-            telemetry: tel,
-            ..Default::default()
-        };
-    }
     publish_dj_playhead(ph);
 }
 
@@ -236,6 +260,7 @@ fn with_mixer<R>(f: impl FnOnce(&mut DualDeckMixer) -> R, default_val: R) -> R {
         let mixer = guard.get_or_insert_with(|| DualDeckMixer::new(44_100));
         let out = f(mixer);
         DJ_ACTIVE_PHASE.store(mixer.phase() as u8, Ordering::Release);
+        DJ_HAS_PLAYHEAD.store(mixer.has_playhead_history(), Ordering::Release);
         out
     } else {
         default_val
@@ -279,8 +304,24 @@ pub extern "C" fn uipod_rs_dj_get_phase() -> i32 {
 #[no_mangle]
 pub extern "C" fn uipod_rs_dj_reset() {
     uipod_codecs::set_nsf_tempo_ratio(1.0);
-    publish_dj_telemetry(DjTelemetry::default());
+    DJ_HAS_PLAYHEAD.store(false, Ordering::Release);
+    publish_dj_playhead(UipodRsDjPlayhead::default());
     with_mixer(|m| m.reset(), ());
+}
+
+#[no_mangle]
+pub extern "C" fn uipod_rs_dj_on_seek(target_ms: u32, deck_a_duration_ms: u32) {
+    uipod_codecs::set_nsf_tempo_ratio(1.0);
+    DJ_HAS_PLAYHEAD.store(false, Ordering::Release);
+    let rem_ms = deck_a_duration_ms.saturating_sub(target_ms);
+    publish_dj_playhead(UipodRsDjPlayhead {
+        audible_elapsed_ms: target_ms,
+        audible_remaining_ms: rem_ms,
+        deck_a_elapsed_ms: target_ms,
+        deck_a_remaining_ms: rem_ms,
+        ..Default::default()
+    });
+    with_mixer(|m| m.on_seek(target_ms, deck_a_duration_ms), ());
 }
 
 #[no_mangle]
@@ -296,10 +337,20 @@ pub extern "C" fn uipod_rs_dj_set_track_timing(
     deck_a_duration_ms: u32,
     deck_b_duration_ms: u32,
 ) {
-    with_mixer(
-        |m| m.set_track_timing(deck_a_start_ms, deck_a_duration_ms, deck_b_duration_ms),
-        (),
+    let seeded = with_mixer(
+        |m| {
+            m.set_track_timing(deck_a_start_ms, deck_a_duration_ms, deck_b_duration_ms);
+            if m.phase() == MixerPhase::CapturingDeckA && m.total_emitted_frames() == 0 {
+                Some(UipodRsDjPlayhead::from(m.playhead_at_delay_frames(0)))
+            } else {
+                None
+            }
+        },
+        None,
     );
+    if let Some(ph) = seeded {
+        publish_dj_playhead(ph);
+    }
 }
 
 #[no_mangle]
@@ -486,28 +537,28 @@ pub unsafe extern "C" fn uipod_rs_dj_get_playhead_synced(
     if out_ph.is_null() {
         return 0;
     }
-    let phase = DJ_ACTIVE_PHASE.load(Ordering::Acquire);
-    let ph = if let Ok(guard) = DJ_MIXER.try_lock() {
+    let has_history = DJ_HAS_PLAYHEAD.load(Ordering::Acquire);
+    let (valid, ph) = if let Ok(guard) = DJ_MIXER.try_lock() {
         if let Some(m) = guard.as_ref() {
-            if m.phase() == MixerPhase::Idle {
-                UipodRsDjPlayhead::default()
+            if !m.has_playhead_history() {
+                (false, UipodRsDjPlayhead::default())
             } else {
                 let synced = UipodRsDjPlayhead::from(m.playhead_at_delay_frames(downstream_frames));
                 publish_dj_playhead(synced);
-                synced
+                (true, synced)
             }
         } else {
-            UipodRsDjPlayhead::default()
+            (false, UipodRsDjPlayhead::default())
         }
-    } else if phase != 0 {
-        read_dj_playhead()
+    } else if has_history {
+        (true, read_dj_playhead())
     } else {
-        UipodRsDjPlayhead::default()
+        (false, UipodRsDjPlayhead::default())
     };
     unsafe {
         *out_ph = ph;
     }
-    i32::from(phase != 0 && (ph.audible_elapsed_ms > 0 || ph.audible_remaining_ms > 0 || ph.telemetry.active != 0))
+    i32::from(valid)
 }
 
 #[no_mangle]
@@ -932,7 +983,7 @@ fn manual_dj_worker() -> &'static DeckRefillWorker {
 
 fn ensure_manual_dj_initialized(sr: u32) -> &'static ManualDjSharedControls {
     MANUAL_DJ_CTRLS.get_or_init(|| {
-        let mut guard = MANUAL_DJ_CORE.lock().unwrap();
+        let mut guard = MANUAL_DJ_CORE.lock().unwrap_or_else(|e| e.into_inner());
         let core = guard.get_or_insert_with(|| ManualDjCore::new(sr));
         ManualDjSharedControls {
             decks: [Arc::clone(&core.controls[0]), Arc::clone(&core.controls[1])],

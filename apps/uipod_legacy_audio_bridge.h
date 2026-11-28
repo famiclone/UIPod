@@ -166,7 +166,7 @@ struct user_settings {
     int  crossfade_fade_in_duration;
     int  crossfade_fade_out_duration;
     int  crossfade_fade_out_mixmode;
-    int  dj_crossfade_mode;     /* 0=Off, 1=Vinyl, 2=MasterTempo */
+    int  dj_crossfade_mode;     /* 0=Off, 1=Classic, 2=DjVinyl, 3=DjMasterTempo */
     int  dj_transition_len;     /* 0=Short, 1=Normal, 2=Club */
     int  dj_max_stretch;        /* 0=3%, 1=6%, 2=10%, 3=Wide */
     bool dj_keep_album_gapless;
@@ -297,6 +297,14 @@ struct uipod_legacy_track_status {
     uint32_t sample_rate_hz;
     uint32_t bitrate_kbps;
     int32_t  codec_id;
+    uint32_t seek_gen;
+    uint8_t  dj_active;
+    uint8_t  dj_mix_kind;
+    uint8_t  dj_bass_swap_flash;
+    uint8_t  _pad_dj;
+    float    dj_progress;
+    float    dj_bpm_a;
+    float    dj_bpm_b;
     char     path[512];
     char     title[256];
     char     artist[256];
@@ -329,9 +337,11 @@ void uipod_legacy_audio_stop(void);
 void uipod_legacy_audio_next(void);
 void uipod_legacy_audio_prev(void);
 void uipod_legacy_audio_seek_ms(uint32_t target_ms);
+void uipod_legacy_audio_invalidate_lookahead(void);
 void uipod_legacy_audio_set_ff_rewind_motor(bool active);
 void uipod_legacy_audio_set_ff_rewind_dir(int dir); /* +1=FF, -1=RW, 0=normal */
 void uipod_legacy_audio_trigger_click(void);
+bool uipod_legacy_audio_is_manual_skip(void);
 
 /* Query `audio_status()` bitflags (`AUDIO_STATUS_PLAY=1`, `AUDIO_STATUS_PAUSE=2`). */
 uint32_t uipod_legacy_audio_status(void);

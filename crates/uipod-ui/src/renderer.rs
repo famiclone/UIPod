@@ -1008,10 +1008,10 @@ impl UiEngine {
         mono: bool,
         theme: ThemeColors,
     ) -> Option<ImageId> {
-        if rgb24.len() < 256 * 256 * 3 {
+        if rgb24.len() != crate::image_decode::ALBUM_ART_BYTES {
             return None;
         }
-        let hash = fnv1a_art_hash(&rgb24[..256 * 256 * 3], mono, theme);
+        let hash = fnv1a_art_hash(rgb24, mono, theme);
         if self.art_hash == Some(hash) {
             if let Some(id) = self.art_image {
                 return Some(id);

@@ -111,21 +111,31 @@ impl FileIconKind {
         match upper.as_str() {
             "DIR" | "FOLDER" => Self::Folder,
             "ADD" | "ADD_DIR" | "ADD_FOLDER" | "PLUS" => Self::AddFolder,
-            "MP3" | "FLAC" | "WAV" | "AAC" | "M4A" | "M4B" | "OGG" | "OGA" | "OPUS" | "ALAC"
-            | "AIFF" | "AIF" | "WMA" | "APE" | "WV" | "MPC" | "DSF" | "DFF" | "SPX" | "M3U"
-            | "M3U8" | "PLS" | "NSF" | "NSFE" | "GSF" | "MINIGSF" | "MID" | "MIDI" | "KAR"
-            | "RMI" | "SF2" => {
+            "MP1" | "MP2" | "MP3" | "MPA" | "MPGA" | "FLAC" | "WAV" | "WAVE" | "W64" | "AAC"
+            | "M4A" | "M4B" | "MP4A" | "OGG" | "OGA" | "OPUS" | "ALAC" | "AIFF" | "AIF" | "AU"
+            | "SND" | "WMA" | "ASF" | "APE" | "MAC" | "WV" | "MPC" | "TTA" | "SHN" | "AC3"
+            | "A52" | "ADX" | "DSF" | "DFF" | "SPX" | "RM" | "RA" | "OMA" | "AA3" | "AT3"
+            | "MMF" | "VOX" | "M3U" | "M3U8" | "PLS" | "NSF" | "NSFE" | "GSF" | "MINIGSF"
+            | "SPC" | "VGM" | "VGZ" | "GBS" | "HES" | "KSS" | "SGC" | "AY" | "VTX" | "SID"
+            | "SAP" | "CMC" | "CM3" | "CMR" | "CMS" | "DMC" | "DLT" | "MPT" | "MPD" | "RMT"
+            | "TMC" | "TM8" | "TM2" | "MOD" | "S3M" | "XM" | "IT" | "MID" | "MIDI" | "KAR"
+            | "RMI" | "SF2" | "SF3" => {
                 let short = match upper.as_str() {
                     "M3U8" => "M3U",
                     "AIFF" => "AIF",
+                    "WAVE" => "WAV",
+                    "MPGA" => "MPA",
+                    "MP4A" => "M4A",
                     "NSFE" => "NSF",
                     "MINIGSF" => "GSF",
                     "MIDI" => "MID",
+                    "SF3" => "SF2",
                     other => other,
                 };
                 Self::Audio(short.to_string())
             }
-            "MP4" | "M4V" | "MKV" | "AVI" | "MOV" | "WEBM" | "MPG" | "MPEG" | "TS" => {
+            "MP4" | "M4V" | "MKV" | "AVI" | "MOV" | "WEBM" | "MPG" | "MPEG" | "TS" | "WMV"
+            | "RMVB" => {
                 let short = match upper.as_str() {
                     "MPEG" => "MPG",
                     "WEBM" => "WEB",
@@ -133,12 +143,15 @@ impl FileIconKind {
                 };
                 Self::Video(short.to_string())
             }
-            "TXT" | "LRC" | "CFG" | "LOG" | "MD" | "MARKDOWN" | "JSON" | "INI" | "CUE" | "XML"
-            | "NFO" | "EPUB" | "FB2" | "MOBI" | "PRC" | "AZW" | "UIPOD" => {
+            "TXT" | "LRC" | "CFG" | "LOG" | "MD" | "MARKDOWN" | "JSON" | "TOML" | "INI" | "CUE"
+            | "SRT" | "XML" | "NFO" | "EPUB" | "FB2" | "MOBI" | "PRC" | "AZW" | "UIPOD"
+            | "GSFLIB" => {
                 let short = match upper.as_str() {
                     "JSON" => "JSN",
+                    "TOML" => "TML",
                     "MARKDOWN" => "MD",
                     "UIPOD" => "PLG",
+                    "GSFLIB" => "LIB",
                     other => other,
                 };
                 Self::Text(short.to_string())

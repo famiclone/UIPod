@@ -989,6 +989,41 @@ static void pull_source_frames(int16_t *out_buf, ssize_t want_frames, unsigned i
         memset(&out_buf[2 * (want_frames - frames_left)], 0,
                (size_t)frames_left * FRAME_BYTES);
 
+    /* Click-free 5 ms music mute/unmute ramp during FF/Rewind scrub hold */
+    {
+        static float s_scrub_gain = 1.0f;
+        bool mute_music = tape_deck_fx_scrub_active();
+        float step = 1.0f / (0.005f * (float)(sr ? sr : 48000U));
+        if (mute_music)
+        {
+            for (ssize_t i = 0; i < want_frames; i++)
+            {
+                if (s_scrub_gain <= 0.0f)
+                {
+                    s_scrub_gain = 0.0f;
+                    memset(&out_buf[2 * i], 0, (size_t)(want_frames - i) * FRAME_BYTES);
+                    break;
+                }
+                s_scrub_gain -= step;
+                if (s_scrub_gain < 0.0f)
+                    s_scrub_gain = 0.0f;
+                out_buf[2 * i]     = (int16_t)((float)out_buf[2 * i] * s_scrub_gain);
+                out_buf[2 * i + 1] = (int16_t)((float)out_buf[2 * i + 1] * s_scrub_gain);
+            }
+        }
+        else if (s_scrub_gain < 1.0f)
+        {
+            for (ssize_t i = 0; i < want_frames && s_scrub_gain < 1.0f; i++)
+            {
+                s_scrub_gain += step;
+                if (s_scrub_gain > 1.0f)
+                    s_scrub_gain = 1.0f;
+                out_buf[2 * i]     = (int16_t)((float)out_buf[2 * i] * s_scrub_gain);
+                out_buf[2 * i + 1] = (int16_t)((float)out_buf[2 * i + 1] * s_scrub_gain);
+            }
+        }
+    }
+
     /* Overlay electro-mechanical FF / Rewind motor sound across the full period
      * even during the 3s mixer silence window right after `audio_pre_ff_rewind`. */
     if (tape_deck_fx_ff_active())
@@ -999,7 +1034,15 @@ static void pull_source_frames(int16_t *out_buf, ssize_t want_frames, unsigned i
             ssize_t chunk = MIN(rem, (ssize_t)TAPE_SCRATCH_FRAMES);
             int16_t *dst = &out_buf[2 * (want_frames - rem)];
             tape_deck_fx_render_ff_period(tape_scratch, (int)chunk, sr);
-            pcm_copy_buffer(dst, tape_scratch, (size_t)chunk * FRAME_BYTES);
+            int16_t motor_scaled[TAPE_SCRATCH_FRAMES * 2];
+            pcm_copy_buffer(motor_scaled, tape_scratch, (size_t)chunk * FRAME_BYTES);
+            for (ssize_t i = 0; i < chunk * 2; i++)
+            {
+                int32_t sum = (int32_t)dst[i] + (int32_t)motor_scaled[i];
+                if (sum > 32767) sum = 32767;
+                else if (sum < -32768) sum = -32768;
+                dst[i] = (int16_t)sum;
+            }
             rem -= chunk;
         }
     }

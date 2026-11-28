@@ -19,7 +19,20 @@ use uipod_nsf::{ChipFlags, SubtrackUri};
 use uipod_ui::{HeaderState, PlayMode, ThemeColors, UiEngine};
 
 use crate::library::{built_in_demo_tracks, decode_cover_256, Track};
-use crate::plugins::{ActivePlugin, AudioSnapshot, PluginAction, PluginId};
+use crate::plugins::{ActivePlugin, AudioSnapshot, PluginAction, PluginId, WasmQuizTrack};
+
+#[derive(Clone, Debug)]
+struct WasmPreQuizSnapshot {
+    queue: Vec<TrackItem>,
+    queue_idx: usize,
+    queue_context: Option<String>,
+    current_track: usize,
+    pos_ms: u32,
+    dur_ms: u32,
+    was_playing: bool,
+    has_resumable: bool,
+    mutated_by_preview: bool,
+}
 
 const DEFAULT_LIBRARY_ROOTS: [&str; 6] = [
     "/mnt/SDCARD/Media/Music",
@@ -54,7 +67,6 @@ struct UserSoundFont {
 struct MemPlaylist {
     id: String,
     name: String,
-    is_favourites: bool,
     uris: Vec<String>,
 }
 
@@ -80,10 +92,15 @@ pub struct WasmHost {
     pub has_resumable: bool,
     pub pos_ms: u32,
     pub dur_ms: u32,
+    pub seek_gen: u32,
     pub dj_telemetry: uipod_dj::DjTelemetry,
 
     pub outbound_cmds: Vec<String>,
     pub active_plugin: Option<ActivePlugin>,
+    pub active_queue: Vec<TrackItem>,
+    pub active_queue_idx: usize,
+    pub active_queue_context: Option<String>,
+    pre_quiz_snapshot: Option<WasmPreQuizSnapshot>,
 
     pub media_source: MediaSource,
     pub offline_mode: bool,
@@ -93,6 +110,8 @@ pub struct WasmHost {
     playlists: Vec<MemPlaylist>,
     next_playlist_seq: usize,
     eq_presets: Vec<(String, String, [EqBandSetting; 10], i16)>,
+    pub autoeq_curves: HashMap<String, ([EqBandSetting; 10], i16)>,
+    pub active_autoeq_profile: String,
     soundfonts: Vec<UserSoundFont>,
     active_soundfont_path: Option<String>,
     resume_bookmarks: HashMap<String, u32>,
@@ -150,21 +169,13 @@ impl WasmHost {
 
         let playlists = vec![
             MemPlaylist {
-                id: "favourites".to_string(),
-                name: "Favourites".to_string(),
-                is_favourites: true,
-                uris: all_uris.clone(),
-            },
-            MemPlaylist {
                 id: "pl:y2k_mix".to_string(),
                 name: "Y2K System Mix".to_string(),
-                is_favourites: false,
                 uris: all_uris,
             },
             MemPlaylist {
                 id: "pl:liquid".to_string(),
                 name: "Liquid Millennium".to_string(),
-                is_favourites: false,
                 uris: sub_uris,
             },
         ];
@@ -177,9 +188,14 @@ impl WasmHost {
             has_resumable: false,
             pos_ms: 0,
             dur_ms,
+            seek_gen: 0,
             dj_telemetry: uipod_dj::DjTelemetry::default(),
             outbound_cmds: Vec::new(),
             active_plugin: None,
+            active_queue: Vec::new(),
+            active_queue_idx: 0,
+            active_queue_context: None,
+            pre_quiz_snapshot: None,
             media_source: MediaSource::Local,
             offline_mode: false,
             last_browse_dir: None,
@@ -194,6 +210,8 @@ impl WasmHost {
             playlists,
             next_playlist_seq: 1,
             eq_presets: Vec::new(),
+            autoeq_curves: HashMap::new(),
+            active_autoeq_profile: String::new(),
             soundfonts: Vec::new(),
             active_soundfont_path: None,
             resume_bookmarks: HashMap::new(),
@@ -490,6 +508,75 @@ impl WasmHost {
             .filter(|(_, t)| !t.is_sfx)
             .map(|(_, t)| (format!("{} - {}", t.artist, t.title), t.duration_ms))
             .collect()
+    }
+
+    fn wasm_quiz_sources(&self) -> (Vec<WasmQuizTrack>, Vec<WasmQuizTrack>) {
+        let library_pool: Vec<WasmQuizTrack> = self
+            .visible_tracks_iter()
+            .filter(|(_, t)| !t.is_sfx)
+            .map(|(idx, t)| WasmQuizTrack {
+                label: format!("{} - {}", t.artist, t.title),
+                duration_ms: t.duration_ms,
+                host_track_idx: idx,
+            })
+            .collect();
+
+        let queue_pool: Vec<WasmQuizTrack> = self
+            .active_queue
+            .iter()
+            .filter_map(|qt| {
+                let idx = self.resolve_track_index(qt)?;
+                let trk = self.tracks.get(idx)?;
+                if trk.is_sfx {
+                    return None;
+                }
+                let art = if !qt.artist.trim().is_empty() {
+                    qt.artist.as_str()
+                } else {
+                    trk.artist.as_str()
+                };
+                let tit = if !qt.title.trim().is_empty() {
+                    qt.title.as_str()
+                } else {
+                    trk.title.as_str()
+                };
+                let dur = if qt.duration_ms > 0 {
+                    qt.duration_ms
+                } else {
+                    trk.duration_ms
+                };
+                Some(WasmQuizTrack {
+                    label: format!("{art} - {tit}"),
+                    duration_ms: dur,
+                    host_track_idx: idx,
+                })
+            })
+            .collect();
+
+        (queue_pool, library_pool)
+    }
+
+    fn restore_pre_quiz_snapshot_if_any(&mut self) {
+        let Some(snap) = self.pre_quiz_snapshot.take() else {
+            return;
+        };
+        self.active_queue = snap.queue;
+        self.active_queue_idx = snap.queue_idx;
+        self.active_queue_context = snap.queue_context;
+        if snap.mutated_by_preview {
+            self.current_track = snap.current_track.min(self.tracks.len().saturating_sub(1));
+            self.pos_ms = snap.pos_ms;
+            self.dur_ms = snap.dur_ms;
+            self.has_resumable = snap.has_resumable;
+            if snap.was_playing {
+                self.emit_play_index_at(self.current_track, snap.pos_ms);
+            } else {
+                self.set_playing(false);
+                if snap.has_resumable && snap.pos_ms > 0 {
+                    self.seek_ms(snap.pos_ms);
+                }
+            }
+        }
     }
 
     pub fn sync_reader_persistence(&mut self) {
@@ -811,7 +898,12 @@ impl PlatformHost for WasmHost {
             .filter(|(_, tr)| !tr.is_sfx)
             .map(|(i, _)| i)
             .collect();
-        let (q_idx, q_len) = if t.is_sfx || music_indices.is_empty() {
+        let (q_idx, q_len) = if !self.active_queue.is_empty() && self.active_plugin.is_none() {
+            (
+                self.active_queue_idx.min(self.active_queue.len() - 1),
+                self.active_queue.len(),
+            )
+        } else if t.is_sfx || music_indices.is_empty() {
             (self.current_track, self.tracks.len())
         } else {
             let p = music_indices
@@ -850,6 +942,7 @@ impl PlatformHost for WasmHost {
             paused: !self.audio_playing && self.has_resumable,
             pos_ms: self.pos_ms,
             dur_ms: self.dur_ms.max(t.duration_ms),
+            seek_gen: self.seek_gen,
             queue_index: q_idx,
             queue_len: q_len,
             codec: t.codec.clone(),
@@ -875,11 +968,49 @@ impl PlatformHost for WasmHost {
     }
 
     fn play_queue(&mut self, tracks: &[TrackItem], start_idx: usize, start_ms: u32) {
+        self.active_queue = tracks.to_vec();
+        self.active_queue_idx = if tracks.is_empty() {
+            0
+        } else {
+            start_idx.min(tracks.len() - 1)
+        };
         if let Some(target) = tracks.get(start_idx) {
             if let Some(idx) = self.resolve_track_index(target) {
                 self.emit_play_index_at(idx, start_ms);
             }
         }
+    }
+
+    fn sync_queue_state(
+        &mut self,
+        tracks: &[TrackItem],
+        current_idx: usize,
+        context_subtitle: Option<&str>,
+        _invalidate_lookahead: bool,
+    ) {
+        self.active_queue = tracks.to_vec();
+        self.active_queue_idx = if tracks.is_empty() {
+            0
+        } else {
+            current_idx.min(tracks.len() - 1)
+        };
+        self.active_queue_context = context_subtitle.map(str::to_owned);
+        if tracks.is_empty() {
+            self.has_resumable = false;
+        }
+    }
+
+    fn active_queue_snapshot(&self) -> Option<(Vec<TrackItem>, usize, u32, bool, Option<String>)> {
+        if self.active_queue.is_empty() {
+            return None;
+        }
+        Some((
+            self.active_queue.clone(),
+            self.active_queue_idx.min(self.active_queue.len() - 1),
+            self.pos_ms,
+            false,
+            self.active_queue_context.clone(),
+        ))
     }
 
     fn play_uri_at(&mut self, uri: &str, start_ms: u32) {
@@ -914,6 +1045,24 @@ impl PlatformHost for WasmHost {
         if self.tracks.is_empty() {
             return;
         }
+        if !self.active_queue.is_empty() && self.active_plugin.is_none() {
+            let next_q = (self.active_queue_idx + 1) % self.active_queue.len();
+            self.active_queue_idx = next_q;
+            if let Some(target) = self.active_queue.get(next_q).cloned() {
+                if let Some(next_idx) = self.resolve_track_index(&target) {
+                    if quick_cut && next_idx != self.current_track {
+                        self.current_track = next_idx;
+                        self.dur_ms = self.tracks[next_idx].duration_ms;
+                        self.pos_ms = 0;
+                        self.outbound_cmds
+                            .push(format!(r#"{{"type":"quickCutNext","index":{next_idx}}}"#));
+                    } else {
+                        self.emit_play_index_at(next_idx, 0);
+                    }
+                    return;
+                }
+            }
+        }
         let next = self.step_playable_track(self.current_track, 1);
         if quick_cut && next != self.current_track {
             self.outbound_cmds
@@ -927,6 +1076,17 @@ impl PlatformHost for WasmHost {
         if self.tracks.is_empty() {
             return;
         }
+        if !self.active_queue.is_empty() && self.active_plugin.is_none() {
+            let n = self.active_queue.len();
+            let prev_q = (self.active_queue_idx + n - 1) % n;
+            self.active_queue_idx = prev_q;
+            if let Some(target) = self.active_queue.get(prev_q).cloned() {
+                if let Some(prev_idx) = self.resolve_track_index(&target) {
+                    self.emit_play_index_at(prev_idx, 0);
+                    return;
+                }
+            }
+        }
         let prev = self.step_playable_track(self.current_track, -1);
         self.emit_play_index_at(prev, 0);
     }
@@ -935,6 +1095,7 @@ impl PlatformHost for WasmHost {
         self.dj_telemetry = uipod_dj::DjTelemetry::default();
         let clamped = pos_ms.min(self.dur_ms);
         self.pos_ms = clamped;
+        self.seek_gen = self.seek_gen.wrapping_add(1).max(1);
         self.outbound_cmds
             .push(format!(r#"{{"type":"seek","posMs":{clamped}}}"#));
     }
@@ -969,10 +1130,11 @@ impl PlatformHost for WasmHost {
             d.eq_bands_tenths_db[8],
             d.eq_bands_tenths_db[9],
         );
+        self.active_autoeq_profile = settings.autoeq_profile.clone();
         self.outbound_cmds.push(format!(
             concat!(
                 r#"{{"type":"dsp","fxEnabled":{},"eq":{},"eqBypass":{},"autoeq":{},"eqPreamp":{},"eqBands":{},"#,
-                r#""tape":{},"wow":{},"hiss":{},"sat":{},"hf":{},"stopStart":{},"speed":{},"#,
+                r#""tape":{},"wow":{},"hiss":{},"sat":{},"hf":{},"stopStart":{},"speed":{},"speedPermille":{},"#,
                 r#""reverb":{},"reverbSize":{},"reverbDamp":{},"reverbPredelay":{},"reverbMix":{},"#,
                 r#""delay":{},"delayTime":{},"delayFeedback":{},"delayTone":{},"delayMix":{},"#,
                 r#""chorus":{},"chorusRate":{},"chorusDepth":{},"chorusMix":{},"#,
@@ -982,7 +1144,7 @@ impl PlatformHost for WasmHost {
             d.fx_enabled,
             d.eq_enabled,
             d.eq_bypass,
-            d.autoeq_idx,
+            usize::from(!settings.autoeq_profile.is_empty()),
             d.eq_preamp_tenths_db,
             bands_json,
             d.tape_enabled,
@@ -992,6 +1154,7 @@ impl PlatformHost for WasmHost {
             d.tape_hf_rolloff,
             d.tape_stop_start,
             d.speed_pct,
+            d.speed_permille,
             d.reverb_enabled,
             d.reverb_size,
             d.reverb_damp,
@@ -1177,14 +1340,48 @@ impl PlatformHost for WasmHost {
                 Ok(rows)
             }
             "/mnt/SDCARD/Media" => {
-                let mut rows = vec![FsEntry {
-                    name: "Music".to_string(),
-                    path: "/mnt/SDCARD/Media/Music".to_string(),
-                    kind: FsEntryKind::Dir,
-                    size_bytes: 0,
-                    icon_tag: "DIR".to_string(),
-                    right_hint: None,
-                }];
+                let mut rows = vec![
+                    FsEntry {
+                        name: "Music".to_string(),
+                        path: "/mnt/SDCARD/Media/Music".to_string(),
+                        kind: FsEntryKind::Dir,
+                        size_bytes: 0,
+                        icon_tag: "DIR".to_string(),
+                        right_hint: None,
+                    },
+                    FsEntry {
+                        name: "Podcasts".to_string(),
+                        path: "/mnt/SDCARD/Media/Podcasts".to_string(),
+                        kind: FsEntryKind::Dir,
+                        size_bytes: 0,
+                        icon_tag: "DIR".to_string(),
+                        right_hint: None,
+                    },
+                    FsEntry {
+                        name: "Audiobooks".to_string(),
+                        path: "/mnt/SDCARD/Media/Audiobooks".to_string(),
+                        kind: FsEntryKind::Dir,
+                        size_bytes: 0,
+                        icon_tag: "DIR".to_string(),
+                        right_hint: None,
+                    },
+                    FsEntry {
+                        name: "Videos".to_string(),
+                        path: "/mnt/SDCARD/Media/Videos".to_string(),
+                        kind: FsEntryKind::Dir,
+                        size_bytes: 0,
+                        icon_tag: "DIR".to_string(),
+                        right_hint: None,
+                    },
+                    FsEntry {
+                        name: "TV".to_string(),
+                        path: "/mnt/SDCARD/Media/TV".to_string(),
+                        kind: FsEntryKind::Dir,
+                        size_bytes: 0,
+                        icon_tag: "DIR".to_string(),
+                        right_hint: None,
+                    },
+                ];
                 for b in &self.user_books {
                     rows.push(FsEntry {
                         name: b.file_name.clone(),
@@ -1408,7 +1605,12 @@ impl PlatformHost for WasmHost {
                 }
             }
         };
-        self.library_folders[k].push(cand);
+        if !self.library_folders[k].iter().any(|p| p == &cand) {
+            self.library_folders[k].push(cand);
+            if k <= 2 {
+                self.start_library_rescan();
+            }
+        }
     }
 
     fn remove_library_folder(&mut self, kind: u8, idx: usize) {
@@ -1437,7 +1639,6 @@ impl PlatformHost for WasmHost {
                 id: pl.id.clone(),
                 name: pl.name.clone(),
                 track_count: pl.uris.len(),
-                is_favourites: pl.is_favourites,
                 is_remote: false,
             })
             .collect()
@@ -1466,7 +1667,6 @@ impl PlatformHost for WasmHost {
         self.playlists.push(MemPlaylist {
             id: id.clone(),
             name: name.to_string(),
-            is_favourites: false,
             uris: Vec::new(),
         });
         Ok(id)
@@ -1508,7 +1708,7 @@ impl PlatformHost for WasmHost {
         let pl = self
             .playlists
             .iter_mut()
-            .find(|p| p.id == playlist_id && !p.is_favourites)
+            .find(|p| p.id == playlist_id)
             .ok_or_else(|| "Cannot rename playlist".to_string())?;
         pl.name = new_name.to_string();
         Ok(())
@@ -1518,20 +1718,23 @@ impl PlatformHost for WasmHost {
         let pos = self
             .playlists
             .iter()
-            .position(|p| p.id == playlist_id && !p.is_favourites)
-            .ok_or_else(|| "Cannot delete Favourites".to_string())?;
+            .position(|p| p.id == playlist_id)
+            .ok_or_else(|| "Playlist not found".to_string())?;
         self.playlists.remove(pos);
         Ok(())
     }
 
     fn list_eq_presets(&mut self) -> Vec<EqPresetItem> {
-        self.eq_presets
+        let mut out: Vec<EqPresetItem> = self
+            .eq_presets
             .iter()
             .map(|(id, name, _, _)| EqPresetItem {
                 id: id.clone(),
                 name: name.clone(),
             })
-            .collect()
+            .collect();
+        out.sort_by(|a, b| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()));
+        out
     }
 
     fn load_eq_preset(&mut self, id: &str) -> Option<([EqBandSetting; 10], i16)> {
@@ -1547,16 +1750,78 @@ impl PlatformHost for WasmHost {
         bands: &[EqBandSetting; 10],
         preamp_tenths: i16,
     ) -> Result<(), String> {
-        let id = format!("eq:{}", name.to_ascii_lowercase());
+        let cleaned = uipod_core::sanitize_preset_stem(name);
+        if cleaned.is_empty() {
+            return Err("Preset name cannot be empty".to_string());
+        }
+        let id = format!("eq:{}", cleaned.to_ascii_lowercase());
         if let Some(existing) = self.eq_presets.iter_mut().find(|(pid, _, _, _)| pid == &id) {
-            existing.1 = name.to_string();
+            existing.1 = cleaned;
             existing.2 = *bands;
             existing.3 = preamp_tenths;
         } else {
             self.eq_presets
-                .push((id, name.to_string(), *bands, preamp_tenths));
+                .push((id, cleaned, *bands, preamp_tenths));
         }
         Ok(())
+    }
+
+    fn search_autoeq(&mut self, query: &str) -> Vec<uipod_core::AutoEqEntry> {
+        uipod_core::search_autoeq_items(
+            uipod_core::bundled_autoeq_items(),
+            query,
+            &self.active_autoeq_profile,
+        )
+    }
+
+    fn apply_autoeq_entry(
+        &mut self,
+        id: &str,
+    ) -> Result<([EqBandSetting; 10], i16, String), String> {
+        let rel_dir = id.strip_prefix("remote:").unwrap_or(id).trim_matches('/');
+        let (display_name, leaf_name) = uipod_core::bundled_autoeq_items()
+            .iter()
+            .find(|it| it.rel_encoded_dir == rel_dir)
+            .map(|it| (it.display_name.clone(), it.leaf_name.clone()))
+            .unwrap_or_else(|| {
+                let raw_leaf = rel_dir.rsplit('/').next().unwrap_or(rel_dir);
+                let dec = uipod_core::percent_decode(raw_leaf);
+                (dec.clone(), dec)
+            });
+        if display_name.is_empty() {
+            return Err("AutoEQ profile not found".to_string());
+        }
+
+        let (bands, preamp) = if let Some(&cached) = self.autoeq_curves.get(&display_name) {
+            cached
+        } else {
+            let encoded_leaf = uipod_core::percent_encode_path_segment(&leaf_name);
+            let esc_name = display_name.replace('\\', "\\\\").replace('"', "\\\"");
+            self.outbound_cmds.push(format!(
+                r#"{{"type":"fetchAutoeq","relDir":"{}","leaf":"{}","name":"{}"}}"#,
+                rel_dir, encoded_leaf, esc_name
+            ));
+            let mut h: u32 = 2166136261;
+            for &b in rel_dir.as_bytes() {
+                h ^= b as u32;
+                h = h.wrapping_mul(16777619);
+            }
+            let mut b_arr = uipod_core::DEFAULT_EQ_BANDS;
+            let mut max_boost: i16 = 0;
+            for (i, band) in b_arr.iter_mut().enumerate() {
+                let mix = h.rotate_left((i as u32) * 3) ^ ((i as u32).wrapping_mul(0x9E37_79B9));
+                let gain = ((mix % 91) as i16) - 45;
+                band.gain_tenths_db = gain;
+                if gain > max_boost {
+                    max_boost = gain;
+                }
+            }
+            (b_arr, (-max_boost - 5).clamp(-120, 0))
+        };
+
+        self.active_autoeq_profile = display_name.clone();
+        self.save_eq_preset(&display_name, &bands, preamp)?;
+        Ok((bands, preamp, display_name))
     }
 
     fn get_server_config(&self, is_jellyfin: bool) -> ServerConfig {
@@ -1772,12 +2037,15 @@ impl PlatformHost for WasmHost {
 
     fn listenbrainz_state(&self) -> ListenBrainzState {
         let tok = self.lb_user_token.trim();
-        let preview = if tok.is_empty() {
+        let chars: Vec<char> = tok.chars().collect();
+        let preview = if chars.is_empty() {
             String::new()
-        } else if tok.len() <= 8 {
+        } else if chars.len() <= 8 {
             "••••••••".to_string()
         } else {
-            format!("{}…{}", &tok[..4], &tok[tok.len() - 4..])
+            let head: String = chars[..4].iter().collect();
+            let tail: String = chars[chars.len() - 4..].iter().collect();
+            format!("{head}…{tail}")
         };
         ListenBrainzState {
             enabled: self.lb_enabled,
@@ -1947,6 +2215,22 @@ impl PlatformHost for WasmHost {
             "text_viewer" => return self.wasm_plugin_launch_about(uk),
             _ => return false,
         };
+        if pid == PluginId::MusicQuiz {
+            self.pre_quiz_snapshot = Some(WasmPreQuizSnapshot {
+                queue: self.active_queue.clone(),
+                queue_idx: self.active_queue_idx,
+                queue_context: self.active_queue_context.clone(),
+                current_track: self.current_track,
+                pos_ms: self.pos_ms,
+                dur_ms: self.dur_ms,
+                was_playing: self.audio_playing,
+                has_resumable: self.has_resumable,
+                mutated_by_preview: false,
+            });
+            let (q_pool, lib_pool) = self.wasm_quiz_sources();
+            self.active_plugin = Some(ActivePlugin::launch_music_quiz(&q_pool, &lib_pool));
+            return true;
+        }
         let pool = self.track_quiz_pool();
         self.active_plugin = Some(ActivePlugin::launch(pid, &pool, self.pos_ms));
         true
@@ -2023,10 +2307,14 @@ impl PlatformHost for WasmHost {
         match act {
             PluginAction::Exit => {
                 self.active_plugin = None;
+                self.restore_pre_quiz_snapshot_if_any();
                 InProcessPluginStep::Exit
             }
             PluginAction::Click => InProcessPluginStep::Click,
             PluginAction::PlayTrackAt(idx, pos_ms) => {
+                if let Some(ref mut snap) = self.pre_quiz_snapshot {
+                    snap.mutated_by_preview = true;
+                }
                 self.emit_play_index_at(idx, pos_ms);
                 InProcessPluginStep::Continue
             }
@@ -2151,6 +2439,7 @@ impl PlatformHost for WasmHost {
             ));
         }
         self.active_plugin = None;
+        self.restore_pre_quiz_snapshot_if_any();
     }
 
     fn cpu_freq_khz(&self) -> i32 {

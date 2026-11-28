@@ -177,10 +177,28 @@ pub enum ActivePlugin {
 }
 
 impl ActivePlugin {
+    pub fn launch_music_quiz(
+        queue_tracks: &[WasmQuizTrack],
+        library_tracks: &[WasmQuizTrack],
+    ) -> Self {
+        Self::MusicQuiz(MusicQuizGame::new_with_sources(queue_tracks, library_tracks))
+    }
+
     pub fn launch(id: PluginId, track_labels: &[(String, u32)], pos_ms: u32) -> Self {
         match id {
             PluginId::BeatStack => Self::BeatStack(BeatStackPlugin::new(pos_ms as u64)),
-            PluginId::MusicQuiz => Self::MusicQuiz(MusicQuizGame::new(track_labels)),
+            PluginId::MusicQuiz => {
+                let lib: Vec<WasmQuizTrack> = track_labels
+                    .iter()
+                    .enumerate()
+                    .map(|(idx, (lbl, dur))| WasmQuizTrack {
+                        label: lbl.clone(),
+                        duration_ms: *dur,
+                        host_track_idx: idx,
+                    })
+                    .collect();
+                Self::MusicQuiz(MusicQuizGame::new_with_sources(&[], &lib))
+            }
             PluginId::SoundRacer => Self::SoundRacer(SoundRacerGame::new(pos_ms)),
             PluginId::Tetris => Self::Tetris(TetrisPlugin::new()),
             PluginId::Snake => Self::Snake(SnakePlugin::new()),
@@ -255,7 +273,10 @@ impl ActivePlugin {
                 flush_plugin_splash_to_hud(ui, &mut g.splash);
                 g.render(ui, theme, header, uk, win_w, win_h);
             }
-            Self::MusicQuiz(g) => g.render(ui, theme, header, uk),
+            Self::MusicQuiz(g) => {
+                flush_plugin_splash_to_hud(ui, &mut g.splash);
+                g.render(ui, theme, header, uk);
+            }
             Self::SoundRacer(g) => {
                 flush_plugin_splash_to_hud(ui, &mut g.splash);
                 g.render(ui, theme, header, uk);
@@ -4227,16 +4248,29 @@ impl QuizLength {
     }
 }
 
+#[derive(Clone, Debug)]
+pub struct WasmQuizTrack {
+    pub label: String,
+    pub duration_ms: u32,
+    pub host_track_idx: usize,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum QuizPhase {
+    SelectSource { sel: usize },
     Guessing,
     Reveal { picked: Option<usize>, won: bool },
     Summary,
 }
 
 pub struct MusicQuizGame {
-    pool: Vec<(String, u32)>,
-    choices: [usize; 4],
+    queue_pool: Vec<WasmQuizTrack>,
+    library_pool: Vec<WasmQuizTrack>,
+    active_pool: Vec<WasmQuizTrack>,
+    deck: Vec<usize>,
+    deck_pos: usize,
+    target_pool_idx: usize,
+    choice_labels: [String; 4],
     correct_slot: usize,
     cursor: usize,
     score: u32,
@@ -4251,30 +4285,43 @@ pub struct MusicQuizGame {
     needs_snippet: bool,
     menu_sel: Option<usize>,
     was_playing_before_menu: bool,
+    pub splash: Option<(String, f32)>,
     rng: Rng64,
 }
 
 impl MusicQuizGame {
-    fn new(track_labels: &[(String, u32)]) -> Self {
-        let mut pool = track_labels.to_vec();
-        let fallbacks = [
-            ("Cyberia 99 - AquaBIOS 2000", 23_220u32),
-            ("NetRunner 2000 - Chrome Breakbeat (Y2K Mix)", 23_325),
-            ("Vector 99 - No Other Possibility (2000)", 52_723),
-            ("subplaid - distortedspaceship", 65_907),
-        ];
-        for (lbl, dur) in fallbacks {
-            if pool.len() >= 4 {
-                break;
+    pub fn new_with_sources(
+        queue_tracks: &[WasmQuizTrack],
+        library_tracks: &[WasmQuizTrack],
+    ) -> Self {
+        let mut queue_pool: Vec<WasmQuizTrack> = Vec::new();
+        for qt in queue_tracks {
+            if !queue_pool
+                .iter()
+                .any(|x| x.label.eq_ignore_ascii_case(&qt.label))
+            {
+                queue_pool.push(qt.clone());
             }
-            if !pool.iter().any(|p| p.0 == lbl) {
-                pool.push((lbl.to_string(), dur));
+        }
+        let mut library_pool: Vec<WasmQuizTrack> = Vec::new();
+        for lt in library_tracks {
+            if !library_pool
+                .iter()
+                .any(|x| x.label.eq_ignore_ascii_case(&lt.label))
+            {
+                library_pool.push(lt.clone());
             }
         }
 
-        let mut g = Self {
-            pool,
-            choices: [0, 1, 2, 3],
+        let init_sel = if queue_pool.len() >= 4 { 0 } else { 1 };
+        Self {
+            queue_pool,
+            library_pool,
+            active_pool: Vec::new(),
+            deck: Vec::new(),
+            deck_pos: 0,
+            target_pool_idx: 0,
+            choice_labels: std::array::from_fn(|_| String::new()),
             correct_slot: 0,
             cursor: 0,
             score: 0,
@@ -4284,47 +4331,126 @@ impl MusicQuizGame {
             len_cfg: QuizLength::Endless,
             elapsed_sec: 0.0,
             reveal_rem: 0.0,
-            phase: QuizPhase::Guessing,
+            phase: QuizPhase::SelectSource { sel: init_sel },
             eq_bars: [0.12; 12],
-            needs_snippet: true,
+            needs_snippet: false,
             menu_sel: None,
             was_playing_before_menu: false,
+            splash: None,
             rng: Rng64::new(0x01C0_5123_9E37_79B9),
-        };
-        g.setup_round();
-        g
+        }
     }
 
-    fn setup_round(&mut self) {
-        let n = self.pool.len().max(4);
-        let target = self.rng.range(n);
-        let mut chosen = [target; 4];
-        let mut cnt = 1usize;
-        for _ in 0..128 {
-            if cnt >= 4 {
-                break;
+    fn begin_source(&mut self, use_queue: bool, uk: bool) -> bool {
+        if use_queue {
+            if self.queue_pool.is_empty() {
+                self.splash = Some((tr(uk, "Queue is empty", "Черга порожня").into(), 1.5));
+                return false;
             }
-            let cand = self.rng.range(n);
-            if !chosen[..cnt].contains(&cand) {
-                chosen[cnt] = cand;
-                cnt += 1;
+            self.active_pool = self.queue_pool.clone();
+        } else {
+            let mut pool = self.library_pool.clone();
+            let fallbacks = [
+                ("Cyberia 99 - AquaBIOS 2000", 23_220u32, 0usize),
+                ("NetRunner 2000 - Chrome Breakbeat (Y2K Mix)", 23_325, 1),
+                ("Vector 99 - No Other Possibility (2000)", 52_723, 2),
+                ("subplaid - distortedspaceship", 65_907, 3),
+            ];
+            for (lbl, dur, h_idx) in fallbacks {
+                if pool.len() >= 4 {
+                    break;
+                }
+                if !pool.iter().any(|p| p.label.eq_ignore_ascii_case(lbl)) {
+                    pool.push(WasmQuizTrack {
+                        label: lbl.to_string(),
+                        duration_ms: dur,
+                        host_track_idx: h_idx,
+                    });
+                }
+            }
+            self.active_pool = pool;
+        }
+
+        self.deck = (0..self.active_pool.len()).collect();
+        for i in (1..self.deck.len()).rev() {
+            let j = self.rng.range(i + 1);
+            self.deck.swap(i, j);
+        }
+        self.deck_pos = 0;
+        self.score = 0;
+        self.round = 1;
+        self.setup_round(uk);
+        true
+    }
+
+    fn setup_round(&mut self, uk: bool) {
+        if self.active_pool.is_empty() {
+            return;
+        }
+        if self.deck_pos >= self.deck.len() {
+            for i in (1..self.deck.len()).rev() {
+                let j = self.rng.range(i + 1);
+                self.deck.swap(i, j);
+            }
+            self.deck_pos = 0;
+        }
+        let target = self.deck[self.deck_pos];
+        self.deck_pos += 1;
+        self.target_pool_idx = target;
+
+        let mut labels = vec![self.active_pool[target].label.clone()];
+        let push_from = |src: &[WasmQuizTrack], labels: &mut Vec<String>, rng: &mut Rng64| {
+            if src.is_empty() || labels.len() >= 4 {
+                return;
+            }
+            for _ in 0..128 {
+                if labels.len() >= 4 {
+                    break;
+                }
+                let cand = &src[rng.range(src.len())].label;
+                if !labels.iter().any(|x| x.eq_ignore_ascii_case(cand)) {
+                    labels.push(cand.clone());
+                }
+            }
+            for item in src {
+                if labels.len() >= 4 {
+                    break;
+                }
+                if !labels.iter().any(|x| x.eq_ignore_ascii_case(&item.label)) {
+                    labels.push(item.label.clone());
+                }
+            }
+        };
+
+        push_from(&self.active_pool, &mut labels, &mut self.rng);
+        if labels.len() < 4 {
+            push_from(&self.library_pool, &mut labels, &mut self.rng);
+        }
+        let mut pad_n = 1usize;
+        while labels.len() < 4 {
+            let fb = if uk {
+                format!("Невідомий виконавець - Таємний трек {pad_n}")
+            } else {
+                format!("Unknown Artist - Mystery Track {pad_n}")
+            };
+            pad_n += 1;
+            if !labels.iter().any(|x| x.eq_ignore_ascii_case(&fb)) {
+                labels.push(fb);
             }
         }
-        for cand in 0..n {
-            if cnt >= 4 {
-                break;
-            }
-            if !chosen[..cnt].contains(&cand) {
-                chosen[cnt] = cand;
-                cnt += 1;
-            }
-        }
+
+        let mut order = [0usize, 1, 2, 3];
         for i in (1..4).rev() {
             let j = self.rng.range(i + 1);
-            chosen.swap(i, j);
+            order.swap(i, j);
         }
-        self.correct_slot = chosen.iter().position(|&x| x == target).unwrap_or(0);
-        self.choices = chosen;
+        self.correct_slot = order.iter().position(|&x| x == 0).unwrap_or(0);
+        self.choice_labels = [
+            labels[order[0]].clone(),
+            labels[order[1]].clone(),
+            labels[order[2]].clone(),
+            labels[order[3]].clone(),
+        ];
         self.cursor = 0;
         self.elapsed_sec = 0.0;
         self.reveal_rem = 0.0;
@@ -4332,8 +4458,12 @@ impl MusicQuizGame {
         self.needs_snippet = true;
     }
 
-    fn snippet_offset_ms(&mut self, idx: usize) -> u32 {
-        let dur = self.pool.get(idx).map(|t| t.1).unwrap_or(23_000);
+    fn snippet_offset_ms(&mut self, pool_idx: usize) -> u32 {
+        let dur = self
+            .active_pool
+            .get(pool_idx)
+            .map(|t| t.duration_ms)
+            .unwrap_or(23_000);
         let lo = (dur as f32 * 0.20) as u32;
         let span = ((dur as f32 * 0.45) as u32).max(1_000);
         lo + (self.rng.next_u32() % span)
@@ -4345,8 +4475,31 @@ impl MusicQuizGame {
         pressed: u32,
         pcm: &[i16],
         audio: AudioSnapshot<'_>,
-        _uk: bool,
+        uk: bool,
     ) -> PluginAction {
+        if let Some((_, ref mut rem)) = self.splash {
+            *rem -= dt;
+            if *rem <= 0.0 {
+                self.splash = None;
+            }
+        }
+
+        if let QuizPhase::SelectSource { mut sel } = self.phase {
+            if (pressed & btn::B) != 0 {
+                return PluginAction::Exit;
+            }
+            if (pressed & (btn::UP | btn::DOWN)) != 0 {
+                sel = 1 - sel;
+                self.phase = QuizPhase::SelectSource { sel };
+                return PluginAction::Click;
+            }
+            if (pressed & (btn::A | btn::START)) != 0 {
+                let _ = self.begin_source(sel == 0, uk);
+                return PluginAction::Click;
+            }
+            return PluginAction::Continue;
+        }
+
         if let Some(mut sel) = self.menu_sel {
             let (back, act, _) = nav_menu_input(pressed, &mut sel, 5);
             self.menu_sel = Some(sel);
@@ -4367,9 +4520,8 @@ impl MusicQuizGame {
                     }
                     1 => {
                         self.menu_sel = None;
-                        self.score = 0;
-                        self.round = 1;
-                        self.setup_round();
+                        let def_sel = if self.queue_pool.len() >= 4 { 0 } else { 1 };
+                        self.phase = QuizPhase::SelectSource { sel: def_sel };
                     }
                     2 => self.timer_cfg = self.timer_cfg.next(),
                     3 => self.len_cfg = self.len_cfg.next(),
@@ -4415,17 +4567,23 @@ impl MusicQuizGame {
             if (pressed & btn::A) != 0 {
                 self.score = 0;
                 self.round = 1;
-                self.setup_round();
+                self.setup_round(uk);
                 return PluginAction::Click;
+            } else if (pressed & btn::B) != 0 {
+                return PluginAction::Exit;
             }
             return PluginAction::Continue;
         }
 
         if self.needs_snippet {
             self.needs_snippet = false;
-            let trk = self.choices[self.correct_slot];
-            let pos = self.snippet_offset_ms(trk);
-            return PluginAction::PlayTrackAt(trk, pos);
+            let host_idx = self
+                .active_pool
+                .get(self.target_pool_idx)
+                .map(|t| t.host_track_idx)
+                .unwrap_or(0);
+            let pos = self.snippet_offset_ms(self.target_pool_idx);
+            return PluginAction::PlayTrackAt(host_idx, pos);
         }
 
         if matches!(self.phase, QuizPhase::Reveal { .. }) {
@@ -4438,7 +4596,7 @@ impl MusicQuizGame {
                     }
                 }
                 self.round += 1;
-                self.setup_round();
+                self.setup_round(uk);
             }
             return PluginAction::Continue;
         }
@@ -4448,9 +4606,13 @@ impl MusicQuizGame {
         } else if (pressed & btn::DOWN) != 0 {
             self.cursor = (self.cursor + 1) % 4;
         } else if (pressed & btn::X) != 0 {
-            let trk = self.choices[self.correct_slot];
-            let pos = self.snippet_offset_ms(trk);
-            return PluginAction::PlayTrackAt(trk, pos);
+            let host_idx = self
+                .active_pool
+                .get(self.target_pool_idx)
+                .map(|t| t.host_track_idx)
+                .unwrap_or(0);
+            let pos = self.snippet_offset_ms(self.target_pool_idx);
+            return PluginAction::PlayTrackAt(host_idx, pos);
         } else if (pressed & btn::A) != 0 {
             let won = self.cursor == self.correct_slot;
             if won {
@@ -4512,6 +4674,63 @@ impl MusicQuizGame {
         let sw = 1024.0f32;
         let cx = sw * 0.5;
         let inner_w = sw - 64.0;
+
+        if let QuizPhase::SelectSource { sel } = self.phase {
+            ui.plugin_draw_text(
+                cx,
+                212.0,
+                tr(uk, "Choose Quiz Source", "Оберіть джерело вікторини"),
+                32.0,
+                3,
+                1,
+                t.fg_rgb,
+            );
+            let opt0 = format!(
+                "{} ({})",
+                tr(
+                    uk,
+                    "Play with Current Queue",
+                    "Грати з поточною чергою"
+                ),
+                self.queue_pool.len()
+            );
+            let opt1 = format!(
+                "{} ({})",
+                tr(uk, "All Library", "Уся медіатека"),
+                self.library_pool.len()
+            );
+            let opts = [&opt0, &opt1];
+            let card_h = 112.0f32;
+            let gap = 22.0f32;
+            let top_y = 278.0f32;
+            for (idx, lbl) in opts.iter().enumerate() {
+                let cy = top_y + (idx as f32) * (card_h + gap);
+                let (fill_c, border_c, border_w, txt_c) = if idx == sel {
+                    (t.fg_rgb, t.fg_rgb, 0.0, t.bg_rgb)
+                } else {
+                    (t.bg_rgb, t.fg1_rgb, 3.0, t.fg_rgb)
+                };
+                ui.plugin_fill_rect(32.0, cy, inner_w, card_h, 18.0, fill_c);
+                if border_w > 0.0 {
+                    ui.plugin_stroke_rect(32.0, cy, inner_w, card_h, 18.0, border_w, border_c);
+                }
+                ui.plugin_draw_text(cx, cy + card_h * 0.5, lbl, 32.0, 2, 1, txt_c);
+            }
+            ui.plugin_draw_text(
+                cx,
+                610.0,
+                tr(
+                    uk,
+                    "[A] Start   [B] Exit",
+                    "[A] Почати   [B] Вихід",
+                ),
+                24.0,
+                1,
+                1,
+                t.fg2_rgb,
+            );
+            return;
+        }
 
         if matches!(self.phase, QuizPhase::Summary) {
             let max_r = self.len_cfg.limit().unwrap_or(self.round);
@@ -4577,7 +4796,7 @@ impl MusicQuizGame {
             QuizPhase::Reveal { won: false, .. } => {
                 (tr(uk, "Wrong answer!", "Неправильно!"), t.fg_rgb, 3)
             }
-            QuizPhase::Summary => ("", t.fg_rgb, 1),
+            QuizPhase::Summary | QuizPhase::SelectSource { .. } => ("", t.fg_rgb, 1),
         };
         ui.plugin_draw_text(
             hud_x + 26.0,
@@ -4640,15 +4859,11 @@ impl MusicQuizGame {
         let card_gap = 14.0f32;
         for slot in 0..4usize {
             let cy = cards_top + (slot as f32) * (card_h + card_gap);
-            let song_lbl = self
-                .pool
-                .get(self.choices[slot])
-                .map(|p| p.0.as_str())
-                .unwrap_or("Track");
+            let song_lbl = self.choice_labels[slot].as_str();
 
             let (fill_c, border_c, border_w, txt_c, badge_bg, badge_fg, right_tag) =
                 match self.phase {
-                    QuizPhase::Guessing => {
+                    QuizPhase::Guessing | QuizPhase::SelectSource { .. } => {
                         if slot == self.cursor {
                             (t.fg_rgb, t.fg_rgb, 0.0, t.bg_rgb, t.bg_rgb, t.fg_rgb, None)
                         } else {
@@ -8107,7 +8322,7 @@ use uipod_plugin_sdk::{DjCueAction, DjDeckId, DjTempoMode, PluginDjDeckTelemetry
 static WASM_MANUAL_DJ: StdMutex<Option<ManualDjCore>> = StdMutex::new(None);
 
 pub fn with_wasm_manual_dj<R>(f: impl FnOnce(&mut ManualDjCore) -> R) -> R {
-    let mut guard = WASM_MANUAL_DJ.lock().unwrap();
+    let mut guard = WASM_MANUAL_DJ.lock().unwrap_or_else(|e| e.into_inner());
     let core = guard.get_or_insert_with(|| ManualDjCore::new(48_000));
     f(core)
 }

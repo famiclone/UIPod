@@ -11,6 +11,63 @@ use zune_jpeg::JpegDecoder;
 
 const MAX_DIM: usize = 8192;
 
+/// Canonical `Now Playing` album art dimensions (`256 x 256` tightly-packed `RGB24`).
+pub const ALBUM_ART_DIM: usize = 256;
+pub const ALBUM_ART_BYTES: usize = ALBUM_ART_DIM * ALBUM_ART_DIM * 3;
+
+/// Resizes an arbitrary decoded `RGB24` image (`src_w x src_h`) into exact `256 x 256` `RGB24`
+/// (`196,608` bytes, row stride `768`) using center-square crop + bilinear resampling.
+pub fn resize_rgb24_to_256(src_w: u32, src_h: u32, src: &[u8]) -> Vec<u8> {
+    let mut out = vec![0u8; ALBUM_ART_BYTES];
+    let needed = (src_w as usize)
+        .saturating_mul(src_h as usize)
+        .saturating_mul(3);
+    if src_w == 0 || src_h == 0 || src.len() < needed {
+        return out;
+    }
+    if src_w == ALBUM_ART_DIM as u32 && src_h == ALBUM_ART_DIM as u32 {
+        out.copy_from_slice(&src[..ALBUM_ART_BYTES]);
+        return out;
+    }
+
+    let side = src_w.min(src_h) as f32;
+    let ox = (src_w as f32 - side) * 0.5;
+    let oy = (src_h as f32 - side) * 0.5;
+
+    for y in 0..ALBUM_ART_DIM {
+        let fy = oy + ((y as f32 + 0.5) / ALBUM_ART_DIM as f32) * side - 0.5;
+        let y0 = (fy.floor() as i32).clamp(0, src_h as i32 - 1) as usize;
+        let y1 = (y0 + 1).min(src_h as usize - 1);
+        let ty = (fy - y0 as f32).clamp(0.0, 1.0);
+        for x in 0..ALBUM_ART_DIM {
+            let fx = ox + ((x as f32 + 0.5) / ALBUM_ART_DIM as f32) * side - 0.5;
+            let x0 = (fx.floor() as i32).clamp(0, src_w as i32 - 1) as usize;
+            let x1 = (x0 + 1).min(src_w as usize - 1);
+            let tx = (fx - x0 as f32).clamp(0.0, 1.0);
+
+            let i00 = (y0 * src_w as usize + x0) * 3;
+            let i10 = (y0 * src_w as usize + x1) * 3;
+            let i01 = (y1 * src_w as usize + x0) * 3;
+            let i11 = (y1 * src_w as usize + x1) * 3;
+
+            let dst = (y * ALBUM_ART_DIM + x) * 3;
+            for c in 0..3 {
+                let top = src[i00 + c] as f32 * (1.0 - tx) + src[i10 + c] as f32 * tx;
+                let bot = src[i01 + c] as f32 * (1.0 - tx) + src[i11 + c] as f32 * tx;
+                out[dst + c] = (top * (1.0 - ty) + bot * ty).round().clamp(0.0, 255.0) as u8;
+            }
+        }
+    }
+    out
+}
+
+/// Decodes in-memory `JPEG`, `PNG`, or `BMP` bytes and center-crops/resizes to exact
+/// `256 x 256` `RGB24` (`196,608` bytes).
+pub fn decode_image_rgb24_256(bytes: &[u8]) -> Option<Vec<u8>> {
+    let (w, h, rgb) = decode_image_rgb24(bytes)?;
+    Some(resize_rgb24_to_256(w, h, &rgb))
+}
+
 /// Decodes in-memory `JPEG`, `PNG`, or `BMP` bytes into tightly-packed `RGB24` (`width * height * 3`).
 pub fn decode_image_rgb24(bytes: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
     if bytes.len() < 16 {
@@ -178,5 +235,73 @@ mod tests {
         assert_eq!(out[0], 0);
         assert_eq!(out[1], 5);
         assert_eq!(out[2], 10);
+    }
+
+    #[test]
+    fn non_256_images_center_crop_and_resize_to_exact_256x256_rgb24() {
+        // 1. Wide 400x200 PNG: left/right 100px bars are pure BLUE (0, 0, 255),
+        //    center 200x200 square is pure RED (255, 0, 0).
+        //    Center-square crop + bilinear resize MUST yield exact 256x256x3 = 196,608 bytes
+        //    with ALL pixels RED (zero blue letterbox bars, zero 4x row-stride tiling!).
+        let mut wide_png = Vec::new();
+        {
+            let (w, h) = (400usize, 200usize);
+            let mut raw = vec![0u8; w * h * 3];
+            for y in 0..h {
+                for x in 0..w {
+                    let off = (y * w + x) * 3;
+                    if (100..300).contains(&x) {
+                        raw[off] = 255;
+                    } else {
+                        raw[off + 2] = 255;
+                    }
+                }
+            }
+            let mut enc = png::Encoder::new(&mut wide_png, w as u32, h as u32);
+            enc.set_color(ColorType::Rgb);
+            enc.set_depth(png::BitDepth::Eight);
+            let mut wr = enc.write_header().unwrap();
+            wr.write_image_data(&raw).unwrap();
+        }
+
+        let wide_256 = decode_image_rgb24_256(&wide_png).expect("wide PNG 256 decode");
+        assert_eq!(wide_256.len(), ALBUM_ART_BYTES);
+        assert_eq!(ALBUM_ART_BYTES, 196_608);
+        // Check corners and center of 256x256 output: all inside the cropped red center square!
+        for &(x, y) in &[(2usize, 2usize), (128, 128), (253, 253), (2, 253), (253, 2)] {
+            let off = (y * 256 + x) * 3;
+            assert!(
+                wide_256[off] >= 250 && wide_256[off + 2] <= 5,
+                "pixel ({x},{y}) expected red from center crop, got {:?}",
+                &wide_256[off..off + 3]
+            );
+        }
+
+        // 2. Small 128x128 RGBA PNG and large 600x600 RGB PNG both resize to exact 196,608 bytes
+        for &(dim, color) in &[(128u32, ColorType::Rgba), (600u32, ColorType::Rgb)] {
+            let mut bytes = Vec::new();
+            let bpp = if color == ColorType::Rgba { 4 } else { 3 };
+            let mut raw = vec![0u8; (dim as usize) * (dim as usize) * bpp];
+            for px in raw.chunks_exact_mut(bpp) {
+                px[0] = 40;
+                px[1] = 180;
+                px[2] = 90;
+                if bpp == 4 {
+                    px[3] = 255;
+                }
+            }
+            {
+                let mut enc = png::Encoder::new(&mut bytes, dim, dim);
+                enc.set_color(color);
+                enc.set_depth(png::BitDepth::Eight);
+                let mut wr = enc.write_header().unwrap();
+                wr.write_image_data(&raw).unwrap();
+            }
+
+            let out = decode_image_rgb24_256(&bytes).expect("resize to 256");
+            assert_eq!(out.len(), 256 * 256 * 3);
+            assert_eq!(&out[0..3], &[40, 180, 90]);
+            assert_eq!(&out[out.len() - 3..], &[40, 180, 90]);
+        }
     }
 }

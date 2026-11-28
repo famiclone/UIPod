@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 pub const UIPOD_PLUGIN_MAGIC: u32 = 0x5549_5050;
 
 /// Host/Plugin ABI version checked by the loader before invoking `run`.
-pub const UIPOD_PLUGIN_API_VERSION: u32 = 11;
+pub const UIPOD_PLUGIN_API_VERSION: u32 = 12;
 
 /// Exact byte size of [`PluginTrackAnalysis`] (`512` bytes).
 pub const TRACK_ANALYSIS_RECORD_BYTES: usize = 512;
@@ -894,6 +894,18 @@ pub struct UIPodPluginApi {
         title_cap: usize,
         duration_ms_out: *mut u32,
     ) -> bool,
+    // ---- Frozen Pre-Plugin Playback Queue (`ABI v12+`, `Music Quiz` Queue Mode) ----
+    pub queue_music_count: extern "C" fn() -> usize,
+    pub queue_music_at: unsafe extern "C" fn(
+        index: usize,
+        path_out: *mut c_char,
+        path_cap: usize,
+        artist_out: *mut c_char,
+        artist_cap: usize,
+        title_out: *mut c_char,
+        title_cap: usize,
+        out_duration_ms: *mut u32,
+    ) -> bool,
 }
 
 /// Static plugin metadata & entry-point descriptor exported by every `.uipod` library.
@@ -947,6 +959,11 @@ impl<'a> HostContext<'a> {
     /// `api` must point to a valid `UIPodPluginApi` matching `UIPOD_PLUGIN_API_VERSION`.
     pub unsafe fn from_raw(api: &'a UIPodPluginApi) -> Self {
         Self { api }
+    }
+
+    #[inline]
+    pub fn api_version(&self) -> u32 {
+        self.api.api_version
     }
 
     #[inline]
@@ -1252,7 +1269,10 @@ impl<'a> HostContext<'a> {
     pub fn prompt_keyboard(&self, initial: &str, allow_symbols: bool) -> Option<String> {
         let mut buf = vec![0u8; 256];
         let bytes = initial.as_bytes();
-        let copy_len = bytes.len().min(buf.len() - 1);
+        let mut copy_len = bytes.len().min(buf.len() - 1);
+        while copy_len > 0 && !initial.is_char_boundary(copy_len) {
+            copy_len -= 1;
+        }
         buf[..copy_len].copy_from_slice(&bytes[..copy_len]);
         buf[copy_len] = 0;
 
@@ -1601,6 +1621,52 @@ impl<'a> HostContext<'a> {
             duration_ms: dur_ms,
         })
     }
+
+    // ---- Frozen Pre-Plugin Playback Queue (`ABI v12+`, `Music Quiz` Queue Mode) ----
+
+    /// Returns the number of quiz-eligible tracks in the user's frozen pre-plugin `PlaybackQueue`.
+    #[inline]
+    pub fn queue_music_count(&self) -> usize {
+        if self.api.api_version < 12 {
+            return 0;
+        }
+        (self.api.queue_music_count)()
+    }
+
+    /// Fetches track `index` (`0 .. queue_music_count()`) from the frozen pre-plugin `PlaybackQueue`.
+    pub fn queue_music_at(&self, index: usize) -> Option<LibraryTrack> {
+        if self.api.api_version < 12 {
+            return None;
+        }
+        let mut p_buf = [0u8; 512];
+        let mut a_buf = [0u8; 256];
+        let mut t_buf = [0u8; 256];
+        let mut dur_ms = 0u32;
+        let ok = unsafe {
+            (self.api.queue_music_at)(
+                index,
+                p_buf.as_mut_ptr() as *mut c_char,
+                p_buf.len(),
+                a_buf.as_mut_ptr() as *mut c_char,
+                a_buf.len(),
+                t_buf.as_mut_ptr() as *mut c_char,
+                t_buf.len(),
+                &mut dur_ms,
+            )
+        };
+        if !ok {
+            return None;
+        }
+        let p_end = p_buf.iter().position(|&b| b == 0).unwrap_or(p_buf.len());
+        let a_end = a_buf.iter().position(|&b| b == 0).unwrap_or(a_buf.len());
+        let t_end = t_buf.iter().position(|&b| b == 0).unwrap_or(t_buf.len());
+        Some(LibraryTrack {
+            path: String::from_utf8_lossy(&p_buf[..p_end]).into_owned(),
+            artist: String::from_utf8_lossy(&a_buf[..a_end]).into_owned(),
+            title: String::from_utf8_lossy(&t_buf[..t_end]).into_owned(),
+            duration_ms: dur_ms,
+        })
+    }
 }
 
 #[inline]
@@ -1719,7 +1785,7 @@ mod tests {
 
     #[test]
     fn verify_plugin_apu_telemetry_c_abi_and_triggers() {
-        assert_eq!(UIPOD_PLUGIN_API_VERSION, 11);
+        assert_eq!(UIPOD_PLUGIN_API_VERSION, 12);
         assert_eq!(size_of::<PluginChannelState>(), 12);
         assert_eq!(align_of::<PluginChannelState>(), 4);
         assert_eq!(size_of::<PluginApuTelemetry>(), 8 + 8 * 12);

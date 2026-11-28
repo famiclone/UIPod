@@ -2986,6 +2986,15 @@ static void audio_on_ff_rewind(long time)
     if (play_status == PLAY_STOPPED)
         return;
 
+    /* If the user sought AFTER the audible DJ crossfade midpoint had already crossed to
+     * Track 2 (`Deck B`), finalize the pending auto-track-change to Track 2 first so
+     * `audio_on_ff_rewind` seeks inside Track 2 instead of rewinding back to Track 1! */
+    if (uipod_dj_take_seek_promote_deck_b() && skip_pending == TRACK_SKIP_AUTO)
+    {
+        audio_pcmbuf_track_change_clear();
+        audio_finalise_track_change();
+    }
+
     enum track_skip_type pending = skip_pending;
 
     switch (pending)
@@ -3013,6 +3022,7 @@ static void audio_on_ff_rewind(long time)
         }
 
         id3->elapsed = time;
+        uipod_dj_on_seek((uint32_t)time, id3 ? (uint32_t)id3->length : 0U);
         queue_reply(&audio_queue, 1);
 
         tape_deck_fx_on_seek_or_stop();
@@ -3744,6 +3754,11 @@ void audio_set_crossfade(int enable)
 unsigned int playback_status(void)
 {
     return play_status;
+}
+
+bool audio_is_codec_seeking(void)
+{
+    return codec_seeking || ff_rw_mode;
 }
 
 /** -- Startup -- **/

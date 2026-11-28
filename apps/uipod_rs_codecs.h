@@ -169,6 +169,7 @@ void   uipod_rs_dj_set_config(uint8_t mode,
                               int quick_cut_on_next);
 int    uipod_rs_dj_get_phase(void);
 void   uipod_rs_dj_reset(void);
+void   uipod_rs_dj_on_seek(uint32_t target_ms, uint32_t deck_a_duration_ms);
 void   uipod_rs_dj_flush_to_gapless_drain(void);
 void   uipod_rs_dj_set_track_timing(uint32_t deck_a_start_ms,
                                     uint32_t deck_a_duration_ms,

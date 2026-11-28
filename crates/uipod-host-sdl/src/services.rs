@@ -77,6 +77,8 @@ struct DownloadsShared {
 
 pub struct ServicesManager {
     paths: HostPaths,
+    initialized: AtomicBool,
+    init_lock: Mutex<()>,
     bg_tasks: Arc<Mutex<Vec<BackgroundTaskStatus>>>,
     sync_running: Arc<AtomicBool>,
     scrobble_running: Arc<AtomicBool>,
@@ -93,38 +95,31 @@ pub struct ServicesManager {
 
     // Downloads worker
     dl_shared: Arc<(Mutex<DownloadsShared>, Condvar)>,
-    dl_worker: Option<std::thread::JoinHandle<()>>,
+    dl_worker: Mutex<Option<std::thread::JoinHandle<()>>>,
 }
 
 impl ServicesManager {
     pub fn new(paths: HostPaths) -> Self {
-        init_remote_and_scrobble_engines(&paths);
+        let mgr = Self::new_deferred(paths);
+        mgr.ensure_initialized();
+        mgr
+    }
 
-        let initial_dl = load_downloads_tsv(&paths.data_dir.join("downloads.tsv"));
-        let has_queued = initial_dl
-            .iter()
-            .any(|it| matches!(it.state, DownloadItemState::Queued));
+    /// Zero-I/O, zero-thread constructor used during `SdlNativeHost::new` so `[06] -> [07]`
+    /// never blocks Frame 1 on remote catalogs, SD cache walks, or worker thread spawns.
+    pub fn new_deferred(paths: HostPaths) -> Self {
         let dl_shared = Arc::new((
             Mutex::new(DownloadsShared {
-                items: initial_dl,
+                items: Vec::new(),
                 shutting_down: false,
             }),
             Condvar::new(),
         ));
-
-        let dl_bg = Arc::clone(&dl_shared);
-        let dl_paths = paths.clone();
-        let dl_worker = std::thread::Builder::new()
-            .name("uipod-dl-worker".to_string())
-            .spawn(move || downloads_worker_loop(dl_bg, dl_paths))
-            .ok();
-        if has_queued {
-            dl_shared.1.notify_one();
-        }
-
         let now = Instant::now();
         Self {
             paths,
+            initialized: AtomicBool::new(false),
+            init_lock: Mutex::new(()),
             bg_tasks: Arc::new(Mutex::new(Vec::new())),
             sync_running: Arc::new(AtomicBool::new(false)),
             scrobble_running: Arc::new(AtomicBool::new(false)),
@@ -137,12 +132,56 @@ impl ServicesManager {
             qr_poll_result: Arc::new(Mutex::new(None)),
             last_qr_poll: now,
             dl_shared,
-            dl_worker,
+            dl_worker: Mutex::new(None),
         }
     }
 
+    #[inline]
+    pub fn is_initialized(&self) -> bool {
+        self.initialized.load(Ordering::Acquire)
+    }
+
+    pub fn ensure_initialized(&self) {
+        if self.initialized.load(Ordering::Acquire) {
+            return;
+        }
+        let _guard = self.init_lock.lock().unwrap_or_else(|e| e.into_inner());
+        if self.initialized.load(Ordering::Acquire) {
+            return;
+        }
+
+        init_remote_and_scrobble_engines(&self.paths);
+
+        let initial_dl = load_downloads_tsv(&self.paths.data_dir.join("downloads.tsv"));
+        let has_queued = initial_dl
+            .iter()
+            .any(|it| matches!(it.state, DownloadItemState::Queued));
+        {
+            let mut st = self.dl_shared.0.lock().unwrap_or_else(|e| e.into_inner());
+            if !st.shutting_down && st.items.is_empty() {
+                st.items = initial_dl;
+            }
+        }
+
+        let dl_bg = Arc::clone(&self.dl_shared);
+        let dl_paths = self.paths.clone();
+        let dl_worker = std::thread::Builder::new()
+            .name("uipod-dl-worker".to_string())
+            .spawn(move || downloads_worker_loop(dl_bg, dl_paths))
+            .ok();
+        *self.dl_worker.lock().unwrap_or_else(|e| e.into_inner()) = dl_worker;
+        if has_queued {
+            self.dl_shared.1.notify_one();
+        }
+
+        self.initialized.store(true, Ordering::Release);
+    }
+
     pub fn poll_background_task(&mut self) -> Option<BackgroundTaskStatus> {
-        let mut q = self.bg_tasks.lock().ok()?;
+        if !self.is_initialized() {
+            return None;
+        }
+        let mut q = self.bg_tasks.lock().unwrap_or_else(|e| e.into_inner());
         if q.is_empty() {
             None
         } else {
@@ -154,6 +193,7 @@ impl ServicesManager {
         if self.last_scrobble_tick.elapsed().as_millis() < 2_000 {
             return;
         }
+        self.ensure_initialized();
         self.last_scrobble_tick = Instant::now();
         let mono_ms = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -174,6 +214,7 @@ impl ServicesManager {
     // ---- Navidrome & Jellyfin Config & Catalog Sync ----
 
     pub fn get_server_config(&self, is_jellyfin: bool) -> ServerConfig {
+        self.ensure_initialized();
         if is_jellyfin {
             let mut c = TpJfConfigC {
                 url: [0; 256],
@@ -241,6 +282,7 @@ impl ServicesManager {
     }
 
     pub fn set_server_config(&mut self, is_jellyfin: bool, cfg: ServerConfig) {
+        self.ensure_initialized();
         if is_jellyfin {
             let mut cur = TpJfConfigC {
                 url: [0; 256],
@@ -293,6 +335,7 @@ impl ServicesManager {
     }
 
     pub fn sync_server(&mut self, is_jellyfin: bool) {
+        self.ensure_initialized();
         if self.sync_running.swap(true, Ordering::AcqRel) {
             return;
         }
@@ -319,11 +362,13 @@ impl ServicesManager {
         let _ = std::thread::Builder::new()
             .name("uipod-server-sync".to_string())
             .spawn(move || {
-                if is_jellyfin {
-                    run_jellyfin_sync_thread(&paths, &tasks);
-                } else {
-                    run_navidrome_sync_thread(&paths, &tasks);
-                }
+                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    if is_jellyfin {
+                        run_jellyfin_sync_thread(&paths, &tasks);
+                    } else {
+                        run_navidrome_sync_thread(&paths, &tasks);
+                    }
+                }));
                 flag.store(false, Ordering::Release);
             });
     }
@@ -331,6 +376,7 @@ impl ServicesManager {
     // ---- Movies & Television (Jellyfin + Local Folders) ----
 
     pub fn list_movies(&self) -> Vec<VideoItem> {
+        self.ensure_initialized();
         let mut out = Vec::new();
         let jf_arc = with_bridge(|b| Arc::clone(&b.jf_catalog));
         if let Ok(jf) = jf_arc.lock() {
@@ -369,6 +415,7 @@ impl ServicesManager {
     }
 
     pub fn list_tv_shows(&self) -> Vec<TvShowItem> {
+        self.ensure_initialized();
         let mut out = Vec::new();
         let jf_arc = with_bridge(|b| Arc::clone(&b.jf_catalog));
         if let Ok(jf) = jf_arc.lock() {
@@ -439,6 +486,7 @@ impl ServicesManager {
     }
 
     pub fn list_tv_seasons(&self, show_id: &str) -> Vec<TvSeasonItem> {
+        self.ensure_initialized();
         if let Some(jf_sid) = show_id.strip_prefix("jf-show:") {
             let jf_arc = with_bridge(|b| Arc::clone(&b.jf_catalog));
             let Ok(jf) = jf_arc.lock() else {
@@ -523,6 +571,7 @@ impl ServicesManager {
     }
 
     pub fn list_tv_episodes(&self, season_id: &str) -> Vec<TvEpisodeItem> {
+        self.ensure_initialized();
         if let Some(rest) = season_id.strip_prefix("jf-season:") {
             let Some((jf_sid, sea_key)) = rest.split_once(':') else {
                 return Vec::new();
@@ -582,6 +631,7 @@ impl ServicesManager {
     // ---- Offline Downloads Queue ----
 
     pub fn enqueue_download(&mut self, id: &str, title: &str) -> Result<(), String> {
+        self.ensure_initialized();
         if id.trim().is_empty() {
             return Err("Empty item ID".to_string());
         }
@@ -612,9 +662,8 @@ impl ServicesManager {
     }
 
     pub fn list_downloads(&self) -> (u32, u32, Vec<DownloadRow>) {
-        let Ok(guard) = self.dl_shared.0.lock() else {
-            return (0, 0, Vec::new());
-        };
+        self.ensure_initialized();
+        let guard = self.dl_shared.0.lock().unwrap_or_else(|e| e.into_inner());
         let total = guard.items.len() as u32;
         let done = guard
             .items
@@ -634,9 +683,10 @@ impl ServicesManager {
     }
 
     pub fn download_header_badge(&self) -> (bool, u32, u32) {
-        let Ok(guard) = self.dl_shared.0.lock() else {
+        if !self.is_initialized() {
             return (false, 0, 0);
-        };
+        }
+        let guard = self.dl_shared.0.lock().unwrap_or_else(|e| e.into_inner());
         let active = guard.items.iter().any(|it| {
             matches!(
                 it.state,
@@ -656,30 +706,31 @@ impl ServicesManager {
     }
 
     pub fn cancel_download(&mut self, idx: usize) {
-        if let Ok(mut guard) = self.dl_shared.0.lock() {
-            if idx < guard.items.len() {
-                guard.items[idx].cancelled.store(true, Ordering::Release);
-                guard.items.remove(idx);
-                save_downloads_tsv(&self.paths.data_dir.join("downloads.tsv"), &guard.items);
-            }
+        self.ensure_initialized();
+        let mut guard = self.dl_shared.0.lock().unwrap_or_else(|e| e.into_inner());
+        if idx < guard.items.len() {
+            guard.items[idx].cancelled.store(true, Ordering::Release);
+            guard.items.remove(idx);
+            save_downloads_tsv(&self.paths.data_dir.join("downloads.tsv"), &guard.items);
         }
     }
 
     pub fn clear_finished_downloads(&mut self) {
-        if let Ok(mut guard) = self.dl_shared.0.lock() {
-            guard.items.retain(|it| {
-                matches!(
-                    it.state,
-                    DownloadItemState::Queued | DownloadItemState::Downloading { .. }
-                )
-            });
-            save_downloads_tsv(&self.paths.data_dir.join("downloads.tsv"), &guard.items);
-        }
+        self.ensure_initialized();
+        let mut guard = self.dl_shared.0.lock().unwrap_or_else(|e| e.into_inner());
+        guard.items.retain(|it| {
+            matches!(
+                it.state,
+                DownloadItemState::Queued | DownloadItemState::Downloading { .. }
+            )
+        });
+        save_downloads_tsv(&self.paths.data_dir.join("downloads.tsv"), &guard.items);
     }
 
     // ---- Last.fm ----
 
     pub fn lastfm_state(&self) -> LastFmState {
+        self.ensure_initialized();
         let mut c = empty_lfm_cfg();
         let ok = unsafe { tp_lastfm_get_config(&mut c) };
         if !ok {
@@ -707,6 +758,7 @@ impl ServicesManager {
     }
 
     pub fn set_lastfm_enabled(&mut self, enabled: bool) {
+        self.ensure_initialized();
         let mut c = empty_lfm_cfg();
         unsafe {
             if tp_lastfm_get_config(&mut c) {
@@ -718,6 +770,7 @@ impl ServicesManager {
     }
 
     pub fn set_lastfm_scrobble_streaming(&mut self, enabled: bool) {
+        self.ensure_initialized();
         let mut c = empty_lfm_cfg();
         unsafe {
             if tp_lastfm_get_config(&mut c) {
@@ -729,6 +782,7 @@ impl ServicesManager {
     }
 
     pub fn set_lastfm_api_credentials(&mut self, api_key: &str, api_secret: &str) {
+        self.ensure_initialized();
         let mut c = empty_lfm_cfg();
         unsafe {
             if tp_lastfm_get_config(&mut c) {
@@ -745,6 +799,7 @@ impl ServicesManager {
     }
 
     pub fn start_lastfm_qr_auth(&mut self) -> Result<(), String> {
+        self.ensure_initialized();
         let mut tok_buf = [0 as c_char; 128];
         let mut url_buf = [0 as c_char; 384];
         let mut err_buf = [0 as c_char; 192];
@@ -839,6 +894,7 @@ impl ServicesManager {
     }
 
     pub fn login_lastfm_password(&mut self, username: &str, password: &str) -> Result<(), String> {
+        self.ensure_initialized();
         let c_u = CString::new(username).unwrap_or_default();
         let c_p = CString::new(password).unwrap_or_default();
         let mut err = [0 as c_char; 192];
@@ -860,6 +916,7 @@ impl ServicesManager {
     }
 
     pub fn sync_lastfm_queue(&mut self) {
+        self.ensure_initialized();
         let tasks = Arc::clone(&self.bg_tasks);
         let paths = self.paths.clone();
         push_bg_task(
@@ -910,10 +967,12 @@ impl ServicesManager {
     }
 
     pub fn clear_lastfm_queue(&mut self) {
+        self.ensure_initialized();
         tp_lastfm_clear_cache();
     }
 
     pub fn sign_out_lastfm(&mut self) {
+        self.ensure_initialized();
         tp_lastfm_logout();
         persist_lastfm_cfg(&self.paths);
     }
@@ -921,6 +980,7 @@ impl ServicesManager {
     // ---- ListenBrainz ----
 
     pub fn listenbrainz_state(&self) -> ListenBrainzState {
+        self.ensure_initialized();
         let mut c = empty_lb_cfg();
         let ok = unsafe { tp_listenbrainz_get_config(&mut c) };
         if !ok {
@@ -930,9 +990,12 @@ impl ServicesManager {
             };
         }
         let tok = c_char_arr_str(&c.user_token);
-        let preview = if tok.len() > 8 {
-            format!("{}...{}", &tok[..4], &tok[tok.len() - 4..])
-        } else if !tok.is_empty() {
+        let tok_chars: Vec<char> = tok.chars().collect();
+        let preview = if tok_chars.len() > 8 {
+            let head: String = tok_chars[..4].iter().collect();
+            let tail: String = tok_chars[tok_chars.len() - 4..].iter().collect();
+            format!("{head}...{tail}")
+        } else if !tok_chars.is_empty() {
             "********".to_string()
         } else {
             String::new()
@@ -955,6 +1018,7 @@ impl ServicesManager {
     }
 
     pub fn set_listenbrainz_enabled(&mut self, enabled: bool) {
+        self.ensure_initialized();
         let mut c = empty_lb_cfg();
         unsafe {
             if tp_listenbrainz_get_config(&mut c) {
@@ -966,6 +1030,7 @@ impl ServicesManager {
     }
 
     pub fn set_listenbrainz_now_playing(&mut self, enabled: bool) {
+        self.ensure_initialized();
         let mut c = empty_lb_cfg();
         unsafe {
             if tp_listenbrainz_get_config(&mut c) {
@@ -977,6 +1042,7 @@ impl ServicesManager {
     }
 
     pub fn set_listenbrainz_scrobble_streaming(&mut self, enabled: bool) {
+        self.ensure_initialized();
         let mut c = empty_lb_cfg();
         unsafe {
             if tp_listenbrainz_get_config(&mut c) {
@@ -988,6 +1054,7 @@ impl ServicesManager {
     }
 
     pub fn set_listenbrainz_token(&mut self, token: &str) {
+        self.ensure_initialized();
         let mut c = empty_lb_cfg();
         unsafe {
             if tp_listenbrainz_get_config(&mut c) {
@@ -1034,6 +1101,7 @@ impl ServicesManager {
     }
 
     pub fn set_listenbrainz_url(&mut self, url: &str) {
+        self.ensure_initialized();
         let mut c = empty_lb_cfg();
         unsafe {
             if tp_listenbrainz_get_config(&mut c) {
@@ -1045,6 +1113,7 @@ impl ServicesManager {
     }
 
     pub fn sync_listenbrainz_queue(&mut self) {
+        self.ensure_initialized();
         let tasks = Arc::clone(&self.bg_tasks);
         let paths = self.paths.clone();
         push_bg_task(
@@ -1095,10 +1164,12 @@ impl ServicesManager {
     }
 
     pub fn clear_listenbrainz_queue(&mut self) {
+        self.ensure_initialized();
         tp_listenbrainz_clear_cache();
     }
 
     pub fn sign_out_listenbrainz(&mut self) {
+        self.ensure_initialized();
         tp_listenbrainz_logout();
         persist_listenbrainz_cfg(&self.paths);
     }
@@ -1139,14 +1210,16 @@ impl ServicesManager {
 
 impl Drop for ServicesManager {
     fn drop(&mut self) {
-        if let Ok(mut guard) = self.dl_shared.0.lock() {
+        {
+            let mut guard = self.dl_shared.0.lock().unwrap_or_else(|e| e.into_inner());
             guard.shutting_down = true;
             for it in &guard.items {
                 it.cancelled.store(true, Ordering::Release);
             }
         }
         self.dl_shared.1.notify_all();
-        if let Some(h) = self.dl_worker.take() {
+        let worker_opt = self.dl_worker.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some(h) = worker_opt {
             let _ = h.join();
         }
     }
@@ -1895,8 +1968,14 @@ fn u8_str(buf: &[u8]) -> String {
 
 fn write_u8_buf(dst: &mut [u8], val: &str) {
     dst.fill(0);
+    if dst.is_empty() || val.is_empty() {
+        return;
+    }
     let bytes = val.as_bytes();
-    let n = bytes.len().min(dst.len().saturating_sub(1));
+    let mut n = bytes.len().min(dst.len().saturating_sub(1));
+    while n > 0 && !val.is_char_boundary(n) {
+        n -= 1;
+    }
     dst[..n].copy_from_slice(&bytes[..n]);
 }
 

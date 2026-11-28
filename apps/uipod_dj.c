@@ -11,6 +11,7 @@
 
 #include <SDL_loadso.h>
 #include "audio.h"
+#include "codecs.h"
 #include "file.h"
 #include "kernel.h"
 #include "load_code.h"
@@ -58,8 +59,68 @@ static bool s_gapless_checked_for_track = false;
 static char s_checked_path[MAX_PATH] = "";
 static bool s_bypass_current_transition = false;
 static uint64_t s_dj_last_pcmbuf_frame = 0;
+static volatile int s_seek_promote_deck_b = 0;
 static char s_deck_a_path[MAX_PATH] = "";
 static char s_deck_b_path[MAX_PATH] = "";
+static struct uipod_dj_deck_meta s_deck_a_meta;
+static struct uipod_dj_deck_meta s_deck_b_meta;
+
+static void snapshot_deck_meta(struct uipod_dj_deck_meta *dst,
+                               const struct mp3entry *id3,
+                               uint32_t override_len_ms)
+{
+    if (!dst)
+        return;
+    memset(dst, 0, sizeof(*dst));
+    if (!id3 || !id3->path[0])
+        return;
+
+    strlcpy(dst->path, id3->path, sizeof(dst->path));
+    if (id3->title && id3->title[0])
+        strlcpy(dst->title, id3->title, sizeof(dst->title));
+    if (id3->artist && id3->artist[0])
+        strlcpy(dst->artist, id3->artist, sizeof(dst->artist));
+    else if (id3->albumartist && id3->albumartist[0])
+        strlcpy(dst->artist, id3->albumartist, sizeof(dst->artist));
+    if (id3->album && id3->album[0])
+        strlcpy(dst->album, id3->album, sizeof(dst->album));
+
+    dst->length_ms      = override_len_ms > 0 ? override_len_ms : (uint32_t)id3->length;
+    dst->sample_rate_hz = (uint32_t)id3->frequency;
+    dst->bitrate_kbps   = (uint32_t)id3->bitrate;
+    dst->codec_id       = (int32_t)id3->codectype;
+
+    const char *cname = get_codec_string(id3->codectype);
+    if (cname)
+        strlcpy(dst->codec_name, cname, sizeof(dst->codec_name));
+
+    if (uipod_rs_host_is_remote_uri(dst->path) &&
+        (!dst->title[0] || dst->length_ms == 0))
+    {
+        uint32_t rem_dur = 0;
+        uint32_t rem_kbps = 0;
+        uint32_t rem_sr = 0;
+        if (uipod_rs_host_fill_remote_metadata(
+                dst->path,
+                dst->title[0] ? NULL : dst->title,
+                dst->title[0] ? 0 : sizeof(dst->title),
+                dst->artist[0] ? NULL : dst->artist,
+                dst->artist[0] ? 0 : sizeof(dst->artist),
+                dst->album[0] ? NULL : dst->album,
+                dst->album[0] ? 0 : sizeof(dst->album),
+                &rem_dur,
+                &rem_kbps,
+                &rem_sr))
+        {
+            if (dst->length_ms == 0 && rem_dur > 0)
+                dst->length_ms = rem_dur;
+            if (dst->bitrate_kbps == 0 && rem_kbps > 0)
+                dst->bitrate_kbps = rem_kbps;
+            if (dst->sample_rate_hz == 0 && rem_sr > 0)
+                dst->sample_rate_hz = rem_sr;
+        }
+    }
+}
 
 static int16_t s_mix_out_buf[DJ_RENDER_CHUNK_FRAMES * 2];
 static int16_t s_spill_buf[DJ_RENDER_CHUNK_FRAMES * 2];
@@ -115,8 +176,54 @@ void uipod_dj_reset(void)
     s_checked_path[0] = '\0';
     s_deck_a_path[0] = '\0';
     s_deck_b_path[0] = '\0';
+    memset(&s_deck_a_meta, 0, sizeof(s_deck_a_meta));
+    memset(&s_deck_b_meta, 0, sizeof(s_deck_b_meta));
     __atomic_store_n(&s_dj_last_pcmbuf_frame, 0, __ATOMIC_RELEASE);
     uipod_rs_dj_reset();
+}
+
+void uipod_dj_on_seek(uint32_t target_ms, uint32_t duration_ms)
+{
+    s_defer_track_stamp = false;
+    s_gapless_checked_for_track = false;
+    s_bypass_current_transition = false;
+    s_checked_path[0] = '\0';
+    s_deck_a_path[0] = '\0';
+    s_deck_b_path[0] = '\0';
+    memset(&s_deck_a_meta, 0, sizeof(s_deck_a_meta));
+    memset(&s_deck_b_meta, 0, sizeof(s_deck_b_meta));
+    __atomic_store_n(&s_dj_last_pcmbuf_frame, 0, __ATOMIC_RELEASE);
+    uipod_rs_dj_on_seek(target_ms, duration_ms);
+}
+
+void uipod_dj_note_seek_promote_deck_b(bool promote)
+{
+    __atomic_store_n(&s_seek_promote_deck_b, promote ? 1 : 0, __ATOMIC_RELEASE);
+}
+
+bool uipod_dj_take_seek_promote_deck_b(void)
+{
+    return __atomic_exchange_n(&s_seek_promote_deck_b, 0, __ATOMIC_ACQ_REL) != 0;
+}
+
+bool uipod_dj_invalidate_next_track(void)
+{
+    struct uipod_rs_dj_playhead ph;
+    if (uipod_dj_query_playhead(&ph, NULL, NULL) && ph.is_deck_b_foreground != 0)
+    {
+        /* Deck B is already audible at the speaker; let it finish seamlessly. */
+        return false;
+    }
+
+    s_gapless_checked_for_track = false;
+    s_bypass_current_transition = false;
+    s_checked_path[0] = '\0';
+
+    if (uipod_rs_dj_get_phase() >= 2)
+    {
+        uipod_dj_reset();
+    }
+    return true;
 }
 
 static uint64_t current_speaker_pcmbuf_frame(uint64_t *out_hw_delay_frames)
@@ -145,14 +252,14 @@ bool uipod_dj_is_active(void)
     return current_speaker_pcmbuf_frame(NULL) < last_dj;
 }
 
-bool uipod_dj_query_playhead(struct uipod_rs_dj_playhead *out_ph,
-                             const char **out_deck_a_path,
-                             const char **out_deck_b_path)
+bool uipod_dj_query_playhead_meta(struct uipod_rs_dj_playhead *out_ph,
+                                  const struct uipod_dj_deck_meta **out_meta_a,
+                                  const struct uipod_dj_deck_meta **out_meta_b)
 {
-    if (out_deck_a_path)
-        *out_deck_a_path = s_deck_a_path;
-    if (out_deck_b_path)
-        *out_deck_b_path = s_deck_b_path;
+    if (out_meta_a)
+        *out_meta_a = &s_deck_a_meta;
+    if (out_meta_b)
+        *out_meta_b = &s_deck_b_meta;
     if (!out_ph)
         return false;
 
@@ -181,6 +288,17 @@ bool uipod_dj_query_playhead(struct uipod_rs_dj_playhead *out_ph,
     }
 
     return uipod_rs_dj_get_playhead_synced(out_ph, downstream_frames) != 0;
+}
+
+bool uipod_dj_query_playhead(struct uipod_rs_dj_playhead *out_ph,
+                             const char **out_deck_a_path,
+                             const char **out_deck_b_path)
+{
+    if (out_deck_a_path)
+        *out_deck_a_path = s_deck_a_path;
+    if (out_deck_b_path)
+        *out_deck_b_path = s_deck_b_path;
+    return uipod_dj_query_playhead_meta(out_ph, NULL, NULL);
 }
 
 static bool evaluate_bypass_for_track(const struct mp3entry *cur_id3)
@@ -317,6 +435,8 @@ void uipod_dj_process_codec_frames(const struct mp3entry *cur_id3,
                 (cur_id3 && cur_id3->path[0]) ? cur_id3->path : "",
                 sizeof(s_deck_a_path));
         s_deck_b_path[0] = '\0';
+        snapshot_deck_meta(&s_deck_a_meta, cur_id3, (uint32_t)len_ms);
+        memset(&s_deck_b_meta, 0, sizeof(s_deck_b_meta));
         __atomic_store_n(&s_dj_last_pcmbuf_frame,
                          pcmbuf_total_committed_frames(),
                          __ATOMIC_RELEASE);
@@ -354,6 +474,19 @@ void uipod_dj_process_codec_frames(const struct mp3entry *cur_id3,
             if (spilled == 0)
                 break;
             commit_dj_sink(sink_fn, s_spill_buf, (int)spilled, (unsigned long)spill_el_ms, off);
+        }
+        if (pcmbuf_is_lowdata() ||
+            mixer_channel_status(PCM_MIXER_CHAN_PLAYBACK) == CHANNEL_STOPPED)
+        {
+            for (int k = 0; k < 2; k++)
+            {
+                uint32_t pre_el_ms = 0;
+                size_t popped = uipod_rs_dj_pop_safe_premix_a_s16(
+                    s_spill_buf, DJ_RENDER_CHUNK_FRAMES, &pre_el_ms);
+                if (popped == 0)
+                    break;
+                commit_dj_sink(sink_fn, s_spill_buf, (int)popped, (unsigned long)pre_el_ms, off);
+            }
         }
         return;
     }
@@ -446,6 +579,7 @@ bool uipod_dj_on_auto_track_change(void)
     strlcpy(s_deck_b_path,
             (next_id3 && next_id3->path[0]) ? next_id3->path : "",
             sizeof(s_deck_b_path));
+    snapshot_deck_meta(&s_deck_b_meta, next_id3, (uint32_t)len_b_ms);
 
     float bpm_b = 0.0f, conf_b = 0.0f;
     uint32_t first_beat_b_ms = 0;
@@ -458,8 +592,8 @@ bool uipod_dj_on_auto_track_change(void)
     }
     uipod_rs_dj_set_intel_hints(0.0f, 0.0f, -1, bpm_b, conf_b, fb_b);
 
-    uipod_rs_dj_set_track_timing(0, 0, (uint32_t)len_b_ms);
     uipod_rs_dj_finish_deck_a_begin_deck_b(alb_b, trk_b, next_is_nsf ? 1 : 0);
+    uipod_rs_dj_set_track_timing(0, 0, s_deck_b_meta.length_ms);
     s_defer_track_stamp = true;
     return true;
 }
@@ -568,10 +702,12 @@ bool uipod_dj_on_manual_skip(void)
     strlcpy(s_deck_b_path,
             (next_id3 && next_id3->path[0]) ? next_id3->path : "",
             sizeof(s_deck_b_path));
+    snapshot_deck_meta(&s_deck_a_meta, cur_id3, (uint32_t)len_a_ms);
+    snapshot_deck_meta(&s_deck_b_meta, next_id3, (uint32_t)len_b_ms);
     uipod_rs_dj_begin_deck_a(sr, "", 0, 1, 1);
     uipod_rs_dj_set_track_timing((uint32_t)el_a_ms,
-                                 (uint32_t)len_a_ms,
-                                 (uint32_t)len_b_ms);
+                                 s_deck_a_meta.length_ms,
+                                 s_deck_b_meta.length_ms);
     uipod_rs_dj_push_deck_a_frames(peek_buf, got);
     uipod_rs_dj_finish_deck_a_begin_deck_b("", 0, 0);
     __atomic_store_n(&s_dj_last_pcmbuf_frame,

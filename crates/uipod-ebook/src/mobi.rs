@@ -531,12 +531,16 @@ pub(crate) fn extract_mobi_footnote_at(html: &str, str_pos: usize) -> Vec<String
     if str_pos >= html.len() {
         return Vec::new();
     }
-    let slice_end = (str_pos + 2400).min(html.len());
+    let mut start = str_pos.min(html.len());
+    while start > 0 && !html.is_char_boundary(start) {
+        start -= 1;
+    }
+    let slice_end = (start + 2400).min(html.len());
     let mut end = slice_end;
-    while end > str_pos && !html.is_char_boundary(end) {
+    while end > start && !html.is_char_boundary(end) {
         end -= 1;
     }
-    let window = &html[str_pos..end];
+    let window = html.get(start..end).unwrap_or("");
     let mut paras = Vec::new();
     let mut cur = String::new();
     let mut blocks_done = 0usize;

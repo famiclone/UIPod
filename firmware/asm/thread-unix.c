@@ -112,7 +112,7 @@ static int make_context(struct ctx *ctx, void (*f)(void), char *sp, size_t stack
      */
     sigemptyset(&sigs);
     sigaddset(&sigs, trampoline_sig);
-    sigprocmask(SIG_BLOCK, &sigs, &osigs);
+    pthread_sigmask(SIG_BLOCK, &sigs, &osigs);
     sa.sa_handler = trampoline;
     sigemptyset(&sa.sa_mask);
     sa.sa_flags = SA_ONSTACK;
@@ -181,10 +181,10 @@ static int make_context(struct ctx *ctx, void (*f)(void), char *sp, size_t stack
         sigaltstack(&oss, NULL);
 
     /*
-     * Restore the old trampoline_sig signal handler and mask
+     * Restore the old trampoline_sig signal handler and per-thread mask
      */
     sigaction(trampoline_sig, &osa, NULL);
-    sigprocmask(SIG_SETMASK, &osigs, NULL);
+    pthread_sigmask(SIG_SETMASK, &osigs, NULL);
 
     /*
      * Tell the trampoline and bootstrap function where to dump

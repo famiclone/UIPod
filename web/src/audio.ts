@@ -21,7 +21,8 @@ export interface DspParams {
   sat: number;       // 0..100
   hf: number;        // 0..100
   stopStart: boolean;
-  speed: number;     // 50..150 (%)
+  speed: number;           // 6..150 (%)
+  speedPermille?: number;  // 62..1500 (1000 = 1.0x, 62 = 1/16x)
   reverb?: boolean;
   reverbSize?: number;
   reverbDamp?: number;
@@ -104,16 +105,13 @@ const BUILTIN_TRACK_URLS: string[] = [
 const BUILTIN_TRACK_DURATIONS_SEC: number[] = [23.22, 23.325, 52.723, 65.907];
 
 const EQ_FREQS = [32, 64, 125, 250, 500, 1000, 2000, 4000, 8000, 16000];
+const FLAT_EQ_CURVE: number[] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
 
-const AUTOEQ_CURVES: number[][] = [
-  [0, 0, 0, 0, 0, 0, 0, 0, 0, 0],                           // 0: Off / Flat
-  [-4.5, -5.2, -4.0, -1.8, 0.4, 1.5, 2.2, 3.4, 1.8, 1.0],   // 1: Sony WH-1000XM4
-  [1.2, 0.8, -0.5, -1.0, 0.2, 0.8, 1.5, -1.2, 0.6, 1.5],    // 2: Moondrop Aria
-  [4.8, 3.2, 0.5, -1.4, -0.6, 0.0, 1.2, 1.8, 2.2, 1.6],     // 3: Sennheiser HD 650
-  [2.5, 0.5, -3.5, -3.0, -0.8, 0.6, 2.0, 3.8, 4.2, 3.0],    // 4: Koss Porta Pro
-  [1.0, 0.6, -0.8, -0.4, 0.0, 0.4, 1.0, -0.6, 1.4, 2.0],    // 5: AirPods Pro 2
-  [2.8, 2.2, 1.2, 0.4, -0.4, 0.0, 0.6, 1.2, -0.8, -1.4],    // 6: Studio Warm
-];
+function resolvePlaybackRate(dsp: DspParams): number {
+  if (dsp.fxEnabled === false) return 1.0;
+  const pm = typeof dsp.speedPermille === 'number' ? dsp.speedPermille : dsp.speed * 10;
+  return Math.max(0.062, Math.min(1.5, pm / 1000));
+}
 
 export class UIPodAudioEngine {
   private ctx: AudioContext | null = null;
@@ -465,11 +463,10 @@ export class UIPodAudioEngine {
     const now = this.ctx.currentTime;
 
     const eqActive = dsp.eq && !dsp.eqBypass;
-    const curve = eqActive
-      ? dsp.eqBands && dsp.eqBands.length === 10
+    const curve =
+      eqActive && dsp.eqBands && dsp.eqBands.length === 10
         ? dsp.eqBands.map((t) => t / 10)
-        : AUTOEQ_CURVES[dsp.autoeq % AUTOEQ_CURVES.length]
-      : AUTOEQ_CURVES[0];
+        : FLAT_EQ_CURVE;
     this.eqFilters.forEach((f, i) => {
       f.gain.setTargetAtTime(curve[i] ?? 0, now, 0.02);
     });
@@ -560,14 +557,16 @@ export class UIPodAudioEngine {
     }
 
     if (this.sourceNode && this.playing) {
-      const rate = fxOn ? Math.max(0.5, Math.min(1.5, dsp.speed / 100)) : 1.0;
+      const rate = resolvePlaybackRate(dsp);
       this.sourceNode.playbackRate.setTargetAtTime(rate, now, 0.04);
     }
   }
 
+  private scrubbingMute = false;
+
   public setVolume(norm: number): void {
     this.volumeNorm = Math.max(0, Math.min(1, norm));
-    if (this.masterGain && this.ctx) {
+    if (this.masterGain && this.ctx && !this.scrubbingMute) {
       const gain = this.volumeNorm === 0 ? 0 : Math.pow(this.volumeNorm, 2.1);
       this.masterGain.gain.setTargetAtTime(gain, this.ctx.currentTime, 0.02);
     }
@@ -1017,8 +1016,7 @@ export class UIPodAudioEngine {
         outR.fill(0);
         return;
       }
-      const fxOn = this.dsp.fxEnabled !== false;
-      const rate = fxOn ? Math.max(0.5, Math.min(1.5, this.dsp.speed / 100)) : 1.0;
+      const rate = resolvePlaybackRate(this.dsp);
       const pullFrames = rate === 1.0 ? frames : Math.max(1, Math.round(frames * rate));
       const s16 = openSource.renderS16(pullFrames);
       const gotFrames = Math.floor(s16.length / 2);
@@ -1105,7 +1103,7 @@ export class UIPodAudioEngine {
     src.connect(voiceGain).connect(this.eqFilters[0]);
 
     const fxOn = this.dsp.fxEnabled !== false;
-    const targetRate = fxOn ? Math.max(0.5, Math.min(1.5, this.dsp.speed / 100)) : 1.0;
+    const targetRate = resolvePlaybackRate(this.dsp);
     if (!skipMotorRamp && fxOn && this.dsp.tape && this.dsp.stopStart) {
       src.playbackRate.setValueAtTime(0.32, now);
       src.playbackRate.exponentialRampToValueAtTime(targetRate, now + 0.24);
@@ -1159,8 +1157,7 @@ export class UIPodAudioEngine {
         return;
       }
 
-      const fxOn = this.dsp.fxEnabled !== false;
-      const rate = fxOn ? Math.max(0.5, Math.min(1.5, this.dsp.speed / 100)) : 1.0;
+      const rate = resolvePlaybackRate(this.dsp);
       const pullFrames = rate === 1.0 ? frames : Math.max(1, Math.round(frames * rate));
       const s16 = entry.source.renderS16(pullFrames);
       const gotFrames = Math.floor(s16.length / 2);
@@ -1310,6 +1307,21 @@ export class UIPodAudioEngine {
   }
 
   public setSeekMotor(dir: number, enabled: boolean): void {
+    const scrubActive = dir !== 0;
+    if (scrubActive !== this.scrubbingMute) {
+      this.scrubbingMute = scrubActive;
+      if (this.masterGain && this.ctx) {
+        const now = this.ctx.currentTime;
+        const target = scrubActive
+          ? 0.0
+          : this.volumeNorm === 0
+            ? 0.0
+            : Math.pow(this.volumeNorm, 2.1);
+        this.masterGain.gain.cancelScheduledValues(now);
+        this.masterGain.gain.setValueAtTime(this.masterGain.gain.value, now);
+        this.masterGain.gain.linearRampToValueAtTime(target, now + 0.005);
+      }
+    }
     if (dir === 0 || !enabled) {
       if (this.seekGain && this.ctx) {
         const now = this.ctx.currentTime;
@@ -1442,7 +1454,7 @@ export class UIPodAudioEngine {
       return Math.max(0, Math.min(sec, this.currentDurSec || sec));
     }
     if (!this.playing || !this.ctx || !this.sourceNode) return this.offsetSec;
-    const rate = Math.max(0.5, Math.min(1.5, this.dsp.speed / 100));
+    const rate = resolvePlaybackRate(this.dsp);
     const elapsed = (this.ctx.currentTime - this.startCtxTime) * rate;
     const pos = this.offsetSec + elapsed;
     if (this.currentDurSec <= 0) return 0;

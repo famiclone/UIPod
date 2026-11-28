@@ -147,7 +147,7 @@ mod native {
     /// blocking socket/TLS I/O onto a worker `std::thread` while polling every `~5 ms` and
     /// invoking `yield_fn()` on the coroutine thread so audio playback never starves.
     pub fn register_coroutine_yield(yield_fn: Option<unsafe extern "C" fn()>) {
-        let mut guard = coroutine_slot().lock().unwrap();
+        let mut guard = coroutine_slot().lock().unwrap_or_else(|e| e.into_inner());
         *guard = Some(CoroutineHostHook {
             thread_id: thread::current().id(),
             yield_fn,
@@ -166,7 +166,7 @@ mod native {
 
     fn coroutine_yield_fn_if_current() -> Option<Option<unsafe extern "C" fn()>> {
         let cur = thread::current().id();
-        let guard = coroutine_slot().lock().unwrap();
+        let guard = coroutine_slot().lock().unwrap_or_else(|e| e.into_inner());
         guard
             .as_ref()
             .filter(|h| h.thread_id == cur)

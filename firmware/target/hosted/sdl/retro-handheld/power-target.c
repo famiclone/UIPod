@@ -123,7 +123,7 @@ static char* get_path(const char *env_key)
 
 /* The power thread asks for these every HZ/2, but each read is I2C to the PMIC.
  * Capacity moves ~1% in minutes; a plug-in may take a couple of seconds to show. */
-#define STATUS_REFRESH_TICKS   (2*HZ)
+#define STATUS_REFRESH_TICKS   (3*HZ)
 #define CAPACITY_REFRESH_TICKS (10*HZ)
 
 /* True, restamping *read_at, when a reading taken then (0 = never) is due. */
@@ -273,14 +273,22 @@ unsigned int power_input_status(void)
 }
 
 /* A computer has enumerated the USB gadget (MTP/adb): the UDC reads
- * "configured" then, never on a wall charger. */
+ * "configured" then, never on a wall charger. Throttled to STATUS_REFRESH_TICKS
+ * so callers never hammer sysfs on every frame. */
 bool retrohh_usb_host_connected(void)
 {
-    char *path = get_path("UDC_STATE");
-    char state[16] = {0};
+    static long read_at;
+    static bool connected;
 
-    return path && sysfs_get_string(path, state, sizeof state)
-        && !strncmp(state, "configured", 10);
+    if (refresh_due(&read_at, STATUS_REFRESH_TICKS))
+    {
+        char *path = get_path("UDC_STATE");
+        char state[16] = {0};
+
+        connected = path && sysfs_get_string(path, state, sizeof state)
+            && !strncmp(state, "configured", 10);
+    }
+    return connected;
 }
 
 unsigned int power_get_battery_capacity(void)
@@ -308,6 +316,36 @@ unsigned int power_get_battery_capacity(void)
 #define CPU_FREQ_MIN_KHZ  408000   /* idle floor for Dynamic */
 #define CPU_FREQ_MAX_KHZ  2000000  /* A133 top step */
 
+/* Exact verified Allwinner A133P (`tg5040`) cpufreq steps (matching `power_menu.c`). */
+static const int k_a133_valid_freqs[] = {
+    408000, 600000, 816000, 1008000, 1200000,
+    1416000, 1608000, 1800000, 2000000
+};
+#define A133_NUM_VALID_FREQS \
+    ((int)(sizeof(k_a133_valid_freqs) / sizeof(k_a133_valid_freqs[0])))
+
+static int snap_valid_a133_khz(int khz)
+{
+    if (khz <= 0)
+        return 0;
+    for (int i = 0; i < A133_NUM_VALID_FREQS; i++)
+    {
+        if (k_a133_valid_freqs[i] >= khz)
+            return k_a133_valid_freqs[i];
+    }
+    return k_a133_valid_freqs[A133_NUM_VALID_FREQS - 1];
+}
+
+static bool is_exact_valid_a133_khz(int khz)
+{
+    for (int i = 0; i < A133_NUM_VALID_FREQS; i++)
+    {
+        if (k_a133_valid_freqs[i] == khz)
+            return true;
+    }
+    return false;
+}
+
 /* This file is the SINGLE owner of the CPU Frequency policy (Settings -> Power
  * -> CPU): the two modes are defined here once, persisted here, and applied here
  * both at startup (retrohh_cpu_apply_saved) and on a live menu change. launch.sh
@@ -320,14 +358,15 @@ unsigned int power_get_battery_capacity(void)
  * clock is fixed at the chosen step (no scaling up or down). */
 static void cpu_set_freq(int khz)
 {
-    if (khz <= 0)
+    int safe_khz = snap_valid_a133_khz(khz);
+    if (safe_khz <= 0)
         return;
-    char gov[] = "performance";          /* holds scaling_max_freq, = khz here */
+    char gov[] = "performance";          /* holds scaling_max_freq, = safe_khz here */
     sysfs_set_string(CPUFREQ_POLICY "/scaling_governor", gov);
-    /* lower the floor first so min<=max always holds, then pin both to khz */
+    /* lower the floor first so min<=max always holds, then pin both to safe_khz */
     sysfs_set_int(CPUFREQ_POLICY "/scaling_min_freq", CPU_FREQ_MIN_KHZ);
-    sysfs_set_int(CPUFREQ_POLICY "/scaling_max_freq", khz);
-    sysfs_set_int(CPUFREQ_POLICY "/scaling_min_freq", khz);
+    sysfs_set_int(CPUFREQ_POLICY "/scaling_max_freq", safe_khz);
+    sysfs_set_int(CPUFREQ_POLICY "/scaling_min_freq", safe_khz);
 }
 
 /* Trimpod "Dynamic": the tuned `interactive` governor across the full range --
@@ -352,8 +391,9 @@ static void cpu_set_dynamic(void)
 
 /* The user's choice in kHz (0 = Dynamic).  Holds override it without changing
  * it; each is independent, and the choice returns only once none is active. */
-static int cpu_choice_khz;
+static int      cpu_choice_khz;
 static unsigned cpu_holds;
+static int      s_applied_khz = -1; /* -1 = untouched cold-boot system governor */
 #define CPU_HOLD_VISUALIZER 1   /* Dynamic: a low pin can't keep up with projectM */
 #define CPU_HOLD_COPY       2   /* pinned, and wins: see usb_copy_track() */
 #define CPU_COPY_KHZ        1800000
@@ -362,12 +402,27 @@ static void cpu_apply(void)
 {
     if (sdl_window_is_headless())
         return;
+
+    int target_khz;
     if (cpu_holds & CPU_HOLD_COPY)
-        cpu_set_freq(CPU_COPY_KHZ);
+        target_khz = CPU_COPY_KHZ;
     else if ((cpu_holds & CPU_HOLD_VISUALIZER) || cpu_choice_khz <= 0)
+        target_khz = 0;
+    else
+        target_khz = snap_valid_a133_khz(cpu_choice_khz);
+
+    if (target_khz == s_applied_khz)
+        return;
+    /* Do not switch governor to interactive on cold boot when neither user nor
+     * a temporary hold has ever modified cpufreq (`s_applied_khz == -1`). */
+    if (target_khz == 0 && s_applied_khz == -1)
+        return;
+
+    if (target_khz == 0)
         cpu_set_dynamic();
     else
-        cpu_set_freq(cpu_choice_khz);
+        cpu_set_freq(target_khz);
+    s_applied_khz = target_khz;
 }
 
 static void cpu_hold(unsigned hold, bool on)
@@ -402,25 +457,36 @@ int retrohh_cpu_get_choice(void)
 }
 
 /* Menu change: persisted for retrohh_cpu_apply_saved, and live unless a hold
- * has the CPU.  khz <= 0 -> Dynamic; otherwise the pinned step in kHz. */
+ * has the CPU.  khz <= 0 -> Dynamic; otherwise a verified A133 step in kHz. */
 void retrohh_cpu_set_choice(int khz)
 {
-    cpu_choice_khz = khz > 0 ? khz : 0;
-    cpu_apply();
+    int valid_khz = snap_valid_a133_khz(khz);
+    cpu_choice_khz = valid_khz;
+    if (valid_khz == 0 && s_applied_khz == -1 && cpu_holds == 0)
+    {
+        /* Explicit user selection of Dynamic: apply once cleanly. */
+        cpu_set_dynamic();
+        s_applied_khz = 0;
+    }
+    else
+    {
+        cpu_apply();
+    }
 
     int fd = open(CPU_FREQ_FILE, O_WRONLY | O_CREAT | O_TRUNC, 0666);
     if (fd < 0)
         return;
     char buf[16];
-    int n = (khz <= 0) ? snprintf(buf, sizeof buf, "dynamic\n")
-                       : snprintf(buf, sizeof buf, "%d\n", khz);
+    int n = (valid_khz <= 0) ? snprintf(buf, sizeof buf, "dynamic\n")
+                             : snprintf(buf, sizeof buf, "%d\n", valid_khz);
     if (n > 0)
         write(fd, buf, n);
     close(fd);
 }
 
-/* Apply the persisted CPU Frequency choice. Called once at app startup; the menu
- * applies live on change. Default (no saved file) is Dynamic. */
+/* Load the persisted CPU Frequency choice at startup. Default (no saved file or
+ * "dynamic") leaves NextUI's cpufreq state completely untouched on cold boot;
+ * only an explicit verified A133 step from `cpu_freq.txt` writes cpufreq. */
 void retrohh_cpu_apply_saved(void)
 {
     char buf[16] = {0};
@@ -431,10 +497,15 @@ void retrohh_cpu_apply_saved(void)
         int r = read(fd, buf, sizeof buf - 1);
         close(fd);
         if (r > 0)
-            khz = atoi(buf);             /* "dynamic" -> 0 */
+        {
+            int parsed = atoi(buf);      /* "dynamic" -> 0 */
+            if (is_exact_valid_a133_khz(parsed))
+                khz = parsed;
+        }
     }
-    cpu_choice_khz = khz > 0 ? khz : 0;
-    cpu_apply();
+    cpu_choice_khz = khz;
+    if (cpu_choice_khz > 0)
+        cpu_apply();
 }
 
 /* ---- Trimpod: Charge Limit (Settings -> Power) --------------------------- *

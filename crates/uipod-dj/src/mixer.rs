@@ -81,6 +81,7 @@ pub struct DualDeckMixer {
     deck_a_capture_start_frame: u64,
     deck_a_duration_ms: u64,
     deck_b_duration_ms: u64,
+    seek_anchor_ms: Option<u32>,
     deck_a_spilled_frames: u64,
     deck_a_emitted_spill_frames: u64,
     deck_b_compacted_frames: u64,
@@ -149,6 +150,7 @@ impl DualDeckMixer {
             deck_a_capture_start_frame: 0,
             deck_a_duration_ms: 0,
             deck_b_duration_ms: 0,
+            seek_anchor_ms: None,
             deck_a_spilled_frames: 0,
             deck_a_emitted_spill_frames: 0,
             deck_b_compacted_frames: 0,
@@ -229,6 +231,24 @@ impl DualDeckMixer {
         self.total_emitted_frames
     }
 
+    #[inline]
+    pub fn has_playhead_history(&self) -> bool {
+        self.phase != MixerPhase::Idle || !self.playhead_spans.is_empty()
+    }
+
+    /// Flush 100% of internal capture/premix/spill rings on user seek and re-anchor
+    /// Deck A's timing floor at `target_ms` so post-seek playback emits immediately
+    /// without subtracting pre-seek or unprimed buffer capacity.
+    pub fn on_seek(&mut self, target_ms: u32, deck_a_duration_ms: u32) {
+        self.reset();
+        self.seek_anchor_ms = Some(target_ms);
+        self.deck_a_capture_start_frame =
+            ((target_ms as u64) * (self.sample_rate as u64)) / 1000;
+        if deck_a_duration_ms > 0 {
+            self.deck_a_duration_ms = deck_a_duration_ms as u64;
+        }
+    }
+
     /// Supply source track timing (`Deck A` capture-start elapsed & full track duration, `Deck B` full duration)
     /// so `PlayheadSnapshot` and chunk timestamps report exact `elapsed_ms` / `remaining_ms`.
     pub fn set_track_timing(
@@ -237,10 +257,17 @@ impl DualDeckMixer {
         deck_a_duration_ms: u32,
         deck_b_duration_ms: u32,
     ) {
-        if deck_a_duration_ms > 0 || self.phase == MixerPhase::CapturingDeckA {
+        if deck_a_duration_ms > 0 || deck_a_start_ms > 0 {
             self.deck_a_capture_start_frame =
                 ((deck_a_start_ms as u64) * (self.sample_rate as u64)) / 1000;
-            self.deck_a_duration_ms = deck_a_duration_ms as u64;
+            if deck_a_duration_ms > 0 {
+                self.deck_a_duration_ms = deck_a_duration_ms as u64;
+            }
+            if let Some(seek_ms) = self.seek_anchor_ms {
+                if deck_a_start_ms + 1_000 < seek_ms {
+                    self.seek_anchor_ms = None;
+                }
+            }
         }
         if deck_b_duration_ms > 0 {
             self.deck_b_duration_ms = deck_b_duration_ms as u64;
@@ -266,6 +293,7 @@ impl DualDeckMixer {
         self.deck_a_capture_start_frame = 0;
         self.deck_a_duration_ms = 0;
         self.deck_b_duration_ms = 0;
+        self.seek_anchor_ms = None;
         self.deck_a_spilled_frames = 0;
         self.deck_a_emitted_spill_frames = 0;
         self.deck_b_compacted_frames = 0;
@@ -301,6 +329,7 @@ impl DualDeckMixer {
         self.deck_a_cursor = 0;
         self.deck_b_cursor = 0;
         self.deck_b_eof = false;
+        self.seek_anchor_ms = None;
         self.manual_quick_cut = false;
         self.deck_b_is_native_nsf = false;
         self.hint_bpm_a = None;
@@ -371,6 +400,7 @@ impl DualDeckMixer {
         shuffle_active: bool,
         manual_quick_cut: bool,
     ) {
+        let prev_seek_anchor = self.seek_anchor_ms;
         self.ensure_sample_rate(sample_rate);
         self.deck_a_pcm.clear();
         self.deck_b_pcm.clear();
@@ -379,9 +409,16 @@ impl DualDeckMixer {
         self.deck_a_cursor = 0;
         self.deck_b_cursor = 0;
         self.deck_b_eof = false;
-        self.deck_a_capture_start_frame = 0;
+        self.deck_a_capture_start_frame = prev_seek_anchor
+            .map(|ms| ((ms as u64) * (self.sample_rate as u64)) / 1000)
+            .unwrap_or(0);
         self.deck_a_duration_ms = 0;
         self.deck_b_duration_ms = 0;
+        self.seek_anchor_ms = if manual_quick_cut {
+            None
+        } else {
+            prev_seek_anchor
+        };
         self.deck_a_spilled_frames = 0;
         self.deck_a_emitted_spill_frames = 0;
         self.deck_b_compacted_frames = 0;
@@ -410,8 +447,61 @@ impl DualDeckMixer {
         if even_len == 0 {
             return;
         }
-        let max_samples = (self.sample_rate as usize) * Self::MAX_DECK_A_SECONDS * 2;
-        let total = self.deck_a_pcm.len() + even_len;
+        let sr = self.sample_rate as usize;
+        let max_tail_frames = if self.seek_anchor_ms.is_some() {
+            match self.cfg.length {
+                crate::TransitionLength::Short4Bars => sr * 9,
+                crate::TransitionLength::Club8Bars => sr * 13,
+                crate::TransitionLength::Long12s => sr * 13,
+            }
+        } else {
+            sr * Self::MAX_DECK_A_SECONDS
+        };
+
+        let mut src = &stereo_s16[..even_len];
+        if self.deck_a_duration_ms > 0 {
+            let known_dur_frames =
+                (self.deck_a_duration_ms * (self.sample_rate as u64)) / 1000;
+            let tail_start_frame = known_dur_frames.saturating_sub(max_tail_frames as u64);
+            let cur_start_frame = self.deck_a_capture_start_frame + self.deck_a_spilled_frames;
+            let in_a_frames = (self.deck_a_pcm.len() / 2) as u64;
+            let cur_end_frame = cur_start_frame + in_a_frames;
+            if cur_start_frame < tail_start_frame {
+                if self.spill_cursor > 0 {
+                    let drop_s = (self.spill_cursor * 2).min(self.spill_pcm.len());
+                    self.spill_pcm.drain(..drop_s);
+                    self.spill_cursor = 0;
+                }
+                if in_a_frames > 0 {
+                    let spill_a = ((tail_start_frame - cur_start_frame) as usize)
+                        .min(self.deck_a_pcm.len() / 2);
+                    if spill_a > 0 {
+                        self.spill_pcm
+                            .extend_from_slice(&self.deck_a_pcm[..spill_a * 2]);
+                        self.deck_a_pcm.drain(..spill_a * 2);
+                        self.deck_a_spilled_frames += spill_a as u64;
+                    }
+                }
+                if self.deck_a_pcm.is_empty() && cur_end_frame < tail_start_frame {
+                    let in_frames = src.len() / 2;
+                    let immediate_frames =
+                        ((tail_start_frame - cur_end_frame) as usize).min(in_frames);
+                    if immediate_frames > 0 {
+                        self.spill_pcm
+                            .extend_from_slice(&src[..immediate_frames * 2]);
+                        self.deck_a_spilled_frames += immediate_frames as u64;
+                        src = &src[immediate_frames * 2..];
+                    }
+                }
+            }
+        }
+        if src.is_empty() {
+            return;
+        }
+
+        let max_samples = max_tail_frames * 2;
+        let rem_len = src.len();
+        let total = self.deck_a_pcm.len() + rem_len;
         if total > max_samples {
             let overflow = total - max_samples;
             // Compact already-popped spill prefix before appending new overflow
@@ -428,17 +518,17 @@ impl DualDeckMixer {
             }
             let rem_overflow = overflow.saturating_sub(from_a) & !1;
             if rem_overflow > 0 {
-                let spill_from_src = rem_overflow.min(even_len);
-                self.spill_pcm.extend_from_slice(&stereo_s16[..spill_from_src]);
+                let spill_from_src = rem_overflow.min(rem_len);
+                self.spill_pcm.extend_from_slice(&src[..spill_from_src]);
                 self.deck_a_spilled_frames += (spill_from_src / 2) as u64;
-                if spill_from_src < even_len {
+                if spill_from_src < rem_len {
                     self.deck_a_pcm
-                        .extend_from_slice(&stereo_s16[spill_from_src..even_len]);
+                        .extend_from_slice(&src[spill_from_src..rem_len]);
                 }
                 return;
             }
         }
-        self.deck_a_pcm.extend_from_slice(&stereo_s16[..even_len]);
+        self.deck_a_pcm.extend_from_slice(src);
     }
 
     /// Pop up to `out_s16.len() / 2` older spilled `Deck A` stereo frames in exact sample order,
@@ -464,7 +554,7 @@ impl DualDeckMixer {
         self.deck_a_emitted_spill_frames += n as u64;
         let a1 = (self.deck_a_capture_start_frame + self.deck_a_emitted_spill_frames) as f64;
         self.record_span(n, false, a0, a1, 0.0, 0.0, DjTelemetry::default());
-        (n, self.frames_to_ms(a1))
+        (n, self.frames_to_ms(a0))
     }
 
     /// Append decoded `Deck A` stereo S16 frames during `CapturingDeckA`, invoking `spill_cb`
@@ -562,7 +652,7 @@ impl DualDeckMixer {
         if self.spill_cursor * 2 < self.spill_pcm.len() {
             return self.pop_spill_s16(out_s16);
         }
-        if self.phase != MixerPhase::CapturingDeckB {
+        if !matches!(self.phase, MixerPhase::CapturingDeckA | MixerPhase::CapturingDeckB) {
             return (0, 0);
         }
         let sr = self.sample_rate as usize;
@@ -609,13 +699,20 @@ impl DualDeckMixer {
         self.track_num_b = track_num_b;
         self.deck_b_is_native_nsf = deck_b_is_native_nsf;
 
-        // Anchor `deck_a_capture_start_frame` against known `deck_a_duration_ms` if codec packet
-        // timestamps overshot slightly at capture start, guaranteeing Deck A never hits 0:00 early!
+        // Anchor `deck_a_capture_start_frame` against known `deck_a_duration_ms` ONLY for tiny
+        // (`<= 1.0s`) codec packet-timestamp overshoot when no spill/seek has occurred, guaranteeing
+        // Deck A never hits 0:00 early AND never shifts a post-seek playhead backward by 20-30s!
         let captured_a_frames = self.deck_a_spilled_frames + (self.deck_a_pcm.len() / 2) as u64;
-        if self.deck_a_duration_ms > 0 {
+        if self.deck_a_duration_ms > 0
+            && self.seek_anchor_ms.is_none()
+            && self.deck_a_emitted_spill_frames == 0
+        {
             let known_dur_frames =
                 (self.deck_a_duration_ms * (self.sample_rate as u64)) / 1000;
-            if self.deck_a_capture_start_frame + captured_a_frames > known_dur_frames {
+            let total_est = self.deck_a_capture_start_frame + captured_a_frames;
+            if total_est > known_dur_frames
+                && (total_est - known_dur_frames) <= (self.sample_rate as u64)
+            {
                 self.deck_a_capture_start_frame =
                     known_dur_frames.saturating_sub(captured_a_frames);
             }
@@ -830,6 +927,10 @@ impl DualDeckMixer {
     /// Compute the exact speaker-front playhead & telemetry given `downstream_frames`
     /// of rendered audio still queued between `DualDeckMixer` and the hardware DAC.
     pub fn playhead_at_delay_frames(&self, downstream_frames: usize) -> PlayheadSnapshot {
+        let min_seek_a_frame = self
+            .seek_anchor_ms
+            .map(|ms| ((ms as f64) * (self.sample_rate as f64)) / 1000.0)
+            .unwrap_or(0.0);
         let ds_u64 = downstream_frames as u64;
         if ds_u64 > self.total_emitted_frames {
             let pre_roll = (ds_u64 - self.total_emitted_frames) as f64;
@@ -838,7 +939,7 @@ impl DualDeckMixer {
                 .front()
                 .map(|s| s.a_frame_start)
                 .unwrap_or(self.deck_a_capture_start_frame as f64);
-            let a_frame = (anchor_a - pre_roll).max(0.0);
+            let a_frame = (anchor_a - pre_roll).max(min_seek_a_frame);
             let a_el = self.frames_to_ms(a_frame);
             let a_rem = if self.deck_a_duration_ms > 0 {
                 (self.deck_a_duration_ms.saturating_sub(a_el as u64)) as u32
@@ -909,7 +1010,7 @@ impl DualDeckMixer {
             )
         };
 
-        let a_el = self.frames_to_ms(a_frame);
+        let a_el = self.frames_to_ms(a_frame.max(min_seek_a_frame));
         let b_el = self.frames_to_ms(b_frame);
         let a_rem = if self.deck_a_duration_ms > 0 {
             (self.deck_a_duration_ms.saturating_sub(a_el as u64)) as u32

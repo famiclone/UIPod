@@ -20,6 +20,9 @@
 #include "power.h"
 #include "rbversion.h"
 #include "system.h"
+#ifdef HAVE_SDL
+#include "system-sdl.h"
+#endif
 
 static char panic_buf[256];
 
@@ -40,8 +43,12 @@ void panicf(const char *fmt, ...)
 
     DEBUGF("%s\n", panic_buf);
 
+#ifdef HAVE_SDL
+    sim_emergency_exit(1);
+#else
     system_exception_wait();
     system_reboot();
     while (1)
         ;
+#endif
 }

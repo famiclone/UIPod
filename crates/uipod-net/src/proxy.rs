@@ -65,7 +65,7 @@ fn handle_proxy_client(
 
     let is_aborted = || -> bool {
         let (mtx, _) = &*shared;
-        let g = mtx.lock().unwrap();
+        let g = mtx.lock().unwrap_or_else(|e| e.into_inner());
         !g.running || g.gen != my_gen
     };
 
@@ -209,7 +209,7 @@ fn handle_proxy_client(
     let _ = client.shutdown(std::net::Shutdown::Both);
 
     let (mtx, cv) = &*shared;
-    let mut g = mtx.lock().unwrap();
+    let mut g = mtx.lock().unwrap_or_else(|e| e.into_inner());
     g.active_clients = g.active_clients.saturating_sub(1);
     if g.active_clients == 0 {
         cv.notify_all();
@@ -268,7 +268,7 @@ pub fn proxy_start(
         .spawn(move || loop {
             {
                 let (mtx, _) = &*shared_accept;
-                if !mtx.lock().unwrap().running {
+                if !mtx.lock().unwrap_or_else(|e| e.into_inner()).running {
                     break;
                 }
             }
@@ -276,7 +276,7 @@ pub fn proxy_start(
                 Ok((stream, _)) => {
                     let (my_gen, cfg_snap) = {
                         let (mtx, _) = &*shared_accept;
-                        let mut g = mtx.lock().unwrap();
+                        let mut g = mtx.lock().unwrap_or_else(|e| e.into_inner());
                         if !g.running {
                             break;
                         }
@@ -302,7 +302,7 @@ pub fn proxy_start(
                         .is_err()
                     {
                         let (mtx, cv) = &*shared_accept;
-                        let mut g = mtx.lock().unwrap();
+                        let mut g = mtx.lock().unwrap_or_else(|e| e.into_inner());
                         g.active_clients = g.active_clients.saturating_sub(1);
                         if g.active_clients == 0 {
                             cv.notify_all();
@@ -319,7 +319,7 @@ pub fn proxy_start(
         })
         .map_err(|e| NetError::Io(format!("Proxy thread failed: {e}")))?;
 
-    *proxy_slot().lock().unwrap() = Some(ProxyController {
+    *proxy_slot().lock().unwrap_or_else(|e| e.into_inner()) = Some(ProxyController {
         shared,
         listen_port,
         accept_thread: Some(accept_thread),
@@ -332,23 +332,23 @@ pub fn proxy_set_path(path_and_query: &str) {
     if path_and_query.is_empty() {
         return;
     }
-    if let Some(ctrl) = proxy_slot().lock().unwrap().as_ref() {
+    if let Some(ctrl) = proxy_slot().lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
         let (mtx, _) = &*ctrl.shared;
-        let mut g = mtx.lock().unwrap();
+        let mut g = mtx.lock().unwrap_or_else(|e| e.into_inner());
         g.cfg.path_and_query = path_and_query.to_string();
         g.gen = g.gen.wrapping_add(1);
     }
 }
 
 pub fn proxy_stop() {
-    let maybe_ctrl = proxy_slot().lock().unwrap().take();
+    let maybe_ctrl = proxy_slot().lock().unwrap_or_else(|e| e.into_inner()).take();
     let Some(mut ctrl) = maybe_ctrl else {
         return;
     };
 
     {
         let (mtx, _) = &*ctrl.shared;
-        let mut g = mtx.lock().unwrap();
+        let mut g = mtx.lock().unwrap_or_else(|e| e.into_inner());
         g.running = false;
         g.gen = g.gen.wrapping_add(1);
     }
@@ -364,7 +364,7 @@ pub fn proxy_stop() {
     }
 
     let (mtx, cv) = &*ctrl.shared;
-    let mut g = mtx.lock().unwrap();
+    let mut g = mtx.lock().unwrap_or_else(|e| e.into_inner());
     let wait_deadline = Instant::now() + Duration::from_secs(2);
     while g.active_clients > 0 && Instant::now() < wait_deadline {
         let (ng, _) = cv

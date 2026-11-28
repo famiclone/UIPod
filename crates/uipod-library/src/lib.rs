@@ -102,6 +102,42 @@ mod tests {
         rom
     }
 
+    fn build_synthetic_nsfe_with_plst(
+        game: &str,
+        artist: &str,
+        copyright: &str,
+        chip_flags: u8,
+    ) -> Vec<u8> {
+        let mut out = Vec::from(&b"NSFE"[..]);
+        let push_chunk = |dst: &mut Vec<u8>, id: &[u8; 4], payload: &[u8]| {
+            dst.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+            dst.extend_from_slice(id);
+            dst.extend_from_slice(payload);
+        };
+        let mut info = vec![0u8; 10];
+        info[0..2].copy_from_slice(&0x8000u16.to_le_bytes());
+        info[2..4].copy_from_slice(&0x8000u16.to_le_bytes());
+        info[4..6].copy_from_slice(&0x8003u16.to_le_bytes());
+        info[6] = 0;
+        info[7] = chip_flags;
+        info[8] = 3; // 3 subtracks (2 in plst = Music, #2 omitted = Sfx)
+        info[9] = 0;
+        push_chunk(&mut out, b"INFO", &info);
+        // Deliberately put an infinite 6502 `JMP $8000` (`4C 00 80`) in DATA to prove zero CPU emulation runs during scan!
+        push_chunk(&mut out, b"DATA", &[0x4C, 0x00, 0x80, 0x60]);
+        push_chunk(&mut out, b"plst", &[0, 1]);
+        let mut auth = Vec::new();
+        auth.extend_from_slice(game.as_bytes());
+        auth.push(0);
+        auth.extend_from_slice(artist.as_bytes());
+        auth.push(0);
+        auth.extend_from_slice(copyright.as_bytes());
+        auth.push(0);
+        push_chunk(&mut out, b"auth", &auth);
+        push_chunk(&mut out, b"NEND", &[]);
+        out
+    }
+
     #[test]
     fn full_scan_incremental_skip_nsf_expansion_crc32_recovery_and_sqlite_cleanup() {
         let tmp = std::env::temp_dir().join(format!("uipod_lib_test_{}", std::process::id()));
@@ -117,17 +153,31 @@ mod tests {
         std::fs::write(&stale_sqlite, b"SQLite format 3\0").unwrap();
         std::fs::write(&stale_wal, b"stale wal").unwrap();
 
-        // Write WAV + SPC + multi-subtrack NSF
+        // Write WAV + SPC + header-inspected NSFE (2 Music + 1 Sfx) + header-only 128B v1 NSF
         std::fs::write(
             music_dir.join("01_Intro.wav"),
             build_minimal_wav_with_riff_info(44_100, 44_100 * 3),
         )
         .unwrap();
         std::fs::write(
-            music_dir.join("Castlevania.nsf"),
-            build_synthetic_nsf("Castlevania", "Kinuyo Yamashita", "1986 Konami", ChipFlags::VRC6),
+            music_dir.join("Castlevania.nsfe"),
+            build_synthetic_nsfe_with_plst(
+                "Castlevania",
+                "Kinuyo Yamashita",
+                "1986 Konami",
+                ChipFlags::VRC6,
+            ),
         )
         .unwrap();
+        let mut v1_nsf = build_synthetic_nsf(
+            "Mega Man 2",
+            "Takashi Tateishi",
+            "1988 Capcom",
+            0,
+        );
+        v1_nsf[0x06] = 1; // 1 Music subtrack, infinite loop PRG to verify header-only 128B read
+        v1_nsf[0x80..0x83].copy_from_slice(&[0x4C, 0x00, 0x80]);
+        std::fs::write(music_dir.join("MegaMan2.nsf"), &v1_nsf).unwrap();
 
         let mut spc = vec![0u8; 0x100];
         spc[..27].copy_from_slice(b"SNES-SPC700 Sound File Data");
@@ -149,17 +199,21 @@ mod tests {
             category: CAT_MUSIC,
         }];
 
-        // 1. Full initial scan: 1 WAV + 1 SPC + 3 NSF subtracks = 5 rows (4 playable Music, 1 SFX)
+        // 1. Full initial scan: 1 WAV + 1 SPC + 3 NSFE subtracks + 1 NSF v1 = 6 rows (5 Music, 1 SFX)
         let touched = coord.scan_blocking(&roots, false);
-        assert_eq!(touched, 5);
+        assert_eq!(touched, 6);
         assert!(index_path.exists());
 
         let snap = coord.snapshot();
-        assert_eq!(snap.tracks.len(), 5);
-        assert_eq!(snap.music_count(), 4); // SFX #2 excluded from playable music!
+        assert_eq!(snap.tracks.len(), 6);
+        assert_eq!(snap.music_count(), 5); // SFX #2 excluded from playable music!
         assert_eq!(
-            snap.nsf_music_count(&music_dir.join("Castlevania.nsf").to_string_lossy()),
+            snap.nsf_music_count(&music_dir.join("Castlevania.nsfe").to_string_lossy()),
             Some(2)
+        );
+        assert_eq!(
+            snap.nsf_music_count(&music_dir.join("MegaMan2.nsf").to_string_lossy()),
+            Some(1)
         );
 
         // 2. Incremental scan with zero file changes -> 0 touched rows, < 50 ms!
@@ -180,7 +234,7 @@ mod tests {
             "Corrupt CRC32 must fail open and trigger clean recovery"
         );
         assert!(!index_path.exists(), "Corrupt index file must be removed");
-        assert_eq!(coord2.scan_blocking(&roots, false), 5);
+        assert_eq!(coord2.scan_blocking(&roots, false), 6);
         assert!(LibraryIndex::load_from_file(&index_path).is_ok());
 
         let _ = std::fs::remove_dir_all(&tmp);
@@ -369,6 +423,229 @@ mod tests {
         // In offline mode, uncached Navidrome stream is filtered out automatically
         let merged_offline = MergedCatalogView::build(&local, &nav, &jf, true, 1, 1);
         assert_eq!(merged_offline.tracks.len(), 1);
+    }
+
+    #[test]
+    fn cyrillic_cjk_emoji_70kb_tags_appledouble_and_symlink_loop_zero_panic() {
+        // 1. Direct `make_sort_artist` boundary regression checks (`index.rs:147` crash case!)
+        assert_eq!(make_sort_artist("DJ Хвиля"), "dj хвиля"); // 'Х' spans bytes 3..5!
+        assert_eq!(make_sort_artist("А. Хливнюк"), "а. хливнюк");
+        assert_eq!(make_sort_artist("Океан Ельзи"), "океан ельзи");
+        assert_eq!(make_sort_artist("ДахаБраха"), "дахабраха");
+        assert_eq!(make_sort_artist("The Хвиля"), "хвиля");
+        assert_eq!(make_sort_artist("THE 植松伸夫"), "植松伸夫");
+        assert_eq!(make_sort_artist("植松伸夫"), "植松伸夫"); // 3-byte CJK spanning bytes 3..6!
+        assert_eq!(make_sort_artist("光田康典"), "光田康典");
+        assert_eq!(make_sort_artist("Я"), "я"); // 1-char Cyrillic (2 bytes)
+        assert_eq!(make_sort_artist("Її"), "її"); // 2-char Cyrillic (4 bytes)
+        assert_eq!(make_sort_artist("Хор"), "хор"); // 3-char Cyrillic (6 bytes)
+        assert_eq!(make_sort_artist("🎧Хвиля"), "🎧хвиля"); // 4-byte emoji at 0..4!
+
+        // 2. 70 KB multi-byte Cyrillic + CJK + Emoji tag truncation in `StringArenaBuilder`
+        //    (constructs a string where byte 65535 lands inside a multi-byte UTF-8 character)
+        let mut huge_tag = String::from("А"); // 2 bytes -> shifts subsequent 3-byte/4-byte chars across 65535
+        while huge_tag.len() < 70 * 1024 {
+            huge_tag.push_str("Хвиля植松🎧");
+        }
+        assert!(huge_tag.len() >= 70 * 1024);
+
+        let mut arena_b = StringArenaBuilder::with_capacity(128 * 1024, 32);
+        let artist_cases = [
+            "DJ Хвиля",
+            "А. Хливнюк",
+            "Океан Ельзи",
+            "ДахаБраха",
+            "植松伸夫",
+            "光田康典",
+            "A",
+            "Я",
+            "Її",
+            "DJ",
+            "Хор",
+            "🔥🎧⚡",
+            huge_tag.as_str(),
+        ];
+        let roots_rec = vec![RootRecord {
+            path: arena_b.intern("/mnt/SDCARD/Музика"),
+            category: CAT_MUSIC,
+        }];
+        let dirs_rec = vec![DirRecord {
+            path: arena_b.intern("/mnt/SDCARD/Музика"),
+            parent: StrRef::EMPTY,
+            mtime_sec: 1_700_000_000,
+            root_idx: 0,
+        }];
+        let mut raw_tracks = Vec::new();
+        for (i, &art) in artist_cases.iter().enumerate() {
+            raw_tracks.push(RawTrackInput {
+                uri_path: format!("/mnt/SDCARD/Музика/трек_{i}.flac"),
+                file_path: format!("/mnt/SDCARD/Музика/трек_{i}.flac"),
+                dir_path: "/mnt/SDCARD/Музика".to_string(),
+                category: CAT_MUSIC,
+                mtime_sec: 1_700_000_000 + i as i64,
+                file_size: 1_024,
+                title: if i == artist_cases.len() - 1 {
+                    huge_tag.clone()
+                } else {
+                    format!("Пісня {i} — {art}")
+                },
+                artist: art.to_string(),
+                album_artist: String::new(),
+                album: format!("Альбом {art}"),
+                genre: "Українська / J-VGM 🎶".to_string(),
+                composer: "植松伸夫".to_string(),
+                year: 2026,
+                track_num: (i + 1) as u16,
+                disc_num: 1,
+                duration_ms: 180_000,
+                bitrate_kbps: 900,
+                sample_rate: 44_100,
+                subtrack_index: None,
+                track_kind: 0,
+                chip_flags: 0,
+                loop_point_ms: None,
+            });
+        }
+
+        let idx = LibraryIndex::from_parts(arena_b, roots_rec, dirs_rec, raw_tracks);
+        assert_eq!(idx.music_count(), artist_cases.len());
+        assert_eq!(idx.search(CAT_MUSIC, "dj хвиля").len(), 1);
+        assert_eq!(idx.search(CAT_MUSIC, "植松伸夫").len(), 1);
+        assert_eq!(idx.search(CAT_MUSIC, "дахабраха").len(), 1);
+
+        // Verify binary encode + CRC32 + UTF-8 arena roundtrip on 70 KB truncated multi-byte tag
+        let encoded = idx.encode_bytes();
+        let decoded = LibraryIndex::decode_bytes(&encoded).expect("decode 70KB UTF-8 index");
+        assert_eq!(decoded.music_count(), artist_cases.len());
+
+        // 3. Real filesystem scan with Cyrillic subdirs, macOS `._*` AppleDouble files,
+        //    `.Trash-1000`, `System Volume Information`, and a circular symlink loop!
+        let tmp = std::env::temp_dir().join(format!("uipod_utf8_fs_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let root_dir = tmp.join("Музика_SD");
+        let artist_dir = root_dir.join("DJ Хвиля").join("植松伸夫");
+        let hidden_dir = root_dir.join(".Trash-1000");
+        let sysvol_dir = root_dir.join("System Volume Information");
+        std::fs::create_dir_all(&artist_dir).unwrap();
+        std::fs::create_dir_all(&hidden_dir).unwrap();
+        std::fs::create_dir_all(&sysvol_dir).unwrap();
+
+        let valid_wav = build_minimal_wav_with_riff_info(44_100, 44_100);
+        std::fs::write(artist_dir.join("01 - Океан Ельзи.wav"), &valid_wav).unwrap();
+        // macOS AppleDouble resource-fork files & hidden/system junk MUST be skipped!
+        let apple_double = b"\x00\x05\x16\x07\x00\x02\x00\x00Mac OS X        \x00\x00";
+        std::fs::write(artist_dir.join("._01 - Океан Ельзи.wav"), apple_double).unwrap();
+        std::fs::write(artist_dir.join("._GhostTrack.mp3"), apple_double).unwrap();
+        std::fs::write(hidden_dir.join("trash_song.wav"), &valid_wav).unwrap();
+        std::fs::write(sysvol_dir.join("indexer.wav"), &valid_wav).unwrap();
+
+        #[cfg(unix)]
+        {
+            let _ = std::os::unix::fs::symlink(&root_dir, artist_dir.join("loop_to_root"));
+        }
+
+        assert!(
+            probe_audio_file(&artist_dir.join("._GhostTrack.mp3")).is_empty(),
+            "probe_audio_file must reject ._ AppleDouble files directly"
+        );
+
+        let coord = LibraryCoordinator::new();
+        let db_file = tmp.join("library_v2.uipod");
+        coord.open(db_file);
+        let touched = coord.scan_blocking(
+            &[ConfiguredRoot {
+                path: root_dir.to_string_lossy().into_owned(),
+                category: CAT_MUSIC,
+            }],
+            true,
+        );
+        assert_eq!(touched, 1, "Only the 1 real WAV track must be indexed");
+        assert_eq!(coord.snapshot().music_count(), 1);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn scan_synthetic_minigsf_and_gsflib_indexes_one_track_and_skips_gsflib() {
+        use flate2::write::ZlibEncoder;
+        use flate2::Compression;
+        use std::io::Write;
+
+        let build_psf_gsf = |program: &[u8], tag_body: &str| -> Vec<u8> {
+            let mut enc = ZlibEncoder::new(Vec::new(), Compression::fast());
+            enc.write_all(program).unwrap();
+            let comp = enc.finish().unwrap();
+            let crc = crc32fast::hash(&comp);
+
+            let mut out = Vec::new();
+            out.extend_from_slice(b"PSF\x22");
+            out.extend_from_slice(&0u32.to_le_bytes());
+            out.extend_from_slice(&(comp.len() as u32).to_le_bytes());
+            out.extend_from_slice(&crc.to_le_bytes());
+            out.extend_from_slice(&comp);
+            if !tag_body.is_empty() {
+                out.extend_from_slice(b"[TAG]");
+                out.extend_from_slice(tag_body.as_bytes());
+            }
+            out
+        };
+
+        let build_gsf_prog = |entry: u32, offset: u32, payload: &[u8]| -> Vec<u8> {
+            let mut p = Vec::with_capacity(12 + payload.len());
+            p.extend_from_slice(&entry.to_le_bytes());
+            p.extend_from_slice(&offset.to_le_bytes());
+            p.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+            p.extend_from_slice(payload);
+            p
+        };
+
+        let tmp = std::env::temp_dir().join(format!("uipod_minigsf_scan_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let gba_dir = tmp.join("Golden Sun");
+        std::fs::create_dir_all(&gba_dir).unwrap();
+
+        let gsflib_bytes = build_psf_gsf(
+            &build_gsf_prog(0x0800_0000, 0x0800_0000, &[0u8; 64]),
+            "game=Golden Sun\nartist=Motoi Sakuraba\nyear=2001\ngenre=RPG\n",
+        );
+        let minigsf_bytes = build_psf_gsf(
+            &build_gsf_prog(0, 0x0800_0010, &[0x42]),
+            "title=Isaac's Battle Theme\nlength=1:45\nfade=8\n_lib=game.gsflib\n",
+        );
+
+        let gsflib_path = gba_dir.join("game.gsflib");
+        let minigsf_path = gba_dir.join("01 Isaac's Battle Theme.minigsf");
+        std::fs::write(&gsflib_path, &gsflib_bytes).unwrap();
+        std::fs::write(&minigsf_path, &minigsf_bytes).unwrap();
+
+        assert!(is_indexable_audio_path(&minigsf_path));
+        assert!(!is_indexable_audio_path(&gsflib_path));
+        assert!(probe_audio_file(&gsflib_path).is_empty());
+
+        let coord = LibraryCoordinator::new();
+        coord.open(tmp.join("library_v1.uipod"));
+        let touched = coord.scan_blocking(
+            &[ConfiguredRoot {
+                path: gba_dir.to_string_lossy().into_owned(),
+                category: CAT_MUSIC,
+            }],
+            true,
+        );
+        assert_eq!(touched, 1, "must index 1 .minigsf track and skip .gsflib");
+
+        let snap = coord.snapshot();
+        assert_eq!(snap.tracks.len(), 1);
+        assert_eq!(snap.music_count(), 1);
+        let rec = &snap.tracks[0];
+        assert_eq!(snap.arena.get(rec.title), "Isaac's Battle Theme");
+        assert_eq!(snap.arena.get(rec.artist), "Motoi Sakuraba");
+        assert_eq!(snap.arena.get(rec.album), "Golden Sun");
+        assert_eq!(snap.arena.get(rec.genre), "RPG");
+        assert_eq!(rec.year, 2001);
+        assert_eq!(rec.track_num, 1);
+        assert_eq!(rec.duration_ms, 105_000 + 8_000);
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 
     trait Pipe: Sized {

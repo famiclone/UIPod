@@ -15,6 +15,18 @@
 struct mp3entry;
 struct uipod_rs_dj_playhead;
 
+struct uipod_dj_deck_meta {
+    char     path[512];
+    char     title[256];
+    char     artist[256];
+    char     album[256];
+    char     codec_name[32];
+    uint32_t length_ms;
+    uint32_t sample_rate_hz;
+    uint32_t bitrate_kbps;
+    int32_t  codec_id;
+};
+
 typedef void (*uipod_dj_pcm_sink_fn)(const int16_t *stereo_s16,
                                      int frames,
                                      unsigned long elapsed,
@@ -26,6 +38,18 @@ void uipod_dj_apply_settings(void);
 /* Cancel any staged or active DJ transition immediately (seek, stop, prev, double-skip). */
 void uipod_dj_reset(void);
 
+/* Flush `DualDeckMixer` on seek and re-anchor Deck A's timing floor at `target_ms`. */
+void uipod_dj_on_seek(uint32_t target_ms, uint32_t duration_ms);
+
+/* Record / consume whether audible midpoint had already crossed to Deck B when seek began. */
+void uipod_dj_note_seek_promote_deck_b(bool promote);
+bool uipod_dj_take_seek_promote_deck_b(void);
+
+/* Invalidate cached next-track lookahead when `Play Next` / queue edit mutates `current_index + 1`.
+ * Returns `true` if `playback.c` should flush & reload buffered lookahead tracks, or `false` if
+ * Deck B has already crossed into foreground audible output at the speaker. */
+bool uipod_dj_invalidate_next_track(void);
+
 /* Returns true while `DualDeckMixer` is capturing or rendering a transition. */
 bool uipod_dj_is_active(void);
 
@@ -33,6 +57,11 @@ bool uipod_dj_is_active(void);
 bool uipod_dj_query_playhead(struct uipod_rs_dj_playhead *out_ph,
                              const char **out_deck_a_path,
                              const char **out_deck_b_path);
+
+/* Query speaker-latency-compensated audible playhead + atomic Deck A / Deck B metadata snapshots. */
+bool uipod_dj_query_playhead_meta(struct uipod_rs_dj_playhead *out_ph,
+                                  const struct uipod_dj_deck_meta **out_meta_a,
+                                  const struct uipod_dj_deck_meta **out_meta_b);
 
 /* Returns true when normal zero-copy single-track passthrough should run (0% CPU). */
 bool uipod_dj_is_passthrough(const struct mp3entry *cur_id3);

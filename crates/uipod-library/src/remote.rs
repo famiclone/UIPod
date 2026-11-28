@@ -349,6 +349,10 @@ impl NavidromeCatalog {
     }
 
     pub fn load_from_file(path: &Path) -> Result<Self, &'static str> {
+        let meta = std::fs::metadata(path).map_err(|_| "Failed to stat navidrome catalog")?;
+        if meta.len() < REMOTE_HEADER_LEN as u64 || meta.len() > 64 * 1024 * 1024 {
+            return Err("Invalid navidrome catalog size");
+        }
         let raw = std::fs::read(path).map_err(|_| "Failed to read navidrome catalog")?;
         if raw.len() < REMOTE_HEADER_LEN || raw[0..4] != NAV_MAGIC {
             return Err("Invalid navidrome magic");
@@ -802,6 +806,10 @@ impl JellyfinCatalog {
     }
 
     pub fn load_from_file(path: &Path) -> Result<Self, &'static str> {
+        let meta = std::fs::metadata(path).map_err(|_| "Failed to stat jellyfin catalog")?;
+        if meta.len() < REMOTE_HEADER_LEN as u64 || meta.len() > 64 * 1024 * 1024 {
+            return Err("Invalid jellyfin catalog size");
+        }
         let raw = std::fs::read(path).map_err(|_| "Failed to read jellyfin catalog")?;
         if raw.len() < REMOTE_HEADER_LEN || raw[0..4] != JF_MAGIC {
             return Err("Invalid jellyfin magic");
@@ -1135,15 +1143,21 @@ impl JellyfinCatalog {
 
 fn swap_jf_audio_suffix(old_path: &str, orig_suffix: &str, new_quality: u8) -> String {
     let (dir_prefix, fname) = match old_path.rfind('/') {
-        Some(idx) => (&old_path[..=idx], &old_path[idx + 1..]),
+        Some(idx) => (
+            old_path.get(..=idx).unwrap_or(""),
+            old_path.get(idx + 1..).unwrap_or(old_path),
+        ),
         None => ("", old_path),
     };
-    let flc = fname.to_ascii_lowercase();
-    let stem = if flc.ends_with(".320k.mp3") || flc.ends_with(".192k.mp3") {
-        &fname[..fname.len() - 9]
+    let fb = fname.as_bytes();
+    let stem = if fb.len() >= 9
+        && (fb[fb.len() - 9..].eq_ignore_ascii_case(b".320k.mp3")
+            || fb[fb.len() - 9..].eq_ignore_ascii_case(b".192k.mp3"))
+    {
+        fname.get(..fname.len() - 9).unwrap_or(fname)
     } else if let Some(dot) = fname.rfind('.') {
         if dot > 0 {
-            &fname[..dot]
+            fname.get(..dot).unwrap_or(fname)
         } else {
             fname
         }
@@ -1464,7 +1478,16 @@ impl MergedCatalogView {
                     .then_with(|| a.path.cmp(&b.path))
             });
         } else if browse_artist.is_some() {
-            matching.sort_by(|a, b| a.path.cmp(&b.path));
+            matching.sort_by(|a, b| {
+                (a.year <= 0)
+                    .cmp(&(b.year <= 0))
+                    .then_with(|| a.year.cmp(&b.year))
+                    .then_with(|| cmp_natural_nocase(&a.album, &b.album))
+                    .then_with(|| a.disc_num.cmp(&b.disc_num))
+                    .then_with(|| a.track_num.cmp(&b.track_num))
+                    .then_with(|| cmp_natural_nocase(&a.title, &b.title))
+                    .then_with(|| a.path.cmp(&b.path))
+            });
         } else {
             matching.sort_by(|a, b| {
                 cmp_natural_nocase(&a.title, &b.title).then_with(|| a.path.cmp(&b.path))

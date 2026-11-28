@@ -1147,7 +1147,11 @@ void tape_deck_fx_set_ffmode(int dir)
         st.was_manual_ff = true;
 
     if (!tape_mode_active() || !s_cfg.ff_sound)
+    {
+        if ((dir != 0) != (prev != 0))
+            pcm_alsa_wake_writer();
         return;
+    }
 
     if (dir != 0)
     {
@@ -1178,6 +1182,11 @@ bool tape_deck_fx_ff_active(void)
     if (!tape_mode_active() || !s_cfg.ff_sound)
         return false;
     return (st.ff_dir != 0) || (st.ff_vel > 0.01f) || (st.ff_clack_lo_env > 0.001f);
+}
+
+bool tape_deck_fx_scrub_active(void)
+{
+    return st.ff_dir != 0;
 }
 
 int tape_deck_fx_need_seed_frames(unsigned int sample_rate)

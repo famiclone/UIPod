@@ -230,6 +230,7 @@ pub struct PluginRegistry {
     bundled_dir: PathBuf,
     user_dirs: Vec<PathBuf>,
     plugins: Vec<PluginMeta>,
+    scanned: bool,
 }
 
 #[cfg(target_os = "android")]
@@ -246,6 +247,7 @@ impl PluginRegistry {
                 PathBuf::from(format!("{DEFAULT_SDCARD_ROOT}/Media/Plugins")),
             ],
             plugins: Vec::new(),
+            scanned: false,
         }
     }
 
@@ -259,9 +261,18 @@ impl PluginRegistry {
         if alt != sd_primary {
             self.user_dirs.push(alt);
         }
+        self.scanned = false;
+    }
+
+    #[inline]
+    pub fn ensure_scanned(&mut self) {
+        if !self.scanned {
+            let _ = self.rescan();
+        }
     }
 
     pub fn rescan(&mut self) -> usize {
+        self.scanned = true;
         if Path::new(DEFAULT_SDCARD_ROOT).is_dir() {
             if let Some(primary_sd) = self.user_dirs.first() {
                 let _ = fs::create_dir_all(primary_sd);
@@ -345,10 +356,15 @@ fn registry_slot() -> &'static Mutex<PluginRegistry> {
     REG.get_or_init(|| Mutex::new(PluginRegistry::new()))
 }
 
+pub fn configure_plugin_dirs(bundled_dir: &Path, sdcard_dir: &Path) {
+    let mut guard = registry_slot().lock().unwrap_or_else(|e| e.into_inner());
+    if !bundled_dir.as_os_str().is_empty() {
+        guard.configure_dirs(bundled_dir, sdcard_dir);
+    }
+}
+
 pub fn init_plugin_registry(bundled_dir: &Path, sdcard_dir: &Path) -> usize {
-    let Ok(mut guard) = registry_slot().lock() else {
-        return 0;
-    };
+    let mut guard = registry_slot().lock().unwrap_or_else(|e| e.into_inner());
     if !bundled_dir.as_os_str().is_empty() {
         guard.configure_dirs(bundled_dir, sdcard_dir);
     }
@@ -358,29 +374,26 @@ pub fn init_plugin_registry(bundled_dir: &Path, sdcard_dir: &Path) -> usize {
 pub fn rescan_plugin_registry() -> usize {
     registry_slot()
         .lock()
-        .map(|mut g| g.rescan())
-        .unwrap_or(0)
+        .unwrap_or_else(|e| e.into_inner())
+        .rescan()
 }
 
 pub fn list_plugins_in_category(cat: PluginCategory) -> Vec<PluginMeta> {
-    registry_slot()
-        .lock()
-        .map(|g| g.by_category(cat))
-        .unwrap_or_default()
+    let mut g = registry_slot().lock().unwrap_or_else(|e| e.into_inner());
+    g.ensure_scanned();
+    g.by_category(cat)
 }
 
 pub fn find_plugin_by_id(id: &str) -> Option<PluginMeta> {
-    registry_slot()
-        .lock()
-        .ok()
-        .and_then(|g| g.find_by_id(id))
+    let mut g = registry_slot().lock().unwrap_or_else(|e| e.into_inner());
+    g.ensure_scanned();
+    g.find_by_id(id)
 }
 
 pub fn find_viewer_plugin_for_path(path: &Path) -> Option<PluginMeta> {
-    registry_slot()
-        .lock()
-        .ok()
-        .and_then(|g| g.find_viewer_for_path(path))
+    let mut g = registry_slot().lock().unwrap_or_else(|e| e.into_inner());
+    g.ensure_scanned();
+    g.find_viewer_for_path(path)
 }
 
 pub fn is_plugin_menu_driven(plugin_id: Option<&str>, open_path: Option<&Path>) -> bool {
@@ -1014,6 +1027,22 @@ mod tests {
             false
         }
 
+        extern "C" fn m_q_cnt() -> usize {
+            0
+        }
+        unsafe extern "C" fn m_q_at(
+            _: usize,
+            _: *mut c_char,
+            _: usize,
+            _: *mut c_char,
+            _: usize,
+            _: *mut c_char,
+            _: usize,
+            _: *mut u32,
+        ) -> bool {
+            false
+        }
+
         let mock_api = UIPodPluginApi {
             api_version: UIPOD_PLUGIN_API_VERSION,
             get_ticks_ms: m_ticks,
@@ -1068,6 +1097,8 @@ mod tests {
             dj_get_telemetry: m_dj_tel,
             dj_source_track_count: m_dj_src_cnt,
             dj_source_track_at: m_dj_src_at,
+            queue_music_count: m_q_cnt,
+            queue_music_at: m_q_at,
         };
 
         let sample_txt = tmp_dir.join("hello.txt");

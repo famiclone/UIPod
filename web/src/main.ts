@@ -680,10 +680,10 @@ async function boot(): Promise<void> {
     const audioFiles = list
       .filter(
         (f) =>
-          !/\.(m3u|m3u8|gsflib|sf2)$/i.test(f.name) &&
+          !/\.(m3u|m3u8|gsflib|sf2|sf3)$/i.test(f.name) &&
           !ebookFiles.includes(f) &&
           (f.type.startsWith('audio/') ||
-            /\.(mp3|flac|wav|ogg|opus|m4a|aac|nsf|nsfe|gsf|minigsf|mid|midi|kar|rmi)$/i.test(
+            /\.(mp1|mp2|mp3|mpa|mpga|flac|wav|wave|w64|ogg|oga|opus|spx|m4a|m4b|aac|alac|aif|aiff|au|snd|wv|ape|mac|mpc|tta|shn|wma|asf|ac3|a52|adx|nsf|nsfe|gsf|minigsf|spc|vgm|vgz|gbs|hes|kss|sgc|ay|vtx|sid|sap|cmc|cm3|cmr|cms|dmc|dlt|mpt|mpd|rmt|tmc|tm8|tm2|mod|mid|midi|kar|rmi)$/i.test(
               f.name,
             )),
       )
@@ -1168,6 +1168,36 @@ async function boot(): Promise<void> {
         case 'volume':
           audio.setVolume(Number(cmd.norm ?? 0.8));
           break;
+        case 'fetchAutoeq': {
+          const relDir = String(cmd.relDir ?? '');
+          const leaf = String(cmd.leaf ?? '');
+          const modelName = String(cmd.name ?? '');
+          if (relDir && leaf && modelName) {
+            void (async () => {
+              const variants = ['FixedBandEQ.txt', 'ParametricEQ.txt'];
+              const bases = [
+                'https://cdn.jsdelivr.net/gh/jaakkopasanen/AutoEq@master/results',
+                'https://raw.githubusercontent.com/jaakkopasanen/AutoEq/master/results',
+              ];
+              for (const variant of variants) {
+                for (const base of bases) {
+                  try {
+                    const resp = await fetch(`${base}/${relDir}/${leaf}%20${variant}`);
+                    if (resp.ok) {
+                      const txt = await resp.text();
+                      if (uipod.apply_autoeq_parametric_txt(modelName, txt)) {
+                        return;
+                      }
+                    }
+                  } catch {
+                    // try next mirror
+                  }
+                }
+              }
+            })();
+          }
+          break;
+        }
         case 'dsp':
           audio.applyDsp({
             fxEnabled: cmd.fxEnabled !== false,
@@ -1183,6 +1213,10 @@ async function boot(): Promise<void> {
             hf: Number(cmd.hf ?? 40),
             stopStart: Boolean(cmd.stopStart),
             speed: Number(cmd.speed ?? 100),
+            speedPermille:
+              typeof cmd.speedPermille === 'number'
+                ? cmd.speedPermille
+                : Number(cmd.speed ?? 100) * 10,
             reverb: Boolean(cmd.reverb),
             reverbSize: Number(cmd.reverbSize ?? 65),
             reverbDamp: Number(cmd.reverbDamp ?? 45),

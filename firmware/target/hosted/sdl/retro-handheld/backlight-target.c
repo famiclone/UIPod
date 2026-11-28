@@ -55,6 +55,8 @@ bool backlight_hw_init(void)
 
 void backlight_hw_on(void)
 {
+    if (!uipod_legacy_hw_is_panel_dark())
+        return;
     lcd_set_panel_dark(false);
     android_set_window_brightness(s_saved_step);
 }
@@ -161,7 +163,7 @@ static SDL_cond  *s_bl_cond = NULL;
 static bool s_worker_ready = false;
 
 static bool s_want_on = true;
-static int  s_want_step = DEFAULT_BRIGHTNESS_SETTING;
+static int  s_want_step = -1;
 static bool s_present_done = true;
 
 static void hw_apply_brightness_sync(backlight_t type, int step)
@@ -186,14 +188,14 @@ static int bl_worker_fn(void *arg)
 {
     (void)arg;
     bool hw_on = true;
-    int  hw_step = DEFAULT_BRIGHTNESS_SETTING;
+    int  hw_step = -1;
 
     for (;;)
     {
         SDL_LockMutex(s_bl_mtx);
         while (!((!s_want_on && hw_on) ||
                  (s_want_on && !hw_on) ||
-                 (s_want_on && hw_on && s_want_step != hw_step)))
+                 (s_want_on && hw_on && s_want_step > 0 && s_want_step != hw_step)))
         {
             SDL_CondWait(s_bl_cond, s_bl_mtx);
         }
@@ -227,9 +229,9 @@ static int bl_worker_fn(void *arg)
             }
             SDL_UnlockMutex(s_bl_mtx);
 
-            /* 2. TCON now produces 60Hz vsync; ask backlight_thread on the
-             *    Rockbox/GL thread to flip lcd_set_panel_dark(false) and
-             *    present the up-to-date frame BEFORE lighting the LED. */
+            /* 2. TCON now produces 60Hz vsync; ask the main GL thread to flip
+             *    lcd_set_panel_dark(false) and present the up-to-date frame
+             *    BEFORE lighting the LED. */
             sim_enter_irq_handler();
             backlight_notify_hw_woke();
             sim_exit_irq_handler();
@@ -248,7 +250,7 @@ static int bl_worker_fn(void *arg)
                 SDL_UnlockMutex(s_bl_mtx);
                 continue;
             }
-            int step = s_want_step;
+            int step = (s_want_step > 0) ? s_want_step : DEFAULT_BRIGHTNESS_SETTING;
             SDL_UnlockMutex(s_bl_mtx);
 
             if (type == BL_TYPE2)
@@ -261,24 +263,25 @@ static int bl_worker_fn(void *arg)
         /* Already on: apply updated brightness step */
         int step = s_want_step;
         SDL_UnlockMutex(s_bl_mtx);
-        hw_apply_brightness_sync(get_type(), step);
-        hw_step = step;
+        if (step > 0)
+        {
+            hw_apply_brightness_sync(get_type(), step);
+            hw_step = step;
+        }
     }
     return 0;
 }
 
 bool backlight_hw_init(void)
 {
-    backlight_t type = get_type();
-    if (type == BL_TYPE1)
-        set_type1_lcd("LCD_ON_COMMAND");
+    /* Never write `LCD_ON_COMMAND` or brightness to `/sys/kernel/debug/dispdbg`
+     * on cold startup: NextUI already enabled `lcd0` and PowerVR EGL already
+     * bound its flip surface; re-running `enable` on `lcd0` resets the MIPI-DSI
+     * TCON underneath `pvrsrvkm`! */
     lcd_set_panel_dark(false);
-    if (type == BL_TYPE2)
-        sysfs_set_int(get_bl_env("SYSFS_BL_POWER"), 0);
-    hw_apply_brightness_sync(type, DEFAULT_BRIGHTNESS_SETTING);
 
     s_want_on = true;
-    s_want_step = DEFAULT_BRIGHTNESS_SETTING;
+    s_want_step = -1;
     s_present_done = true;
 
     s_bl_mtx = SDL_CreateMutex();
@@ -317,6 +320,9 @@ void backlight_hw_on(void)
 {
     if (sdl_window_is_headless())
         return;
+    /* Strict no-op unless UIPod itself previously blanked the panel! */
+    if (!uipod_legacy_hw_is_panel_dark())
+        return;
     if (!s_worker_ready)
     {
         if (last_bl != 1)
@@ -326,8 +332,12 @@ void backlight_hw_on(void)
                 set_type1_lcd("LCD_ON_COMMAND");
             lcd_set_panel_dark(false);
             switch (type) {
-                case BL_TYPE1: set_type1_brightness(15); break;
-                case BL_TYPE2: sysfs_set_int(get_bl_env("SYSFS_BL_POWER"), 0); break;
+                case BL_TYPE1:
+                    set_type1_brightness(((s_want_step > 0) ? s_want_step : DEFAULT_BRIGHTNESS_SETTING) * 15);
+                    break;
+                case BL_TYPE2:
+                    sysfs_set_int(get_bl_env("SYSFS_BL_POWER"), 0);
+                    break;
             }
             last_bl = 1;
         }
@@ -336,9 +346,7 @@ void backlight_hw_on(void)
 
     bool already_awake = false;
     SDL_LockMutex(s_bl_mtx);
-    if (!s_want_on)
-        s_want_step = MIN_BRIGHTNESS_SETTING;
-    else if (s_present_done)
+    if (s_want_on && s_present_done)
         already_awake = true;
     s_want_on = true;
     SDL_CondSignal(s_bl_cond);

@@ -343,6 +343,104 @@ pub extern "C" fn uipod_rs_codec_close() {
     }
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ParsedGsfMeta {
+    pub title: Option<String>,
+    pub artist: Option<String>,
+    pub album: Option<String>,
+    pub genre: Option<String>,
+    pub composer: Option<String>,
+    pub comment: Option<String>,
+    pub year: i32,
+    pub track_num: i32,
+    pub duration_ms: u32,
+    pub sample_rate: u32,
+    pub bitrate_kbps: u32,
+}
+
+/// Parse PSF/GSF (`0x22`) header + `[TAG]` trailer slices, merging fallback metadata from
+/// any sibling `_lib` `.gsflib` bank on disk and inferring track/title from `track_path`.
+pub fn parse_gsf_metadata_slices(
+    header_16: &[u8],
+    tag_bytes: Option<&[u8]>,
+    track_path: &str,
+) -> Option<ParsedGsfMeta> {
+    if header_16.len() < 16 {
+        return None;
+    }
+    let hdr = PsfHeader::parse(&header_16[..16]).ok()?;
+    if hdr.version != PSF_VERSION_GSF {
+        return None;
+    }
+
+    let mut tags = match tag_bytes {
+        Some(slice) if slice.len() >= 5 => PsfTags::parse_tag_section(slice),
+        _ => PsfTags::default(),
+    };
+
+    if !track_path.is_empty() {
+        if let Some(ref lib_rel) = tags.lib {
+            if let Some(parent_tags) = read_gsflib_tags_fast(track_path, lib_rel) {
+                tags.merge_fallback_from(&parent_tags);
+            }
+        }
+        let (inf_track, inf_title) = infer_track_and_title_from_path(track_path);
+        if tags.track_num.is_none() {
+            tags.track_num = inf_track;
+        }
+        if tags.title.is_none() {
+            tags.title = inf_title;
+        }
+    }
+
+    Some(ParsedGsfMeta {
+        title: tags.title.clone(),
+        artist: tags.artist.clone(),
+        album: tags.game.clone(),
+        genre: tags.genre.clone(),
+        composer: tags.copyright.clone().or_else(|| tags.dumper.clone()),
+        comment: tags.comment.clone(),
+        year: tags.year.unwrap_or(0),
+        track_num: tags.track_num.unwrap_or(-1),
+        duration_ms: tags.total_duration_ms(),
+        sample_rate: OUTPUT_SAMPLE_RATE,
+        bitrate_kbps: 1411,
+    })
+}
+
+/// Fast-seek a `.gsf` / `.minigsf` file on disk (reading only the 16-byte PSF header + `[TAG]`
+/// trailer without decompressing ROM program bytes) and parse its GSF + `_lib` `.gsflib` metadata.
+pub fn parse_gsf_metadata_from_file(path: &Path) -> Option<ParsedGsfMeta> {
+    let mut f = std::fs::File::open(path).ok()?;
+    let flen = f.metadata().ok()?.len();
+    if flen < 16 {
+        return None;
+    }
+    let mut hdr_buf = [0u8; 16];
+    f.read_exact(&mut hdr_buf).ok()?;
+    let hdr = PsfHeader::parse(&hdr_buf).ok()?;
+    if hdr.version != PSF_VERSION_GSF {
+        return None;
+    }
+    let tag_off = hdr.tag_offset()?;
+    if tag_off > flen {
+        return None;
+    }
+    let mut tag_buf = Vec::new();
+    if tag_off + 5 <= flen {
+        let tag_len = (flen - tag_off).min(32_768) as usize;
+        f.seek(SeekFrom::Start(tag_off)).ok()?;
+        tag_buf.resize(tag_len, 0);
+        f.read_exact(&mut tag_buf).ok()?;
+    }
+    let path_str = path.to_string_lossy();
+    parse_gsf_metadata_slices(
+        &hdr_buf,
+        (!tag_buf.is_empty()).then_some(tag_buf.as_slice()),
+        &path_str,
+    )
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn uipod_rs_gsf_parse_metadata(
     header_16: *const u8,
@@ -356,56 +454,31 @@ pub unsafe extern "C" fn uipod_rs_gsf_parse_metadata(
     }
     let res = std::panic::catch_unwind(|| {
         let hdr_slice = unsafe { std::slice::from_raw_parts(header_16, 16) };
-        let Ok(hdr) = PsfHeader::parse(hdr_slice) else {
-            return 0;
-        };
-        if hdr.version != PSF_VERSION_GSF {
-            return 0;
-        }
-
-        let mut tags = if !tag_bytes.is_null() && tag_len >= 5 {
-            let tag_slice = unsafe { std::slice::from_raw_parts(tag_bytes, tag_len) };
-            PsfTags::parse_tag_section(tag_slice)
+        let tag_opt = if !tag_bytes.is_null() && tag_len >= 5 {
+            Some(unsafe { std::slice::from_raw_parts(tag_bytes, tag_len) })
         } else {
-            PsfTags::default()
+            None
         };
-
         let path_str = unsafe { cstr_to_str(track_path) };
-        if !path_str.is_empty() {
-            if let Some(ref lib_rel) = tags.lib {
-                if tags.game.is_none() || tags.artist.is_none() || tags.year.is_none() {
-                    if let Some(parent_tags) = read_gsflib_tags_fast(path_str, lib_rel) {
-                        tags.merge_fallback_from(&parent_tags);
-                    }
-                }
-            }
-            let (inf_track, inf_title) = infer_track_and_title_from_path(path_str);
-            if tags.track_num.is_none() {
-                tags.track_num = inf_track;
-            }
-            if tags.title.is_none() {
-                tags.title = inf_title;
-            }
-        }
+        let Some(parsed) = parse_gsf_metadata_slices(hdr_slice, tag_opt, path_str) else {
+            return 0;
+        };
 
         let meta = unsafe { &mut *out_meta };
-        copy_str_to_c_buf(tags.title.as_deref(), &mut meta.title);
-        copy_str_to_c_buf(tags.artist.as_deref(), &mut meta.artist);
-        copy_str_to_c_buf(tags.game.as_deref(), &mut meta.album);
+        copy_str_to_c_buf(parsed.title.as_deref(), &mut meta.title);
+        copy_str_to_c_buf(parsed.artist.as_deref(), &mut meta.artist);
+        copy_str_to_c_buf(parsed.album.as_deref(), &mut meta.album);
         copy_str_to_c_buf(
-            tags.genre.as_deref().or(Some("Game")),
+            parsed.genre.as_deref().or(Some("Game")),
             &mut meta.genre,
         );
-        copy_str_to_c_buf(
-            tags.copyright.as_deref().or(tags.dumper.as_deref()),
-            &mut meta.composer,
-        );
-        copy_str_to_c_buf(tags.comment.as_deref(), &mut meta.comment);
-        meta.year = tags.year.unwrap_or(0);
-        meta.track_num = tags.track_num.unwrap_or(-1);
-        meta.duration_ms = tags.total_duration_ms();
-        meta.sample_rate = OUTPUT_SAMPLE_RATE;
-        meta.bitrate_kbps = 1411;
+        copy_str_to_c_buf(parsed.composer.as_deref(), &mut meta.composer);
+        copy_str_to_c_buf(parsed.comment.as_deref(), &mut meta.comment);
+        meta.year = parsed.year;
+        meta.track_num = parsed.track_num;
+        meta.duration_ms = parsed.duration_ms;
+        meta.sample_rate = parsed.sample_rate;
+        meta.bitrate_kbps = parsed.bitrate_kbps;
         1
     });
     res.unwrap_or(0)

@@ -31,27 +31,30 @@ use crate::autoeq::{
 };
 use crate::c_bridge::{
     build_minimal_track_item, c_arr_to_string, c_audio_apply_dsp, c_audio_get_sink_kind,
-    c_audio_get_track_status, c_audio_next, c_audio_pause, c_audio_play_current, c_audio_prev,
-    c_audio_resume, c_audio_seek_ms, c_audio_set_ff_rewind_dir, c_audio_set_volume_ddb,
-    c_audio_status, c_audio_stop, c_audio_trigger_click, c_hw_battery_status,
-    c_hw_charge_limit_cycle, c_hw_charge_limit_pct, c_hw_cpu_get_khz, c_hw_cpu_set_khz,
-    c_hw_deep_sleep, c_hw_set_brightness, c_hw_usb_host_connected, c_midi_set_soundfont,
-    is_remote_track_uri, load_chapters_pure, with_bridge, BridgeHudOp, UipodLegacyDspParams,
+    c_audio_get_track_status, c_audio_invalidate_lookahead, c_audio_next, c_audio_pause,
+    c_audio_play_current, c_audio_prev, c_audio_resume, c_audio_seek_ms, c_audio_set_ff_rewind_dir,
+    c_audio_set_volume_ddb, c_audio_status, c_audio_stop, c_audio_trigger_click,
+    c_hw_battery_status, c_hw_charge_limit_cycle, c_hw_charge_limit_pct, c_hw_cpu_get_khz,
+    c_hw_cpu_set_khz, c_hw_deep_sleep, c_hw_set_brightness, c_hw_usb_host_connected,
+    c_midi_set_soundfont, ensure_merged_view_lock_free, is_remote_track_uri, load_chapters_pure,
+    with_bridge, BridgeHudOp, UipodLegacyDspParams,
 };
-use crate::plugin_host::init_host_plugins;
+use crate::plugin_host::configure_host_plugins_deferred;
 use crate::services::ServicesManager;
 use crate::storage::{
-    add_track_to_local_playlist, collect_folder_tracks_recursive, create_local_playlist,
-    delete_fs_path_with_cascade, delete_local_playlist, ext_uppercase_tag, is_midi_path,
-    list_all_playlists, list_directory, load_active_soundfont, load_browse_last_dir,
-    load_library_folders, load_media_source, load_offline_mode, load_persisted_settings,
-    load_playlist_tracks, load_resume_queue, remove_track_from_local_playlist,
-    rename_fs_path_with_cascade, rename_local_playlist, save_active_soundfont,
-    save_browse_last_dir, save_library_folders, save_media_source, save_offline_mode,
-    save_persisted_settings, save_resume_queue, scan_nsf_subtracks_for_ui, scan_soundfonts,
-    AlbumArtCache, BookmarkLru, HostPaths, SavedResumeQueue,
+    add_track_to_local_playlist, collect_folder_tracks_recursive, collect_local_videos,
+    create_local_playlist, delete_fs_path_with_cascade, delete_local_playlist, ext_uppercase_tag,
+    is_midi_path, is_video_ext, list_all_playlists, list_directory, load_active_soundfont,
+    load_browse_last_dir, load_library_folders, load_media_source, load_offline_mode,
+    load_persisted_settings, load_playlist_tracks, load_resume_queue,
+    remove_track_from_local_playlist, rename_fs_path_with_cascade, rename_local_playlist,
+    save_active_soundfont, save_browse_last_dir, save_library_folders, save_media_source,
+    save_offline_mode, save_persisted_settings, save_resume_queue, scan_nsf_subtracks_for_ui,
+    scan_soundfonts, AlbumArtCache, BookmarkLru, HostPaths, SavedResumeQueue,
 };
 use crate::video::VideoController;
+
+pub const HW_POLL_INTERVAL: Duration = Duration::from_millis(2_500);
 
 pub struct SdlNativeHost {
     paths: HostPaths,
@@ -64,6 +67,9 @@ pub struct SdlNativeHost {
     autoeq: AutoEqCatalog,
     art_cache: AlbumArtCache,
     m4b_bookmarks: BookmarkLru,
+    m4b_bookmarks_loaded: bool,
+    soundfont_applied: bool,
+    post_boot_done: bool,
     chapters_cache_uri: String,
     chapters_cache: Vec<ChapterTrack>,
 
@@ -71,8 +77,20 @@ pub struct SdlNativeHost {
     services: ServicesManager,
 
     scan_was_running: bool,
+    last_observed_lib_gen: u32,
+    initial_loaded_existing: Option<bool>,
     deferred_rescan_usb: bool,
     sleep_deadline: Option<Instant>,
+
+    // Throttled (`>= 2500 ms`) hardware/sysfs/PMIC cache so 60 FPS rendering & maintenance
+    // never touch AXP2202/AXP717 I2C, UDC sysfs, or `/dev/shm/SharedSettings` per frame.
+    last_hw_poll: Instant,
+    cached_battery: (u8, bool),
+    cached_usb_mtp: bool,
+    cached_sink_kind: i32,
+    cached_charge_limit: Option<u8>,
+    hw_poll_count: u64,
+    maint_tick_count: u64,
 }
 
 impl SdlNativeHost {
@@ -80,24 +98,27 @@ impl SdlNativeHost {
         let source = load_media_source(&paths);
         let offline = load_offline_mode(&paths);
         let active_soundfont = load_active_soundfont(&paths);
-        if let Some(ref sf2) = active_soundfont {
-            let _ = c_midi_set_soundfont(Some(sf2));
-        }
 
-        // Open `library_v2.uipod` in `SharedBridgeState.lib_coord`
+        // Open validated `library_v2.uipod` snapshot into RAM (`< 10 ms`, zero SD card walk)
         let lib_coord = with_bridge(|b| {
             b.offline_mode = offline;
             Arc::clone(&b.lib_coord)
         });
         let loaded_existing = lib_coord.open(paths.library_db_path());
+        let initial_gen = lib_coord.generation();
 
-        init_host_plugins(&paths);
+        // Register plugin directories in `< 1 µs` without running `dlopen` before Frame 1
+        configure_host_plugins_deferred(&paths);
 
-        let m4b_bookmarks = BookmarkLru::load_from(&paths.data_dir.join("m4b_resume.tsv"));
         let video = VideoController::new(&paths);
-        let services = ServicesManager::new(paths.clone());
+        let services = ServicesManager::new_deferred(paths.clone());
 
-        let mut host = Self {
+        let cached_battery = c_hw_battery_status();
+        let cached_usb_mtp = c_hw_usb_host_connected();
+        let cached_sink_kind = c_audio_get_sink_kind();
+        let cached_charge_limit = c_hw_charge_limit_pct();
+
+        Self {
             paths,
             source,
             offline,
@@ -106,24 +127,106 @@ impl SdlNativeHost {
             jack_plugged: true,
             autoeq: AutoEqCatalog::default(),
             art_cache: AlbumArtCache::default(),
-            m4b_bookmarks,
+            m4b_bookmarks: BookmarkLru::default(),
+            m4b_bookmarks_loaded: false,
+            soundfont_applied: false,
+            post_boot_done: false,
             chapters_cache_uri: String::new(),
             chapters_cache: Vec::new(),
             video,
             services,
             scan_was_running: false,
+            last_observed_lib_gen: initial_gen,
+            initial_loaded_existing: Some(loaded_existing),
             deferred_rescan_usb: false,
             sleep_deadline: None,
-        };
+            last_hw_poll: Instant::now(),
+            cached_battery,
+            cached_usb_mtp,
+            cached_sink_kind,
+            cached_charge_limit,
+            hw_poll_count: 0,
+            maint_tick_count: 0,
+        }
+    }
 
-        // Trigger incremental background library scan (deferring while USB MTP is active!)
-        if c_hw_usb_host_connected() {
-            host.deferred_rescan_usb = true;
-        } else {
-            host.trigger_library_scan(!loaded_existing);
+    fn ensure_m4b_bookmarks_loaded(&mut self) {
+        if !self.m4b_bookmarks_loaded {
+            self.m4b_bookmarks_loaded = true;
+            self.m4b_bookmarks = BookmarkLru::load_from(&self.paths.data_dir.join("m4b_resume.tsv"));
+        }
+    }
+
+    fn ensure_post_boot_init(&mut self) {
+        if self.post_boot_done {
+            return;
+        }
+        self.post_boot_done = true;
+
+        if !self.soundfont_applied {
+            self.soundfont_applied = true;
+            if let Some(ref sf2) = self.active_soundfont {
+                let _ = c_midi_set_soundfont(Some(sf2));
+            }
+        }
+        self.ensure_m4b_bookmarks_loaded();
+        self.video.ensure_bookmarks_loaded();
+        self.services.ensure_initialized();
+    }
+
+    fn refresh_hw_cache_now(&mut self) {
+        self.last_hw_poll = Instant::now();
+        self.cached_battery = c_hw_battery_status();
+        self.cached_usb_mtp = c_hw_usb_host_connected();
+        self.cached_sink_kind = c_audio_get_sink_kind();
+        self.cached_charge_limit = c_hw_charge_limit_pct();
+        self.hw_poll_count += 1;
+    }
+
+    #[inline]
+    pub fn hw_poll_count(&self) -> u64 {
+        self.hw_poll_count
+    }
+
+    #[inline]
+    pub fn maint_tick_count(&self) -> u64 {
+        self.maint_tick_count
+    }
+
+    /// Runs deferred post-Frame-1 host init and starts background library scan ONLY when
+    /// configured `folders.txt` / `podcasts.txt` / `audiobooks.txt` roots are non-empty AND
+    /// no valid `library_v*.uipod` snapshot exists yet (or configured roots changed offline).
+    pub fn start_initial_library_scan(&mut self) {
+        self.ensure_post_boot_init();
+        let Some(loaded_existing) = self.initial_loaded_existing.take() else {
+            return;
+        };
+        self.deferred_rescan_usb = false;
+
+        let roots = self.collect_configured_roots();
+        let coord = with_bridge(|b| Arc::clone(&b.lib_coord));
+        if roots.is_empty() {
+            coord.clear_empty();
+            self.last_observed_lib_gen = coord.generation();
+            self.scan_was_running = false;
+            return;
         }
 
-        host
+        if loaded_existing {
+            let snap = coord.snapshot();
+            let roots_match = snap.roots.len() == roots.len()
+                && snap
+                    .roots
+                    .iter()
+                    .zip(roots.iter())
+                    .all(|(sr, cr)| sr.category == cr.category && snap.arena.get(sr.path) == cr.path);
+            if roots_match {
+                return;
+            }
+        }
+
+        coord.start_scan(roots, !loaded_existing);
+        self.scan_was_running = true;
     }
 
     #[inline]
@@ -142,7 +245,7 @@ impl SdlNativeHost {
         with_bridge(|b| {
             b.repeat_mode = saved.repeat_mode;
             b.shuffle = saved.shuffle;
-            b.set_queue(saved.tracks, saved.index, shuffle_seed_now());
+            b.set_ordered_queue(saved.tracks, saved.index, saved.context);
         });
         Some(elapsed)
     }
@@ -152,32 +255,50 @@ impl SdlNativeHost {
             .map(|s| s.elapsed_ms)
             .unwrap_or(0);
         let snap = with_bridge(|b| {
-            let phys_idx = b.order.get(b.cursor).copied().unwrap_or(0);
+            let ordered_tracks: Vec<TrackItem> = b
+                .order
+                .iter()
+                .filter_map(|&phys| b.tracks.get(phys).cloned())
+                .collect();
+            let cur_idx = if ordered_tracks.is_empty() {
+                0
+            } else {
+                b.cursor.min(ordered_tracks.len() - 1)
+            };
             SavedResumeQueue {
-                tracks: b.tracks.clone(),
-                index: phys_idx,
+                tracks: ordered_tracks,
+                index: cur_idx,
                 elapsed_ms: elapsed,
                 repeat_mode: b.repeat_mode,
                 shuffle: b.shuffle,
+                context: b.queue_context.clone(),
             }
         });
         save_resume_queue(&self.paths, &snap);
     }
 
     /// Periodic non-blocking host maintenance called once per frame / background tick.
+    /// All sysfs / PMIC I2C / UDC / `/dev/shm` hardware polls are strictly throttled
+    /// to `HW_POLL_INTERVAL` (`2500 ms`).
     pub fn tick_maintenance(&mut self) {
+        self.maint_tick_count += 1;
+
+        if self.last_hw_poll.elapsed() >= HW_POLL_INTERVAL {
+            self.refresh_hw_cache_now();
+        }
+
         // 1. Drain C-callback bookmark save requests (`playback.c`)
         if let Some((uri, pos_ms, dur_ms)) = with_bridge(|b| b.pending_resume.take()) {
             self.save_resume_bookmark_ms(&uri, pos_ms, dur_ms);
         }
 
-        // 2. Resume deferred library auto-scan once USB host disconnects
-        if self.deferred_rescan_usb && !c_hw_usb_host_connected() {
+        // 2. Resume deferred library auto-scan once cached USB host disconnects
+        if self.deferred_rescan_usb && !self.cached_usb_mtp {
             self.deferred_rescan_usb = false;
             self.trigger_library_scan(false);
         }
 
-        // 3. Scrobble playback tick
+        // 3. Scrobble playback tick (internally throttled >= 2000ms)
         let raw_st = c_audio_status();
         let is_playing = (raw_st & 1) != 0 && (raw_st & 2) == 0;
         self.services.tick_playback(is_playing);
@@ -193,7 +314,7 @@ impl SdlNativeHost {
         }
     }
 
-    fn trigger_library_scan(&mut self, force_full: bool) {
+    fn collect_configured_roots(&self) -> Vec<ConfiguredRoot> {
         let mut roots = Vec::new();
         for (kind, cat) in [
             (0u8, CAT_MUSIC),
@@ -201,18 +322,35 @@ impl SdlNativeHost {
             (2u8, CAT_AUDIOBOOK),
         ] {
             for p in load_library_folders(&self.paths, kind) {
-                if Path::new(&p).exists() {
-                    roots.push(ConfiguredRoot {
-                        path: p,
-                        category: cat,
-                    });
+                let norm = if p.len() > 1 {
+                    p.trim_end_matches('/').to_string()
+                } else {
+                    p
+                };
+                if !norm.is_empty() && Path::new(&norm).exists() {
+                    if !roots
+                        .iter()
+                        .any(|r: &ConfiguredRoot| r.path == norm && r.category == cat)
+                    {
+                        roots.push(ConfiguredRoot {
+                            path: norm,
+                            category: cat,
+                        });
+                    }
                 }
             }
         }
+        roots
+    }
+
+    fn trigger_library_scan(&mut self, force_full: bool) {
+        let roots = self.collect_configured_roots();
+        let coord = with_bridge(|b| Arc::clone(&b.lib_coord));
         if roots.is_empty() {
+            coord.clear_empty();
+            self.scan_was_running = false;
             return;
         }
-        let coord = with_bridge(|b| Arc::clone(&b.lib_coord));
         coord.start_scan(roots, force_full);
         self.scan_was_running = true;
     }
@@ -221,7 +359,7 @@ impl SdlNativeHost {
         let parsed_nsf = parse_subtrack_uri(&t.path);
         let nsf = parsed_nsf.subtrack_index.is_some() || is_nsf_path(parsed_nsf.file_path);
         let is_rem = is_remote_track_uri(&t.path);
-        let is_cached = Path::new(parsed_nsf.file_path).is_file();
+        let is_cached = !is_rem || Path::new(parsed_nsf.file_path).is_file();
         TrackItem {
             id: t.path.clone(),
             uri: t.path.clone(),
@@ -297,26 +435,30 @@ impl PlatformHost for SdlNativeHost {
         false
     }
 
+    fn handles_native_auto_advance(&self) -> bool {
+        true
+    }
+
     // ---- Settings & Persistence ----
 
     fn load_settings(&mut self) -> UipodSettings {
-        let s = load_persisted_settings(&self.paths);
+        let mut s = load_persisted_settings(&self.paths);
+        s.repeat_mode = s.repeat_mode.min(2);
         self.active_autoeq_profile = s.autoeq_profile.clone();
-        let shuf = s.repeat_mode == 3;
         with_bridge(|b| {
             b.repeat_mode = s.repeat_mode;
-            b.set_shuffle(shuf, shuffle_seed_now());
         });
         s
     }
 
     fn save_settings(&mut self, settings: &UipodSettings) {
         self.active_autoeq_profile = settings.autoeq_profile.clone();
-        let shuf = settings.repeat_mode == 3;
-        with_bridge(|b| {
-            b.repeat_mode = settings.repeat_mode;
-            b.set_shuffle(shuf, shuffle_seed_now());
+        let shuf = with_bridge(|b| {
+            b.repeat_mode = settings.repeat_mode.min(2);
+            b.shuffle
         });
+        let params = UipodLegacyDspParams::from_settings(settings, shuf);
+        c_audio_apply_dsp(&params);
         save_persisted_settings(&self.paths, settings);
     }
 
@@ -344,23 +486,53 @@ impl PlatformHost for SdlNativeHost {
     // ---- Audio, Queue, DSP & Chiptune / MIDI / Chapters ----
 
     fn audio_telemetry(&mut self) -> AudioTelemetry {
-        let (queue_index, queue_len, q_cur) = with_bridge(|b| {
-            (
-                b.cursor,
-                b.order.len(),
-                b.current_track().cloned(),
-            )
-        });
-
         let c_st = c_audio_get_track_status();
         let raw_flags = c_st.as_ref().map(|s| s.status_flags).unwrap_or_else(c_audio_status);
         let playing = (raw_flags & 1) != 0 && (raw_flags & 2) == 0;
         let paused = (raw_flags & 1) != 0 && (raw_flags & 2) != 0;
 
-        let mut current_uri = c_st
+        let c_path = c_st
             .as_ref()
             .map(|s| c_arr_to_string(&s.path))
-            .filter(|s| !s.is_empty())
+            .filter(|s| !s.is_empty());
+
+        // Resolve `queue_index` (`1 / N`) and `q_cur` against the *currently audible* C track path
+        // (`c_st.path`) first, so UI metadata, counter, and cover art update deterministically on
+        // gapless transitions, Smart DJ crossfade midpoints, and headless skips without lag or freeze.
+        let (queue_index, queue_len, q_cur) = with_bridge(|b| {
+            let len = b.order.len();
+            if len == 0 {
+                return (0, 0, None);
+            }
+            let cur_ord = b.cursor.min(len - 1);
+            let matched_ord = if let Some(ref p) = c_path {
+                let matches_at = |ord: usize| -> bool {
+                    b.order
+                        .get(ord)
+                        .and_then(|&phys| b.tracks.get(phys))
+                        .is_some_and(|t| t.uri == *p)
+                };
+                if matches_at(cur_ord) {
+                    cur_ord
+                } else if matches_at((cur_ord + 1) % len) {
+                    (cur_ord + 1) % len
+                } else if matches_at((cur_ord + len - 1) % len) {
+                    (cur_ord + len - 1) % len
+                } else {
+                    (0..len).find(|&ord| matches_at(ord)).unwrap_or(cur_ord)
+                }
+            } else {
+                cur_ord
+            };
+            let trk = b
+                .order
+                .get(matched_ord)
+                .and_then(|&phys| b.tracks.get(phys))
+                .cloned();
+            (matched_ord, len, trk)
+        });
+
+        let mut current_uri = c_path
             .or_else(|| q_cur.as_ref().map(|t| t.uri.clone()))
             .unwrap_or_default();
 
@@ -453,11 +625,27 @@ impl PlatformHost for SdlNativeHost {
             }
         }
 
+        let album_art_rgb = self.art_cache.load_arc_256(&current_uri);
+        let (dj_status_pill, dj_progress, dj_bass_swap_flash) = match c_st.as_ref() {
+            Some(s) if s.dj_active != 0 => {
+                let pill = if s.dj_mix_kind == 2 && s.dj_bpm_a > 1.0 && s.dj_bpm_b > 1.0 {
+                    format!("DJ SYNC · {:.0}→{:.0} BPM", s.dj_bpm_a, s.dj_bpm_b)
+                } else if s.dj_mix_kind == 3 {
+                    "DJ WASH › NEXT".to_string()
+                } else {
+                    "FADE › NEXT".to_string()
+                };
+                (Some(pill), s.dj_progress, s.dj_bass_swap_flash != 0)
+            }
+            _ => (None, 0.0, false),
+        };
+
         AudioTelemetry {
             playing,
             paused,
             pos_ms,
             dur_ms,
+            seek_gen: c_st.as_ref().map(|s| s.seek_gen).unwrap_or(0),
             queue_index,
             queue_len,
             codec,
@@ -472,13 +660,13 @@ impl PlatformHost for SdlNativeHost {
             title,
             artist,
             album,
-            album_art_rgb: None,
+            album_art_rgb,
             is_nsf,
             nsf_chip_flags,
             nsf_loop_ms,
-            dj_status_pill: None,
-            dj_progress: 0.0,
-            dj_bass_swap_flash: false,
+            dj_status_pill,
+            dj_progress,
+            dj_bass_swap_flash,
             nsf_apu,
             active_chapter_idx,
             chapter_title,
@@ -550,6 +738,50 @@ impl PlatformHost for SdlNativeHost {
         self.persist_resume_queue();
     }
 
+    fn sync_queue_state(
+        &mut self,
+        tracks: &[TrackItem],
+        current_idx: usize,
+        context_subtitle: Option<&str>,
+        invalidate_lookahead: bool,
+    ) {
+        with_bridge(|b| {
+            b.set_ordered_queue(
+                tracks.to_vec(),
+                current_idx,
+                context_subtitle.map(str::to_owned),
+            );
+        });
+        if invalidate_lookahead && !tracks.is_empty() {
+            c_audio_invalidate_lookahead();
+        }
+        self.persist_resume_queue();
+    }
+
+    fn active_queue_snapshot(&self) -> Option<(Vec<TrackItem>, usize, u32, bool, Option<String>)> {
+        let c_elapsed = c_audio_get_track_status().map(|s| s.elapsed_ms);
+        let (tracks, cur_idx, shuf, ctx) = with_bridge(|b| {
+            let ordered: Vec<TrackItem> = b
+                .order
+                .iter()
+                .filter_map(|&phys| b.tracks.get(phys).cloned())
+                .collect();
+            let cur = if ordered.is_empty() {
+                0
+            } else {
+                b.cursor.min(ordered.len() - 1)
+            };
+            (ordered, cur, b.shuffle, b.queue_context.clone())
+        });
+        if tracks.is_empty() {
+            return None;
+        }
+        let elapsed = c_elapsed
+            .or_else(|| load_resume_queue(&self.paths).map(|r| r.elapsed_ms))
+            .unwrap_or(0);
+        Some((tracks, cur_idx, elapsed, shuf, ctx))
+    }
+
     fn set_playing(&mut self, playing: bool) {
         let raw = c_audio_status();
         if playing {
@@ -595,10 +827,9 @@ impl PlatformHost for SdlNativeHost {
     }
 
     fn apply_dsp(&mut self, settings: &UipodSettings) {
-        let shuf = settings.repeat_mode == 3;
-        with_bridge(|b| {
-            b.repeat_mode = settings.repeat_mode;
-            b.set_shuffle(shuf, shuffle_seed_now());
+        let shuf = with_bridge(|b| {
+            b.repeat_mode = settings.repeat_mode.min(2);
+            b.shuffle
         });
         let params = UipodLegacyDspParams::from_settings(settings, shuf);
         c_audio_apply_dsp(&params);
@@ -685,13 +916,20 @@ impl PlatformHost for SdlNativeHost {
         if !is_book_or_pod {
             return None;
         }
-        self.m4b_bookmarks.get(uri).map(|v| v as u32)
+        if self.m4b_bookmarks_loaded {
+            self.m4b_bookmarks.get(uri).map(|v| v as u32)
+        } else {
+            BookmarkLru::load_from(&self.paths.data_dir.join("m4b_resume.tsv"))
+                .get(uri)
+                .map(|v| v as u32)
+        }
     }
 
     fn save_resume_bookmark_ms(&mut self, uri: &str, pos_ms: u32, dur_ms: u32) {
         if uri.is_empty() {
             return;
         }
+        self.ensure_m4b_bookmarks_loaded();
         let store_ms = if dur_ms > 15_000 && pos_ms + 5_000 >= dur_ms {
             0
         } else if pos_ms >= 3_000 {
@@ -705,7 +943,7 @@ impl PlatformHost for SdlNativeHost {
     }
 
     fn audio_sink_kind(&self) -> AudioSinkKind {
-        match c_audio_get_sink_kind() {
+        match self.cached_sink_kind {
             1 => AudioSinkKind::Bluetooth,
             2 => AudioSinkKind::UsbDac,
             _ => AudioSinkKind::SpeakerOrJack {
@@ -718,6 +956,16 @@ impl PlatformHost for SdlNativeHost {
 
     fn browse_default_root(&self) -> String {
         self.paths.sdcard_root.to_string_lossy().into_owned()
+    }
+
+    fn folder_picker_root(&self) -> String {
+        if Path::new("/mnt/SDCARD").exists() {
+            "/mnt/SDCARD".to_string()
+        } else if self.paths.sdcard_root.exists() {
+            self.paths.sdcard_root.to_string_lossy().into_owned()
+        } else {
+            "/".to_string()
+        }
     }
 
     fn load_last_browse_dir(&self) -> Option<(String, String)> {
@@ -772,50 +1020,95 @@ impl PlatformHost for SdlNativeHost {
     // ---- Library, Podcasts, Audiobooks & Playlists ----
 
     fn library_artists(&mut self) -> Vec<String> {
-        let merged = with_bridge(|b| b.ensure_merged_view());
-        merged
-            .artists(CAT_MUSIC)
-            .into_iter()
-            .filter(|(a, _)| !a.is_empty())
-            .map(|(a, _)| a.to_string())
-            .collect()
+        let merged = ensure_merged_view_lock_free();
+        let mut out = Vec::new();
+        for (a, _) in merged.artists(CAT_MUSIC) {
+            let lbl = if a.is_empty() { "Unknown Artist" } else { a };
+            if !out.iter().any(|s: &String| s == lbl) {
+                out.push(lbl.to_string());
+            }
+        }
+        out
     }
 
     fn library_albums(&mut self, artist_filter: Option<&str>) -> Vec<String> {
-        let merged = with_bridge(|b| b.ensure_merged_view());
-        merged
-            .albums(CAT_MUSIC, artist_filter)
-            .into_iter()
-            .filter(|(alb, _)| !alb.is_empty())
-            .map(|(alb, _)| alb.to_string())
-            .collect()
+        let merged = ensure_merged_view_lock_free();
+        let eff_artist = match artist_filter {
+            Some("Unknown Artist")
+                if !merged
+                    .artists(CAT_MUSIC)
+                    .iter()
+                    .any(|(a, _)| *a == "Unknown Artist") =>
+            {
+                Some("")
+            }
+            other => other,
+        };
+        let mut out = Vec::new();
+        for (alb, _) in merged.albums(CAT_MUSIC, eff_artist) {
+            let lbl = if alb.is_empty() { "Unknown Album" } else { alb };
+            if !out.iter().any(|s: &String| s == lbl) {
+                out.push(lbl.to_string());
+            }
+        }
+        out
     }
 
     fn library_genres(&mut self) -> Vec<String> {
-        let merged = with_bridge(|b| b.ensure_merged_view());
-        merged
-            .genres(CAT_MUSIC)
-            .into_iter()
-            .filter(|(g, _)| !g.is_empty())
-            .map(|(g, _)| g.to_string())
-            .collect()
+        let merged = ensure_merged_view_lock_free();
+        let mut out = Vec::new();
+        for (g, _) in merged.genres(CAT_MUSIC) {
+            let lbl = if g.is_empty() { "Unknown Genre" } else { g };
+            if !out.iter().any(|s: &String| s == lbl) {
+                out.push(lbl.to_string());
+            }
+        }
+        out
     }
 
     fn library_songs(&mut self, filter: &LibrarySongFilter) -> Vec<TrackItem> {
-        let merged = with_bridge(|b| b.ensure_merged_view());
+        let merged = ensure_merged_view_lock_free();
         let ordered_paths: Vec<&str> = if let Some(ref g) = filter.genre {
+            let eff_g = if g == "Unknown Genre"
+                && !merged
+                    .genres(CAT_MUSIC)
+                    .iter()
+                    .any(|(gn, _)| *gn == "Unknown Genre")
+            {
+                ""
+            } else {
+                g.as_str()
+            };
             merged
-                .genre_tracks(CAT_MUSIC, g)
+                .genre_tracks(CAT_MUSIC, eff_g)
                 .into_iter()
                 .map(|(_, p)| p)
                 .collect()
         } else {
+            let eff_artist = match filter.artist.as_deref() {
+                Some("Unknown Artist")
+                    if !merged
+                        .artists(CAT_MUSIC)
+                        .iter()
+                        .any(|(a, _)| *a == "Unknown Artist") =>
+                {
+                    Some("")
+                }
+                other => other,
+            };
+            let eff_album = match filter.album.as_deref() {
+                Some("Unknown Album")
+                    if !merged
+                        .albums(CAT_MUSIC, eff_artist)
+                        .iter()
+                        .any(|(al, _)| *al == "Unknown Album") =>
+                {
+                    Some("")
+                }
+                other => other,
+            };
             merged
-                .tracks(
-                    CAT_MUSIC,
-                    filter.artist.as_deref(),
-                    filter.album.as_deref(),
-                )
+                .tracks(CAT_MUSIC, eff_artist, eff_album)
                 .into_iter()
                 .map(|(_, p)| p)
                 .collect()
@@ -835,7 +1128,7 @@ impl PlatformHost for SdlNativeHost {
     }
 
     fn podcasts_list(&mut self) -> Vec<TrackItem> {
-        let merged = with_bridge(|b| b.ensure_merged_view());
+        let merged = ensure_merged_view_lock_free();
         merged
             .tracks
             .iter()
@@ -845,7 +1138,7 @@ impl PlatformHost for SdlNativeHost {
     }
 
     fn audiobooks_list(&mut self) -> Vec<TrackItem> {
-        let merged = with_bridge(|b| b.ensure_merged_view());
+        let merged = ensure_merged_view_lock_free();
         merged
             .tracks
             .iter()
@@ -884,10 +1177,7 @@ impl PlatformHost for SdlNativeHost {
     }
 
     fn start_library_rescan(&mut self) {
-        if c_hw_usb_host_connected() {
-            self.deferred_rescan_usb = true;
-            return;
-        }
+        self.deferred_rescan_usb = false;
         self.trigger_library_scan(true);
     }
 
@@ -948,8 +1238,8 @@ impl PlatformHost for SdlNativeHost {
             };
         }
 
-        // 2. Check `uipod-library` background scanner progress
-        let prog = with_bridge(|b| b.lib_coord.progress());
+        // 2. Check `uipod-library` background scanner progress & lock-free generation bumps
+        let (prog, cur_gen) = with_bridge(|b| (b.lib_coord.progress(), b.lib_coord.generation()));
         if prog.is_scanning {
             self.scan_was_running = true;
             let frac = if prog.total_files > 0 {
@@ -965,8 +1255,10 @@ impl PlatformHost for SdlNativeHost {
                 finished: false,
                 completion_toast: None,
             });
-        } else if self.scan_was_running {
+        } else if self.scan_was_running || cur_gen != self.last_observed_lib_gen {
+            let was_running = self.scan_was_running;
             self.scan_was_running = false;
+            self.last_observed_lib_gen = cur_gen;
             let total = with_bridge(|b| b.lib_coord.snapshot().music_count());
             return Some(BackgroundTaskStatus {
                 id: "library_rescan".to_string(),
@@ -974,7 +1266,7 @@ impl PlatformHost for SdlNativeHost {
                 detail: String::new(),
                 progress: Some(1.0),
                 finished: true,
-                completion_toast: if prog.touched_rows > 0 {
+                completion_toast: if was_running && prog.touched_rows > 0 {
                     Some(format!("Library: {total} tracks"))
                 } else {
                     None
@@ -1079,18 +1371,159 @@ impl PlatformHost for SdlNativeHost {
     }
 
     fn list_movies(&mut self) -> Vec<VideoItem> {
-        self.services.list_movies()
+        let mut items = Vec::new();
+        let folders = load_library_folders(&self.paths, 3);
+        for (path, title) in collect_local_videos(&folders) {
+            items.push(VideoItem {
+                id: path.clone(),
+                title,
+                uri: path,
+                duration_ms: 0,
+                is_remote: false,
+            });
+        }
+        for remote in self.services.list_movies() {
+            if !items.iter().any(|m| m.uri == remote.uri) {
+                items.push(remote);
+            }
+        }
+        items
     }
 
     fn list_tv_shows(&mut self) -> Vec<TvShowItem> {
-        self.services.list_tv_shows()
+        let mut shows = Vec::new();
+        for root in load_library_folders(&self.paths, 4) {
+            let Ok(rd) = std::fs::read_dir(&root) else {
+                continue;
+            };
+            let mut dirs: Vec<std::path::PathBuf> = rd
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| {
+                    p.is_dir()
+                        && p.file_name()
+                            .and_then(|s| s.to_str())
+                            .is_some_and(|n| !n.starts_with('.'))
+                })
+                .collect();
+            dirs.sort_by(|a, b| a.to_string_lossy().to_lowercase().cmp(&b.to_string_lossy().to_lowercase()));
+            for show_dir in dirs {
+                let eps = collect_local_videos(&[show_dir.to_string_lossy().into_owned()]);
+                if eps.is_empty() {
+                    continue;
+                }
+                let title = show_dir
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("Show")
+                    .to_string();
+                let season_count = std::fs::read_dir(&show_dir)
+                    .ok()
+                    .map(|it| {
+                        it.flatten()
+                            .filter(|e| {
+                                e.path().is_dir()
+                                    && !e.file_name().to_string_lossy().starts_with('.')
+                            })
+                            .count() as u32
+                    })
+                    .unwrap_or(0)
+                    .max(1);
+                shows.push(TvShowItem {
+                    id: format!("local_tv:{}", show_dir.to_string_lossy()),
+                    title,
+                    season_count,
+                });
+            }
+        }
+        shows.extend(self.services.list_tv_shows());
+        shows
     }
 
     fn list_tv_seasons(&mut self, show_id: &str) -> Vec<TvSeasonItem> {
+        if let Some(show_path) = show_id.strip_prefix("local_tv:") {
+            let mut seasons = Vec::new();
+            let mut subdirs: Vec<std::path::PathBuf> = std::fs::read_dir(show_path)
+                .ok()
+                .into_iter()
+                .flatten()
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| {
+                    p.is_dir()
+                        && p.file_name()
+                            .and_then(|s| s.to_str())
+                            .is_some_and(|n| !n.starts_with('.'))
+                })
+                .collect();
+            subdirs.sort_by(|a, b| a.to_string_lossy().to_lowercase().cmp(&b.to_string_lossy().to_lowercase()));
+            for sdir in subdirs {
+                let eps = collect_local_videos(&[sdir.to_string_lossy().into_owned()]);
+                if !eps.is_empty() {
+                    let title = sdir
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("Season 1")
+                        .to_string();
+                    seasons.push(TvSeasonItem {
+                        id: format!("local_tv_season:{}", sdir.to_string_lossy()),
+                        show_id: show_id.to_string(),
+                        title,
+                        episode_count: eps.len() as u32,
+                    });
+                }
+            }
+            if seasons.is_empty() {
+                let eps = collect_local_videos(&[show_path.to_string()]);
+                if !eps.is_empty() {
+                    seasons.push(TvSeasonItem {
+                        id: format!("local_tv_season:{show_path}"),
+                        show_id: show_id.to_string(),
+                        title: "Season 1".to_string(),
+                        episode_count: eps.len() as u32,
+                    });
+                }
+            }
+            return seasons;
+        }
         self.services.list_tv_seasons(show_id)
     }
 
     fn list_tv_episodes(&mut self, season_id: &str) -> Vec<TvEpisodeItem> {
+        if let Some(season_path) = season_id.strip_prefix("local_tv_season:") {
+            let mut out = Vec::new();
+            let Ok(rd) = std::fs::read_dir(season_path) else {
+                return out;
+            };
+            let mut files: Vec<std::path::PathBuf> = rd
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| {
+                    p.is_file()
+                        && p.extension()
+                            .and_then(|e| e.to_str())
+                            .is_some_and(|ext| is_video_ext(&ext.to_ascii_lowercase()))
+                })
+                .collect();
+            files.sort_by(|a, b| a.to_string_lossy().to_lowercase().cmp(&b.to_string_lossy().to_lowercase()));
+            for (idx, p) in files.into_iter().enumerate() {
+                let title = p
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("Episode")
+                    .to_string();
+                let uri = p.to_string_lossy().into_owned();
+                out.push(TvEpisodeItem {
+                    id: uri.clone(),
+                    season_id: season_id.to_string(),
+                    episode_number: (idx + 1) as u32,
+                    title,
+                    uri,
+                    duration_ms: 0,
+                });
+            }
+            return out;
+        }
         self.services.list_tv_episodes(season_id)
     }
 
@@ -1248,7 +1681,7 @@ impl PlatformHost for SdlNativeHost {
     }
 
     fn battery_status(&self) -> (u8, bool) {
-        c_hw_battery_status()
+        self.cached_battery
     }
 
     fn set_brightness_pct(&mut self, pct: u8) {
@@ -1262,19 +1695,29 @@ impl PlatformHost for SdlNativeHost {
     }
 
     fn set_cpu_freq_khz(&mut self, khz: i32) {
-        c_hw_cpu_set_khz(khz);
+        let valid_khz = if khz <= 0 {
+            0
+        } else {
+            uipod_core::app::CPU_FREQS
+                .iter()
+                .map(|(_, k)| *k)
+                .find(|&k| k > 0 && k >= khz)
+                .unwrap_or(2_000_000)
+        };
+        c_hw_cpu_set_khz(valid_khz);
     }
 
     fn charge_limit_pct(&self) -> Option<u8> {
-        c_hw_charge_limit_pct()
+        self.cached_charge_limit
     }
 
     fn cycle_charge_limit(&mut self, dir: i8) {
         c_hw_charge_limit_cycle(dir);
+        self.cached_charge_limit = c_hw_charge_limit_pct();
     }
 
     fn usb_mtp_active(&self) -> bool {
-        c_hw_usb_host_connected()
+        self.cached_usb_mtp
     }
 
     fn arm_sleep_timer_min(&mut self, minutes: u16) {

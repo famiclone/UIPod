@@ -23,6 +23,7 @@ use crate::host::{
 use crate::i18n::{
     main_menu_label as core_main_menu_label, t, Lang, MainMenuId, StrKey, ALL_MAIN_TOGGLES,
 };
+use crate::queue::{PlaybackQueue, QueueEntry};
 use crate::themes::{derive_4shade_palette, ThemePalette, THEME_PRESETS};
 
 pub const SLEEP_TIMERS: &[(&str, u16)] = &[("Off", 0), ("15m", 15), ("30m", 30), ("60m", 60)];
@@ -99,24 +100,52 @@ pub(crate) enum MainRowAction {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NpCtxAction {
-    PlayPause,
-    Chapters,
+    Queue,
+    AddToPlaylist,
     NsfChannels,
     NsfEndlessLoop,
-    Effects,
     SoundFont,
+    Effects,
     Shuffle,
     Repeat,
     SleepTimer,
-    LargeArt,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum QueueCtxAction {
+    PlayNow,
+    PlayNext,
+    RemoveFromQueue,
+    ClearUpcoming,
+    ClearQueue,
+    SaveAsPlaylist,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BrowseCtxAction {
+    Open,
+    Play,
+    Shuffle,
+    PlayNext,
+    AddToQueue,
     AddToPlaylist,
-    StartViz,
-    MinimizeToBackground,
+    Rename,
+    Delete,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TrackCtxAction {
+    Play,
+    Shuffle,
+    PlayNext,
+    AddToQueue,
+    AddToPlaylist,
+    DownloadOffline,
+    NowPlaying,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum SoundRowAction {
-    OutputSink,
     Equalizer,
     Effects,
     DjCrossfade,
@@ -124,10 +153,7 @@ pub(crate) enum SoundRowAction {
     SoundFont,
     HeadphoneWarmth,
     DirectDac,
-    PlaybackSpeed,
     Balance,
-    Channels,
-    Crossfeed,
     MenuClick,
 }
 
@@ -208,22 +234,29 @@ pub enum Screen {
     Playlists {
         sel: usize,
     },
+    Queue {
+        sel: usize,
+    },
+    QueueContextMenu {
+        target_idx: usize,
+        sel: usize,
+    },
     PlaylistTracks {
         playlist_id: String,
         title: String,
-        is_favourites: bool,
         is_remote: bool,
         sel: usize,
     },
     PlaylistContextMenu {
         playlist_id: String,
         title: String,
-        is_favourites: bool,
         is_remote: bool,
         sel: usize,
     },
     PlaylistTrackContextMenu {
         playlist_id: String,
+        playlist_title: String,
+        is_remote: bool,
         track_idx: usize,
         track: TrackItem,
         sel: usize,
@@ -256,9 +289,11 @@ pub enum Screen {
         sel: usize,
     },
     TrackContextMenu {
-        track: TrackItem,
-        queue_context: Vec<TrackItem>,
-        queue_idx: usize,
+        title: String,
+        tracks: Vec<TrackItem>,
+        start_idx: usize,
+        is_container: bool,
+        context_subtitle: Option<String>,
         sel: usize,
     },
     EmptySection {
@@ -377,6 +412,11 @@ pub enum Screen {
         kind: u8,
         sel: usize,
     },
+    FolderPicker {
+        kind: u8,
+        path: String,
+        sel: usize,
+    },
     VisualizersMenu {
         sel: usize,
     },
@@ -425,6 +465,14 @@ impl OwnedRight {
     }
 }
 
+#[derive(Debug, Clone)]
+pub(crate) struct ScrubCommitGuard {
+    pub target_ms: u32,
+    pub prev_seek_gen: u32,
+    pub remaining_sec: f32,
+    pub uri: String,
+}
+
 pub struct UIPodApp {
     pub settings: UipodSettings,
     pub theme: ThemeColors,
@@ -434,6 +482,7 @@ pub struct UIPodApp {
     pub pos_ms: u32,
     pub dur_ms: u32,
     pub last_telemetry: AudioTelemetry,
+    pub queue: PlaybackQueue,
 
     pub brightness_pct: u8,
     pub sleep_idx: usize,
@@ -469,10 +518,11 @@ pub struct UIPodApp {
     pub(crate) a_hold_fired: bool,
     pub(crate) select_solo: bool,
     pub(crate) seek_dir: i8,
-    pub(crate) seek_hold_sec: f32,
+    pub(crate) seek_hold_sec: f64,
     pub(crate) seek_active: bool,
-    pub(crate) seek_pos_f: f32,
+    pub(crate) scrub_pos_ms: f64,
     pub(crate) seek_settle_sec: f32,
+    pub(crate) scrub_commit_guard: Option<ScrubCommitGuard>,
     pub(crate) pending_np_skip: i8,
     pub(crate) last_np_skip_ms: u64,
 
@@ -480,6 +530,7 @@ pub struct UIPodApp {
     pub(crate) bg_hud_task: Option<(String, u32)>,
     pub(crate) headless_hud: HudStack,
     pub(crate) pending_modal: HostModalRequest,
+    pub(crate) autoeq_cache: Option<(String, String, Vec<crate::host::AutoEqEntry>)>,
     pub state_dirty: bool,
 }
 
@@ -505,6 +556,7 @@ impl UIPodApp {
             pos_ms: 0,
             dur_ms: 180_000,
             last_telemetry: AudioTelemetry::default(),
+            queue: PlaybackQueue::new(),
             brightness_pct: 80,
             sleep_idx: 0,
             viz_delay_idx: 0,
@@ -534,14 +586,16 @@ impl UIPodApp {
             seek_dir: 0,
             seek_hold_sec: 0.0,
             seek_active: false,
-            seek_pos_f: 0.0,
+            scrub_pos_ms: 0.0,
             seek_settle_sec: 0.0,
+            scrub_commit_guard: None,
             pending_np_skip: 0,
             last_np_skip_ms: 0,
             pending_confirms: Vec::new(),
             bg_hud_task: None,
             headless_hud: HudStack::default(),
             pending_modal: HostModalRequest::None,
+            autoeq_cache: None,
             state_dirty: true,
         }
     }
@@ -551,7 +605,22 @@ impl UIPodApp {
         let mut app = Self::new();
         let loaded = host.load_settings();
         app.apply_loaded_settings(loaded, host);
+        app.sync_queue_from_host(host);
         app
+    }
+
+    /// Synchronizes `self.queue` and transport state from `host.active_queue_snapshot()` +
+    /// `host.audio_telemetry()` (called on startup after `.resume.cfg` load and after native
+    /// plugin exit).
+    pub fn sync_queue_from_host(&mut self, host: &mut dyn PlatformHost) {
+        if let Some((tracks, cur_idx, pos_ms, shuffled, saved_ctx)) = host.active_queue_snapshot() {
+            self.queue
+                .restore_snapshot(tracks, cur_idx, shuffled, saved_ctx);
+            self.pos_ms = pos_ms;
+            self.has_resumable = !self.queue.is_empty();
+        }
+        let tel = host.audio_telemetry();
+        self.sync_from_telemetry(tel);
     }
 
     pub fn apply_loaded_settings(&mut self, loaded: UipodSettings, host: &mut dyn PlatformHost) {
@@ -640,21 +709,29 @@ impl UIPodApp {
         }
     }
 
-    pub fn apply_autoeq_preset(&mut self, idx: usize) {
-        self.settings.dsp.apply_autoeq_preset(idx);
-        for (b, &g) in self
-            .settings
-            .eq_bands
-            .iter_mut()
-            .zip(self.settings.dsp.eq_bands_tenths_db.iter())
-        {
-            b.gain_tenths_db = g;
-        }
-        self.settings.autoeq_profile = if idx == 0 {
-            String::new()
-        } else {
-            crate::config::AUTOEQ_PRESETS[idx % crate::config::AUTOEQ_PRESETS.len()].to_string()
+    pub fn reset_eq(&mut self) {
+        self.settings.dsp.eq_preamp_tenths_db = 0;
+        self.settings.dsp.eq_bands_tenths_db = [0; 10];
+        self.settings.eq_bands = crate::config::DEFAULT_EQ_BANDS;
+        self.settings.autoeq_profile.clear();
+        self.autoeq_cache = None;
+    }
+
+    pub(crate) fn ensure_autoeq_cache(
+        &mut self,
+        query: &str,
+        host: &mut dyn PlatformHost,
+    ) -> &[crate::host::AutoEqEntry] {
+        let profile = self.settings.autoeq_profile.as_str();
+        let needs_refresh = match &self.autoeq_cache {
+            Some((q, p, _)) => q != query || p != profile,
+            None => true,
         };
+        if needs_refresh {
+            let entries = host.search_autoeq(query);
+            self.autoeq_cache = Some((query.to_string(), profile.to_string(), entries));
+        }
+        &self.autoeq_cache.as_ref().unwrap().2
     }
 
     pub(crate) fn sync_and_apply_dsp(&mut self, host: &mut dyn PlatformHost) {
@@ -800,13 +877,20 @@ impl UIPodApp {
     pub fn set_hold(&mut self, held: bool, host: &mut dyn PlatformHost) {
         self.hold_locked = held;
         if held {
-            self.cancel_seek_if_active(host);
-            self.held_buttons = 0;
-            self.b_deferred = false;
-            self.a_deferred = false;
-            self.select_solo = false;
+            self.clear_transient_inputs(host);
         }
         self.state_dirty = true;
+    }
+
+    pub fn clear_transient_inputs(&mut self, host: &mut dyn PlatformHost) {
+        self.cancel_seek_if_active(host);
+        self.held_buttons = 0;
+        self.pending_pressed = 0;
+        self.pending_np_skip = 0;
+        self.b_deferred = false;
+        self.a_deferred = false;
+        self.select_solo = false;
+        self.repeat_btn = 0;
     }
 
     pub fn sync_from_telemetry(&mut self, tel: AudioTelemetry) {
@@ -817,7 +901,7 @@ impl UIPodApp {
         if tel.dur_ms > 0 {
             self.dur_ms = tel.dur_ms;
         }
-        if !self.seek_active && self.seek_settle_sec <= 0.0 {
+        if !self.seek_active {
             self.play_mode = if tel.playing && !tel.paused {
                 PlayMode::Play
             } else if self.has_resumable || tel.paused {
@@ -825,12 +909,67 @@ impl UIPodApp {
             } else {
                 PlayMode::Stop
             };
-            self.pos_ms = tel.pos_ms;
+            let mut hold_pos = None;
+            if let Some(ref guard) = self.scrub_commit_guard {
+                let uri_changed = !guard.uri.is_empty()
+                    && !tel.current_uri.is_empty()
+                    && tel.current_uri != guard.uri;
+                let acked_at_target = tel.seek_gen != guard.prev_seek_gen
+                    && tel.pos_ms >= guard.target_ms.saturating_sub(250);
+                if uri_changed || acked_at_target || guard.remaining_sec <= 0.0 {
+                    self.scrub_commit_guard = None;
+                } else {
+                    hold_pos = Some(guard.target_ms);
+                }
+            }
+            if let Some(locked_ms) = hold_pos {
+                self.pos_ms = locked_ms;
+            } else if self.seek_settle_sec <= 0.0 {
+                self.pos_ms = tel.pos_ms;
+            }
+        }
+        if !self.queue.is_empty()
+            && tel.queue_len == self.queue.len()
+            && tel.queue_index < self.queue.len()
+        {
+            self.queue.set_current_index(tel.queue_index);
+            if !tel.current_uri.is_empty() {
+                if let Some(ent) = self.queue.entries_mut().get_mut(tel.queue_index) {
+                    if ent.uri == tel.current_uri {
+                        ent.refresh_missing_tags(&tel.title, &tel.artist, &tel.album, tel.dur_ms);
+                    }
+                }
+            }
+        } else if self.queue.is_empty()
+            && (tel.playing || tel.paused)
+            && !tel.current_uri.is_empty()
+            && tel.queue_len == 1
+        {
+            self.queue.set_from_source(
+                vec![QueueEntry::from_track(TrackItem {
+                    id: tel.current_uri.clone(),
+                    uri: tel.current_uri.clone(),
+                    title: tel.title.clone(),
+                    artist: tel.artist.clone(),
+                    album: tel.album.clone(),
+                    codec: tel.codec.clone(),
+                    bitdepth: tel.bitdepth.clone(),
+                    samplerate: tel.samplerate_label.clone(),
+                    duration_ms: tel.dur_ms,
+                    is_nsf: tel.is_nsf,
+                    nsf_chip_flags: tel.nsf_chip_flags,
+                    nsf_loop_ms: tel.nsf_loop_ms,
+                    is_cached: true,
+                    ..Default::default()
+                })],
+                0,
+                false,
+            );
         }
         self.last_telemetry = tel;
     }
 
-    pub(crate) fn cancel_seek_if_active(&mut self, host: &mut dyn PlatformHost) {
+    pub(crate) fn finish_seek_state(&mut self, host: &mut dyn PlatformHost) {
         if self.seek_active {
             self.seek_active = false;
             host.set_seek_motor_dir(0, false);
@@ -844,6 +983,27 @@ impl UIPodApp {
         }
         self.seek_dir = 0;
         self.seek_hold_sec = 0.0;
+    }
+
+    pub(crate) fn commit_seek_ms(&mut self, target_ms: u32, host: &mut dyn PlatformHost) {
+        let prev_seek_gen = self.last_telemetry.seek_gen;
+        self.pos_ms = target_ms;
+        self.seek_settle_sec = 0.25;
+        self.scrub_commit_guard = Some(ScrubCommitGuard {
+            target_ms,
+            prev_seek_gen,
+            remaining_sec: 0.25,
+            uri: self.last_telemetry.current_uri.clone(),
+        });
+        host.seek_ms(target_ms);
+    }
+
+    pub(crate) fn cancel_seek_if_active(&mut self, host: &mut dyn PlatformHost) {
+        let was_active = self.seek_active;
+        self.finish_seek_state(host);
+        if was_active && self.audio_playing {
+            self.commit_seek_ms(self.last_telemetry.pos_ms, host);
+        }
     }
 
     pub(crate) fn start_transition(&mut self, dir: i8) {
@@ -963,8 +1123,52 @@ impl UIPodApp {
                 if let Some(ref toast) = st.completion_toast {
                     self.hud_toast("bg_done", toast, 2000, ui.as_deref_mut());
                 }
+                if let Some(Screen::EmptySection { title_en, .. }) = self.stack.last().cloned() {
+                    let replacement = match title_en {
+                        "Podcasts" if !host.podcasts_list().is_empty() => {
+                            Some(Screen::Podcasts { sel: 0 })
+                        }
+                        "Audiobooks" if !host.audiobooks_list().is_empty() => {
+                            Some(Screen::Audiobooks { sel: 0 })
+                        }
+                        "Videos" if !host.list_movies().is_empty() => {
+                            Some(Screen::VideosList { sel: 0 })
+                        }
+                        "TV Shows" | "Television" if !host.list_tv_shows().is_empty() => {
+                            Some(Screen::TvShows { sel: 0 })
+                        }
+                        "Artists" if !host.library_artists().is_empty() => {
+                            Some(Screen::Artists { sel: 0 })
+                        }
+                        "Albums" if !host.library_albums(None).is_empty() => {
+                            Some(Screen::Albums { sel: 0 })
+                        }
+                        "Genres" if !host.library_genres().is_empty() => {
+                            Some(Screen::Genres { sel: 0 })
+                        }
+                        "Songs"
+                            if !host
+                                .library_songs(&crate::host::LibrarySongFilter::default())
+                                .is_empty() =>
+                        {
+                            Some(Screen::AllSongs { sel: 0 })
+                        }
+                        _ => None,
+                    };
+                    if let Some(next_scr) = replacement {
+                        if let Some(top) = self.stack.last_mut() {
+                            *top = next_scr;
+                        }
+                    }
+                }
                 self.state_dirty = true;
             } else {
+                if matches!(
+                    st.id.as_str(),
+                    "rescan" | "library_rescan" | "server_sync" | "sync_server"
+                ) {
+                    self.state_dirty = true;
+                }
                 let existing = self
                     .bg_hud_task
                     .as_ref()
@@ -1011,27 +1215,18 @@ impl UIPodApp {
         out
     }
 
-    pub(crate) fn sound_menu_rows(&self, host: &dyn PlatformHost) -> Vec<SoundRowAction> {
-        let mut out = vec![
-            SoundRowAction::OutputSink,
+    pub(crate) fn sound_menu_rows(&self) -> [SoundRowAction; 9] {
+        [
             SoundRowAction::Equalizer,
             SoundRowAction::Effects,
             SoundRowAction::DjCrossfade,
             SoundRowAction::ReplayGain,
             SoundRowAction::SoundFont,
             SoundRowAction::HeadphoneWarmth,
-        ];
-        if host.is_linux_brick() || !host.is_native_device() {
-            out.push(SoundRowAction::DirectDac);
-        }
-        out.extend([
-            SoundRowAction::PlaybackSpeed,
+            SoundRowAction::DirectDac,
             SoundRowAction::Balance,
-            SoundRowAction::Channels,
-            SoundRowAction::Crossfeed,
             SoundRowAction::MenuClick,
-        ]);
-        out
+        ]
     }
 
     pub(crate) fn power_menu_rows(&self, host: &dyn PlatformHost) -> Vec<PowerRowAction> {
@@ -1057,8 +1252,19 @@ impl UIPodApp {
         if let Some(flags) = host.get_nsf_chip_flags() {
             return Some(flags);
         }
+        let active_uri = self
+            .queue
+            .current_entry()
+            .map(|e| e.uri.as_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or(self.last_telemetry.current_uri.as_str());
+        let base_uri = active_uri.split('#').next().unwrap_or(active_uri);
+        let uri_is_nsf = crate::filetypes::is_nsf_container_extension(
+            crate::filetypes::path_extension_str(base_uri),
+        );
         if self.last_telemetry.is_nsf
             || self.last_telemetry.codec.eq_ignore_ascii_case("NSF")
+            || uri_is_nsf
         {
             Some(ChipFlags(self.last_telemetry.nsf_chip_flags))
         } else {
@@ -1104,36 +1310,151 @@ impl UIPodApp {
     }
 
     pub fn now_playing_context_actions(&self, host: &mut dyn PlatformHost) -> Vec<NpCtxAction> {
+        let active_uri = self
+            .queue
+            .current_entry()
+            .map(|e| e.uri.as_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or(self.last_telemetry.current_uri.as_str());
         let is_nsf = self.active_nsf_chip_flags_for_ui(host).is_some();
-        let is_midi = host.is_midi_uri(&self.last_telemetry.current_uri)
+        let is_midi = host.is_midi_uri(active_uri)
             || self.last_telemetry.codec.eq_ignore_ascii_case("MIDI")
             || self.last_telemetry.codec.eq_ignore_ascii_case("MID");
-        let has_chapters = !host.current_chapters().is_empty();
-        let mut out = Vec::with_capacity(13);
-        out.push(NpCtxAction::PlayPause);
-        if has_chapters {
-            out.push(NpCtxAction::Chapters);
-        }
+        let mut out = Vec::with_capacity(9);
+        out.push(NpCtxAction::Queue);
+        out.push(NpCtxAction::AddToPlaylist);
         if is_nsf {
             out.push(NpCtxAction::NsfChannels);
             out.push(NpCtxAction::NsfEndlessLoop);
         }
-        out.push(NpCtxAction::Effects);
         if is_midi {
             out.push(NpCtxAction::SoundFont);
         }
         out.extend([
+            NpCtxAction::Effects,
             NpCtxAction::Shuffle,
             NpCtxAction::Repeat,
             NpCtxAction::SleepTimer,
-            NpCtxAction::LargeArt,
-            NpCtxAction::AddToPlaylist,
-            NpCtxAction::StartViz,
         ]);
-        if host.is_linux_brick() {
-            out.push(NpCtxAction::MinimizeToBackground);
-        }
         out
+    }
+
+    pub fn queue_context_actions(&self, target_idx: usize) -> Vec<QueueCtxAction> {
+        if self.queue.is_empty() || target_idx >= self.queue.len() {
+            return Vec::new();
+        }
+        let mut out = Vec::with_capacity(6);
+        out.push(QueueCtxAction::PlayNow);
+        if self.queue.can_move_to_play_next(target_idx) {
+            out.push(QueueCtxAction::PlayNext);
+        }
+        out.extend([
+            QueueCtxAction::RemoveFromQueue,
+            QueueCtxAction::ClearUpcoming,
+            QueueCtxAction::ClearQueue,
+            QueueCtxAction::SaveAsPlaylist,
+        ]);
+        out
+    }
+
+    pub(crate) fn browse_context_actions(entry: &FsEntry) -> Vec<BrowseCtxAction> {
+        if entry.path == "@plugins_hub" {
+            return vec![BrowseCtxAction::Open];
+        }
+        match crate::filetypes::resolve_fs_entry_kind(entry) {
+            crate::host::FsEntryKind::Audio => vec![
+                BrowseCtxAction::Play,
+                BrowseCtxAction::PlayNext,
+                BrowseCtxAction::AddToQueue,
+                BrowseCtxAction::AddToPlaylist,
+                BrowseCtxAction::Rename,
+                BrowseCtxAction::Delete,
+            ],
+            crate::host::FsEntryKind::Dir | crate::host::FsEntryKind::NsfContainer => vec![
+                BrowseCtxAction::Play,
+                BrowseCtxAction::Shuffle,
+                BrowseCtxAction::PlayNext,
+                BrowseCtxAction::AddToQueue,
+                BrowseCtxAction::AddToPlaylist,
+                BrowseCtxAction::Rename,
+                BrowseCtxAction::Delete,
+            ],
+            crate::host::FsEntryKind::Playlist => vec![
+                BrowseCtxAction::Play,
+                BrowseCtxAction::Shuffle,
+                BrowseCtxAction::PlayNext,
+                BrowseCtxAction::AddToQueue,
+                BrowseCtxAction::Rename,
+                BrowseCtxAction::Delete,
+            ],
+            _ => vec![
+                BrowseCtxAction::Open,
+                BrowseCtxAction::Rename,
+                BrowseCtxAction::Delete,
+            ],
+        }
+    }
+
+    pub(crate) fn track_context_actions(
+        tracks: &[TrackItem],
+        start_idx: usize,
+        is_container: bool,
+    ) -> Vec<TrackCtxAction> {
+        if is_container {
+            let mut out = vec![TrackCtxAction::Play];
+            if tracks.len() > 1 {
+                out.push(TrackCtxAction::Shuffle);
+            }
+            out.extend([
+                TrackCtxAction::PlayNext,
+                TrackCtxAction::AddToQueue,
+                TrackCtxAction::AddToPlaylist,
+                TrackCtxAction::NowPlaying,
+            ]);
+            out
+        } else {
+            let has_offline_dl = tracks
+                .get(start_idx)
+                .map(|t| t.is_remote && !t.is_cached)
+                .unwrap_or(false);
+            let mut out = vec![
+                TrackCtxAction::Play,
+                TrackCtxAction::PlayNext,
+                TrackCtxAction::AddToQueue,
+                TrackCtxAction::AddToPlaylist,
+            ];
+            if tracks.len() > 1 {
+                out.push(TrackCtxAction::Shuffle);
+            }
+            if has_offline_dl {
+                out.push(TrackCtxAction::DownloadOffline);
+            }
+            out.push(TrackCtxAction::NowPlaying);
+            out
+        }
+    }
+
+    pub(crate) fn header_state_with_legend<'a>(
+        &self,
+        title: &'a str,
+        legend: &'a str,
+        host: &dyn PlatformHost,
+    ) -> HeaderState<'a> {
+        let (battery_percent, is_charging) = host.battery_status();
+        let (is_downloading, download_done, download_total) = host.download_header_badge();
+        HeaderState {
+            title,
+            legend,
+            play_mode: self.play_mode,
+            battery_percent,
+            is_charging,
+            is_hold: self.hold_locked,
+            is_fx: self.is_fx_active(),
+            is_downloading,
+            download_done,
+            download_total,
+            source_icon: host.media_source().header_icon(),
+        }
     }
 
     pub(crate) fn header_state<'a>(
@@ -1180,7 +1501,7 @@ impl UIPodApp {
                 self.stack = vec![Screen::MainMenu { sel: 0 }];
             }
             "now_playing" => {
-                if self.last_telemetry.queue_len > 0 {
+                if self.last_telemetry.queue_len > 0 || !self.queue.is_empty() {
                     self.has_resumable = true;
                     if self.play_mode == PlayMode::Stop {
                         self.play_mode = PlayMode::Pause;
@@ -1195,6 +1516,14 @@ impl UIPodApp {
                         ui.as_deref_mut(),
                     );
                 }
+            }
+            "queue" => {
+                let sel = self.queue.current_index();
+                self.stack = vec![
+                    Screen::MainMenu { sel: 0 },
+                    Screen::Playlists { sel: 0 },
+                    Screen::Queue { sel },
+                ];
             }
             "visualizer" => {
                 if let Some(v) = viz.as_deref_mut() {
@@ -1389,7 +1718,7 @@ impl UIPodApp {
                 r##""themeIndex":{},"themeName":"{}","bg":"#{:06X}","fg":"#{:06X}","fg1":"#{:06X}","fg2":"#{:06X}","##,
                 r##""monoArt":{},"altLayout":{},"transition":{},"uk":{},"hold":{},"volumeStep":{},"volumeDb":{},"##,
                 r##""vizPreset":{},"vizName":"{}","vizFine":{},"vizInvert":{},"vizCustom":{},"##,
-                r##""eq":{},"autoeq":{},"tape":{},"wow":{},"hiss":{},"sat":{},"hf":{},"stopStart":{},"speed":{},"menuClick":{},"##,
+                r##""eq":{},"autoeq":{},"tape":{},"wow":{},"hiss":{},"sat":{},"hf":{},"stopStart":{},"speed":{},"speedPermille":{},"menuClick":{},"##,
                 r##""djMode":{},"djLength":{},"djMaxStretch":{},"djKeepGapless":{},"djQuickCut":{}}}"##
             ),
             screen_tag,
@@ -1417,7 +1746,7 @@ impl UIPodApp {
             self.settings.invert_visualizer,
             self.viz_custom,
             d.eq_enabled,
-            d.autoeq_idx,
+            usize::from(!self.settings.autoeq_profile.is_empty()),
             d.tape_enabled,
             d.tape_wow,
             d.tape_hiss,
@@ -1425,6 +1754,7 @@ impl UIPodApp {
             d.tape_hf_rolloff,
             d.tape_stop_start,
             d.speed_pct,
+            d.speed_permille,
             d.menu_click,
             d.dj_mode,
             d.dj_length,
@@ -1498,6 +1828,8 @@ impl UIPodApp {
                 | Screen::Podcasts { sel }
                 | Screen::Audiobooks { sel }
                 | Screen::Playlists { sel }
+                | Screen::Queue { sel }
+                | Screen::QueueContextMenu { sel, .. }
                 | Screen::PlaylistTracks { sel, .. }
                 | Screen::PlaylistContextMenu { sel, .. }
                 | Screen::PlaylistTrackContextMenu { sel, .. }
@@ -1533,6 +1865,7 @@ impl UIPodApp {
                 | Screen::ListenBrainzMenu { sel }
                 | Screen::LibraryMenu { sel }
                 | Screen::LibraryFolderList { sel, .. }
+                | Screen::FolderPicker { sel, .. }
                 | Screen::VisualizersMenu { sel }
                 | Screen::VisualizerPresets { sel }
                 | Screen::VisualizerContextMenu { sel }
@@ -1573,7 +1906,7 @@ pub fn skip_chapter_in_slice(
     Some(chapters[idx].start_ms)
 }
 
-pub(crate) fn output_sink_label(lang: Lang, sink: AudioSinkKind) -> &'static str {
+pub fn output_sink_label(lang: Lang, sink: AudioSinkKind) -> &'static str {
     match sink {
         AudioSinkKind::SpeakerOrJack {
             jack_plugged: false,
@@ -1618,6 +1951,27 @@ pub(crate) fn has_leading_track_num(s: &str) -> bool {
         && bytes[i + 1] == b' '
 }
 
+/// Progressive 60 FPS hold-to-seek inertia curve (`ms` of track time per `1.0s` of active scrub):
+/// - `t = 0.0s .. 0.8s`: `3_000 ms/s` (`3x` fine nudge) -> smooth quadratic ramp to `8_000 ms/s` (`8x`)
+/// - `t = 0.8s .. 2.2s`: smooth quadratic ramp from `8_000 ms/s` -> `25_000 ms/s` (`25x`)
+/// - `t = 2.2s .. 4.5s+`: smooth ramp from `25_000 ms/s` -> `max(60_000 ms/s, dur_ms * 0.12 / s)`
+///   so a 4-minute song crosses end-to-end in ~3.5s and multi-hour `.m4b` audiobooks accelerate
+///   up to `~14 min/sec` (2h) / `~72 min/sec` (10h) without feeling flat or sluggish.
+pub fn compute_scrub_rate_ms_per_sec(hold_over_sec: f32, dur_ms: u32) -> f32 {
+    let t = (hold_over_sec as f64).max(0.0);
+    if t < 0.8 {
+        let u = t / 0.8;
+        (3_000.0 + 5_000.0 * u * u) as f32
+    } else if t < 2.2 {
+        let u = (t - 0.8) / 1.4;
+        (8_000.0 + 17_000.0 * u * u) as f32
+    } else {
+        let peak = (dur_ms as f64 * 0.12).max(60_000.0);
+        let u = ((t - 2.2) / 2.3).clamp(0.0, 1.0);
+        (25_000.0 + (peak - 25_000.0) * u) as f32
+    }
+}
+
 pub fn fmt_ms(ms: u32) -> String {
     let total_s = ms / 1000;
     let h = total_s / 3600;
@@ -1640,23 +1994,6 @@ pub(crate) fn escape_json(s: &str) -> String {
             '\r' => {}
             c => out.push(c),
         }
-    }
-    out
-}
-
-pub(crate) fn deterministic_shuffle<T: Clone>(items: &[T], seed_base: u64) -> Vec<T> {
-    let mut out = items.to_vec();
-    let n = out.len();
-    if n <= 1 {
-        return out;
-    }
-    let mut state = seed_base ^ 0x9E37_79B9_7F4A_7C15;
-    for i in (1..n).rev() {
-        state = state
-            .wrapping_mul(6364136223846793005)
-            .wrapping_add(1442695040888963407);
-        let j = ((state >> 32) as usize) % (i + 1);
-        out.swap(i, j);
     }
     out
 }

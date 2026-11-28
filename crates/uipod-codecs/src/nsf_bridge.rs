@@ -721,6 +721,21 @@ fn write_container_to_ffi(
     container.total_subtracks as usize
 }
 
+/// Zero-emulation header/chunk inspector for `uipod-library` background scanning:
+/// reuses `SCAN_CACHE` in O(1) if the container was already opened, otherwise reads only
+/// the 128-byte `NESM\x1A` header (or `NSFE`/NSF2 chunks) with zero 6502 CPU execution.
+pub fn inspect_nsf_file_header_only(file_path: &str) -> Option<NsfContainerMeta> {
+    let base_path = SubtrackUri::parse(file_path).file_path;
+    if base_path.is_empty() {
+        return None;
+    }
+    if let Some(cached) = lookup_scan_cache(base_path, None) {
+        return Some(cached);
+    }
+    let bytes = read_nsf_header_bytes_from_disk(base_path).ok()?;
+    inspect_nsf_header_fast(&bytes).ok()
+}
+
 /// Fast zero-emulation header/chunk inspection for unindexed File Browser `[N ♪]` badges and
 /// bulk unindexed directory walks (1,000+ `.nsf` files). Reads only 128 bytes for standard
 /// `NESM\x1A` v1 `.nsf` files and parses `NSFE` chunks without running 6502 CPU frames.

@@ -24,7 +24,8 @@ use crate::daemon::read_brick_hold_locked;
 
 pub const LOGICAL_W: u32 = 1024;
 pub const LOGICAL_H: u32 = 768;
-const STICK_DEADZONE: i32 = 2500;
+const STICK_PRESS_DEADZONE: i32 = 4500;
+const STICK_RELEASE_DEADZONE: i32 = 2200;
 #[cfg(all(not(test), any(target_os = "linux", target_os = "android")))]
 const TRIGGER_THRESHOLD: i32 = 8000;
 
@@ -39,6 +40,7 @@ pub struct PolledInputBatch {
     pub volume_delta_steps: i32,
     pub pressed_mask: u32,
     pub released_mask: u32,
+    pub held_mask: u32,
     pub jack_unplugged_pause: bool,
     pub remote_play_pause: bool,
     pub remote_next: bool,
@@ -61,14 +63,11 @@ mod raw_sdl {
     pub const SDL_WINDOW_SHOWN: u32 = 0x0000_0004;
     pub const SDL_WINDOW_RESIZABLE: u32 = 0x0000_0020;
     pub const SDL_WINDOW_FULLSCREEN_DESKTOP: u32 = 0x0000_1001;
+    pub const SDL_WINDOW_ALLOW_HIGHDPI: u32 = 0x0000_2000;
     pub const SDL_WINDOWPOS_CENTERED: c_int = 0x2FFF_0000;
 
-    pub const SDL_GL_RED_SIZE: c_int = 0;
-    pub const SDL_GL_GREEN_SIZE: c_int = 1;
-    pub const SDL_GL_BLUE_SIZE: c_int = 2;
     pub const SDL_GL_ALPHA_SIZE: c_int = 3;
     pub const SDL_GL_DOUBLEBUFFER: c_int = 5;
-    pub const SDL_GL_DEPTH_SIZE: c_int = 6;
     pub const SDL_GL_STENCIL_SIZE: c_int = 7;
     pub const SDL_GL_CONTEXT_MAJOR_VERSION: c_int = 17;
     pub const SDL_GL_CONTEXT_MINOR_VERSION: c_int = 18;
@@ -195,6 +194,7 @@ mod raw_sdl {
         pub fn SDL_Delay(ms: u32);
         pub fn SDL_PollEvent(event: *mut SdlEvent) -> c_int;
 
+        pub fn SDL_GL_ResetAttributes();
         pub fn SDL_GL_SetAttribute(attr: c_int, value: c_int) -> c_int;
         pub fn SDL_CreateWindow(
             title: *const c_char,
@@ -214,21 +214,31 @@ mod raw_sdl {
         pub fn SDL_GL_GetProcAddress(proc: *const c_char) -> *const c_void;
 
         pub fn SDL_NumJoysticks() -> c_int;
+        pub fn SDL_JoystickEventState(state: c_int) -> c_int;
         pub fn SDL_JoystickOpen(device_index: c_int) -> *mut c_void;
+        pub fn SDL_JoystickGetAttached(joystick: *mut c_void) -> c_int;
+        pub fn SDL_JoystickClose(joystick: *mut c_void);
         pub fn SDL_IsGameController(joystick_index: c_int) -> c_int;
+        pub fn SDL_GameControllerEventState(state: c_int) -> c_int;
         pub fn SDL_GameControllerOpen(joystick_index: c_int) -> *mut c_void;
+        pub fn SDL_GameControllerClose(gamecontroller: *mut c_void);
     }
 
-    // Minimal GLES 3.0 function pointers for `RawFbBlitter` (`1024x768` `{B, G, R}` -> Screen)
+    // GLES 2.0-compatible `RawFbBlitter` (`1024x768` `{B, G, R}` -> Screen, 1:1 with `window-sdl.c`)
+    const GL_COLOR_BUFFER_BIT: u32 = 0x4000;
     const GL_TEXTURE_2D: u32 = 0x0DE1;
     const GL_TEXTURE0: u32 = 0x84C0;
     const GL_RGB: u32 = 0x1907;
     const GL_UNSIGNED_BYTE: u32 = 0x1401;
+    const GL_FLOAT: u32 = 0x1406;
+    const GL_ARRAY_BUFFER: u32 = 0x8892;
+    const GL_STATIC_DRAW: u32 = 0x88E4;
     const GL_TEXTURE_MIN_FILTER: u32 = 0x2801;
     const GL_TEXTURE_MAG_FILTER: u32 = 0x2800;
     const GL_TEXTURE_WRAP_S: u32 = 0x2802;
     const GL_TEXTURE_WRAP_T: u32 = 0x2803;
     const GL_LINEAR: i32 = 0x2601;
+    const GL_NEAREST: i32 = 0x2600;
     const GL_CLAMP_TO_EDGE: i32 = 0x812F;
     const GL_UNPACK_ALIGNMENT: u32 = 0x0CF5;
     const GL_FRAMEBUFFER: u32 = 0x8D40;
@@ -237,25 +247,46 @@ mod raw_sdl {
     const GL_FRAGMENT_SHADER: u32 = 0x8B30;
     const GL_DISABLE_CAPS: [u32; 5] = [0x0BE2, 0x0B71, 0x0B44, 0x0C11, 0x0B90]; // BLEND, DEPTH, CULL, SCISSOR, STENCIL
 
+    pub unsafe fn clear_gl_screen_rgb(rgb: u32) {
+        type ClearColorFn = unsafe extern "C" fn(f32, f32, f32, f32);
+        type ClearFn = unsafe extern "C" fn(u32);
+        if let (Some(cc_p), Some(cl_p)) = (
+            load_gl_sym(b"glClearColor\0"),
+            load_gl_sym(b"glClear\0"),
+        ) {
+            let gl_clear_color: ClearColorFn = std::mem::transmute(cc_p);
+            let gl_clear: ClearFn = std::mem::transmute(cl_p);
+            let r = ((rgb >> 16) & 0xFF) as f32 / 255.0;
+            let g = ((rgb >> 8) & 0xFF) as f32 / 255.0;
+            let b = (rgb & 0xFF) as f32 / 255.0;
+            gl_clear_color(r, g, b, 1.0);
+            gl_clear(GL_COLOR_BUFFER_BIT);
+        }
+    }
+
     pub struct RawFbBlitter {
         prog: u32,
-        vao: u32,
+        vbo: u32,
         tex: u32,
         u_tex: i32,
         gl_viewport: unsafe extern "C" fn(i32, i32, i32, i32),
         gl_bind_fbo: unsafe extern "C" fn(u32, u32),
         gl_disable: unsafe extern "C" fn(u32),
         gl_use_prog: unsafe extern "C" fn(u32),
-        gl_bind_vao: unsafe extern "C" fn(u32),
+        gl_bind_buffer: unsafe extern "C" fn(u32, u32),
+        gl_enable_attrib: unsafe extern "C" fn(u32),
+        gl_disable_attrib: unsafe extern "C" fn(u32),
+        gl_attrib_ptr: unsafe extern "C" fn(u32, i32, u32, u8, i32, *const c_void),
         gl_active_tex: unsafe extern "C" fn(u32),
         gl_bind_tex: unsafe extern "C" fn(u32, u32),
+        gl_tex_param_i: unsafe extern "C" fn(u32, u32, i32),
         gl_pixel_store_i: unsafe extern "C" fn(u32, i32),
         gl_tex_sub_image_2d:
             unsafe extern "C" fn(u32, i32, i32, i32, i32, i32, u32, u32, *const c_void),
         gl_uniform_1i: unsafe extern "C" fn(i32, i32),
         gl_draw_arrays: unsafe extern "C" fn(u32, i32, i32),
         gl_delete_prog: unsafe extern "C" fn(u32),
-        gl_delete_vaos: unsafe extern "C" fn(i32, *const u32),
+        gl_delete_buffers: unsafe extern "C" fn(i32, *const u32),
         gl_delete_texs: unsafe extern "C" fn(i32, *const u32),
     }
 
@@ -272,10 +303,12 @@ mod raw_sdl {
             type CompileShaderFn = unsafe extern "C" fn(u32);
             type CreateProgFn = unsafe extern "C" fn() -> u32;
             type AttachShaderFn = unsafe extern "C" fn(u32, u32);
+            type BindAttribLocFn = unsafe extern "C" fn(u32, u32, *const c_char);
             type LinkProgFn = unsafe extern "C" fn(u32);
             type DeleteShaderFn = unsafe extern "C" fn(u32);
             type GetUniformLocFn = unsafe extern "C" fn(u32, *const c_char) -> i32;
             type GenIdsFn = unsafe extern "C" fn(i32, *mut u32);
+            type BufferDataFn = unsafe extern "C" fn(u32, isize, *const c_void, u32);
             type TexImage2DFn = unsafe extern "C" fn(
                 u32,
                 i32,
@@ -296,22 +329,30 @@ mod raw_sdl {
             let create_prog: CreateProgFn = std::mem::transmute(load_gl_sym(b"glCreateProgram\0")?);
             let attach_shader: AttachShaderFn =
                 std::mem::transmute(load_gl_sym(b"glAttachShader\0")?);
+            let bind_attrib_loc: BindAttribLocFn =
+                std::mem::transmute(load_gl_sym(b"glBindAttribLocation\0")?);
             let link_prog: LinkProgFn = std::mem::transmute(load_gl_sym(b"glLinkProgram\0")?);
             let delete_shader: DeleteShaderFn =
                 std::mem::transmute(load_gl_sym(b"glDeleteShader\0")?);
             let get_uloc: GetUniformLocFn =
                 std::mem::transmute(load_gl_sym(b"glGetUniformLocation\0")?);
-            let gen_vaos: GenIdsFn = std::mem::transmute(load_gl_sym(b"glGenVertexArrays\0")?);
+            let gen_buffers: GenIdsFn = std::mem::transmute(load_gl_sym(b"glGenBuffers\0")?);
+            let buffer_data: BufferDataFn = std::mem::transmute(load_gl_sym(b"glBufferData\0")?);
             let gen_texs: GenIdsFn = std::mem::transmute(load_gl_sym(b"glGenTextures\0")?);
             let tex_image_2d: TexImage2DFn = std::mem::transmute(load_gl_sym(b"glTexImage2D\0")?);
-            let tex_param_i: TexParamIFn = std::mem::transmute(load_gl_sym(b"glTexParameteri\0")?);
+            let gl_tex_param_i: TexParamIFn = std::mem::transmute(load_gl_sym(b"glTexParameteri\0")?);
 
             let gl_viewport = std::mem::transmute(load_gl_sym(b"glViewport\0")?);
             let gl_bind_fbo = std::mem::transmute(load_gl_sym(b"glBindFramebuffer\0")?);
             let gl_disable = std::mem::transmute(load_gl_sym(b"glDisable\0")?);
             let gl_use_prog = std::mem::transmute(load_gl_sym(b"glUseProgram\0")?);
-            let gl_bind_vao: unsafe extern "C" fn(u32) =
-                std::mem::transmute(load_gl_sym(b"glBindVertexArray\0")?);
+            let gl_bind_buffer: unsafe extern "C" fn(u32, u32) =
+                std::mem::transmute(load_gl_sym(b"glBindBuffer\0")?);
+            let gl_enable_attrib =
+                std::mem::transmute(load_gl_sym(b"glEnableVertexAttribArray\0")?);
+            let gl_disable_attrib =
+                std::mem::transmute(load_gl_sym(b"glDisableVertexAttribArray\0")?);
+            let gl_attrib_ptr = std::mem::transmute(load_gl_sym(b"glVertexAttribPointer\0")?);
             let gl_active_tex = std::mem::transmute(load_gl_sym(b"glActiveTexture\0")?);
             let gl_bind_tex: unsafe extern "C" fn(u32, u32) =
                 std::mem::transmute(load_gl_sym(b"glBindTexture\0")?);
@@ -321,26 +362,17 @@ mod raw_sdl {
             let gl_uniform_1i = std::mem::transmute(load_gl_sym(b"glUniform1i\0")?);
             let gl_draw_arrays = std::mem::transmute(load_gl_sym(b"glDrawArrays\0")?);
             let gl_delete_prog = std::mem::transmute(load_gl_sym(b"glDeleteProgram\0")?);
-            let gl_delete_vaos = std::mem::transmute(load_gl_sym(b"glDeleteVertexArrays\0")?);
+            let gl_delete_buffers = std::mem::transmute(load_gl_sym(b"glDeleteBuffers\0")?);
             let gl_delete_texs = std::mem::transmute(load_gl_sym(b"glDeleteTextures\0")?);
 
-            const VS_SRC: &[u8] = b"#version 300 es\n\
-                out vec2 v_uv;\n\
-                void main() {\n\
-                    vec2 p = vec2((gl_VertexID & 1) != 0 ? 1.0 : -1.0,\n\
-                                  (gl_VertexID & 2) != 0 ? 1.0 : -1.0);\n\
-                    v_uv = vec2(p.x * 0.5 + 0.5, 0.5 - p.y * 0.5);\n\
-                    gl_Position = vec4(p, 0.0, 1.0);\n\
-                }\0";
-            const FS_SRC: &[u8] = b"#version 300 es\n\
-                precision mediump float;\n\
-                in vec2 v_uv;\n\
+            const VS_SRC: &[u8] = b"attribute vec2 a_pos;\n\
+                attribute vec2 a_uv;\n\
+                varying vec2 v_uv;\n\
+                void main() { v_uv = a_uv; gl_Position = vec4(a_pos, 0.0, 1.0); }\0";
+            const FS_SRC: &[u8] = b"precision mediump float;\n\
+                varying vec2 v_uv;\n\
                 uniform sampler2D u_tex;\n\
-                out vec4 fragColor;\n\
-                void main() {\n\
-                    vec3 bgr = texture(u_tex, v_uv).rgb;\n\
-                    fragColor = vec4(bgr.bgr, 1.0);\n\
-                }\0";
+                void main() { gl_FragColor = vec4(texture2D(u_tex, v_uv).bgr, 1.0); }\0";
 
             let vs = create_shader(GL_VERTEX_SHADER);
             let vs_ptr = VS_SRC.as_ptr() as *const c_char;
@@ -355,23 +387,39 @@ mod raw_sdl {
             let prog = create_prog();
             attach_shader(prog, vs);
             attach_shader(prog, fs);
+            bind_attrib_loc(prog, 0, b"a_pos\0".as_ptr() as *const c_char);
+            bind_attrib_loc(prog, 1, b"a_uv\0".as_ptr() as *const c_char);
             link_prog(prog);
             delete_shader(vs);
             delete_shader(fs);
 
             let u_tex = get_uloc(prog, b"u_tex\0".as_ptr() as *const c_char);
 
-            let mut vao = 0u32;
-            gen_vaos(1, &mut vao);
+            const VERTS: [f32; 16] = [
+                -1.0, -1.0, 0.0, 1.0,
+                 1.0, -1.0, 1.0, 1.0,
+                -1.0,  1.0, 0.0, 0.0,
+                 1.0,  1.0, 1.0, 0.0,
+            ];
+            let mut vbo = 0u32;
+            gen_buffers(1, &mut vbo);
+            gl_bind_buffer(GL_ARRAY_BUFFER, vbo);
+            buffer_data(
+                GL_ARRAY_BUFFER,
+                core::mem::size_of_val(&VERTS) as isize,
+                VERTS.as_ptr() as *const c_void,
+                GL_STATIC_DRAW,
+            );
+            gl_bind_buffer(GL_ARRAY_BUFFER, 0);
 
             let mut tex = 0u32;
             gen_texs(1, &mut tex);
             gl_bind_tex(GL_TEXTURE_2D, tex);
             gl_pixel_store_i(GL_UNPACK_ALIGNMENT, 1);
-            tex_param_i(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
-            tex_param_i(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-            tex_param_i(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
-            tex_param_i(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+            gl_tex_param_i(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+            gl_tex_param_i(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+            gl_tex_param_i(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+            gl_tex_param_i(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
             tex_image_2d(
                 GL_TEXTURE_2D,
                 0,
@@ -388,22 +436,26 @@ mod raw_sdl {
 
             Some(Self {
                 prog,
-                vao,
+                vbo,
                 tex,
                 u_tex,
                 gl_viewport,
                 gl_bind_fbo,
                 gl_disable,
                 gl_use_prog,
-                gl_bind_vao,
+                gl_bind_buffer,
+                gl_enable_attrib,
+                gl_disable_attrib,
+                gl_attrib_ptr,
                 gl_active_tex,
                 gl_bind_tex,
+                gl_tex_param_i,
                 gl_pixel_store_i,
                 gl_tex_sub_image_2d,
                 gl_uniform_1i,
                 gl_draw_arrays,
                 gl_delete_prog,
-                gl_delete_vaos,
+                gl_delete_buffers,
                 gl_delete_texs,
             })
         }
@@ -412,6 +464,12 @@ mod raw_sdl {
             if bgr_bytes.len() < (LOGICAL_W as usize) * (LOGICAL_H as usize) * 3 {
                 return;
             }
+            let filt = if win_w > 0 && win_h > 0 && win_w % LOGICAL_W == 0 && win_h % LOGICAL_H == 0
+            {
+                GL_NEAREST
+            } else {
+                GL_LINEAR
+            };
             (self.gl_bind_fbo)(GL_FRAMEBUFFER, 0);
             (self.gl_viewport)(0, 0, win_w.max(1) as i32, win_h.max(1) as i32);
             for cap in GL_DISABLE_CAPS {
@@ -419,6 +477,8 @@ mod raw_sdl {
             }
             (self.gl_active_tex)(GL_TEXTURE0);
             (self.gl_bind_tex)(GL_TEXTURE_2D, self.tex);
+            (self.gl_tex_param_i)(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, filt);
+            (self.gl_tex_param_i)(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, filt);
             (self.gl_pixel_store_i)(GL_UNPACK_ALIGNMENT, 1);
             (self.gl_tex_sub_image_2d)(
                 GL_TEXTURE_2D,
@@ -435,9 +495,23 @@ mod raw_sdl {
 
             (self.gl_use_prog)(self.prog);
             (self.gl_uniform_1i)(self.u_tex, 0);
-            (self.gl_bind_vao)(self.vao);
+            (self.gl_bind_buffer)(GL_ARRAY_BUFFER, self.vbo);
+            let stride = (4 * core::mem::size_of::<f32>()) as i32;
+            (self.gl_enable_attrib)(0);
+            (self.gl_attrib_ptr)(0, 2, GL_FLOAT, 0, stride, core::ptr::null());
+            (self.gl_enable_attrib)(1);
+            (self.gl_attrib_ptr)(
+                1,
+                2,
+                GL_FLOAT,
+                0,
+                stride,
+                (2 * core::mem::size_of::<f32>()) as *const c_void,
+            );
             (self.gl_draw_arrays)(GL_TRIANGLE_STRIP, 0, 4);
-            (self.gl_bind_vao)(0);
+            (self.gl_disable_attrib)(0);
+            (self.gl_disable_attrib)(1);
+            (self.gl_bind_buffer)(GL_ARRAY_BUFFER, 0);
             (self.gl_bind_tex)(GL_TEXTURE_2D, 0);
             (self.gl_use_prog)(0);
         }
@@ -449,8 +523,8 @@ mod raw_sdl {
                 if self.prog != 0 {
                     (self.gl_delete_prog)(self.prog);
                 }
-                if self.vao != 0 {
-                    (self.gl_delete_vaos)(1, &self.vao);
+                if self.vbo != 0 {
+                    (self.gl_delete_buffers)(1, &self.vbo);
                 }
                 if self.tex != 0 {
                     (self.gl_delete_texs)(1, &self.tex);
@@ -474,8 +548,10 @@ mod linux_hw_watch {
     const O_CLOEXEC: c_int = 0o2000000;
 
     const EV_KEY: u16 = 0x01;
+    const EV_ABS: u16 = 0x03;
     const EV_SW: u16 = 0x05;
     const SW_HEADPHONE_INSERT: u16 = 0x02;
+    const BUS_USB: u16 = 0x03;
 
     const KEY_NEXTSONG: u16 = 163;
     const KEY_PLAYPAUSE: u16 = 164;
@@ -484,9 +560,23 @@ mod linux_hw_watch {
     const IN_MODIFY: u32 = 0x0000_0002;
     const IN_CLOSE_WRITE: u32 = 0x0000_0008;
     const IN_MOVED_TO: u32 = 0x0000_0080;
+    const IN_CREATE: u32 = 0x0000_0100;
 
-    // `_IOC(_IOC_READ=2, 'E'=0x45, 0x1b, 8)` on aarch64/x86_64 Linux
+    // `_IOC(_IOC_READ=2, 'E'=0x45, nr, size)` on aarch64/x86_64 Linux
+    const EVIOCGID: std::os::raw::c_ulong = (2 << 30) | (8 << 16) | (0x45 << 8) | 0x02;
+    const EVIOCGNAME_64: std::os::raw::c_ulong = (2 << 30) | (64 << 16) | (0x45 << 8) | 0x06;
     const EVIOCGSW_8: std::os::raw::c_ulong = (2 << 30) | (8 << 16) | (0x45 << 8) | 0x1b;
+    const EVIOCGBIT_EV_4: std::os::raw::c_ulong = (2 << 30) | (4 << 16) | (0x45 << 8) | 0x20;
+    const EVIOCGBIT_KEY_96: std::os::raw::c_ulong = (2 << 30) | (96 << 16) | (0x45 << 8) | 0x21;
+    const EVIOCGBIT_SW_8: std::os::raw::c_ulong = (2 << 30) | (8 << 16) | (0x45 << 8) | 0x25;
+
+    #[repr(C)]
+    struct InputId {
+        bustype: u16,
+        vendor: u16,
+        product: u16,
+        version: u16,
+    }
 
     #[repr(C)]
     struct InputEvent {
@@ -514,11 +604,23 @@ mod linux_hw_watch {
         fn inotify_add_watch(fd: c_int, pathname: *const c_char, mask: u32) -> c_int;
     }
 
+    fn contains_ascii_ci(haystack: &[u8], needle_lower: &[u8]) -> bool {
+        if needle_lower.is_empty() || haystack.len() < needle_lower.len() {
+            return false;
+        }
+        haystack.windows(needle_lower.len()).any(|w| {
+            w.iter()
+                .zip(needle_lower.iter())
+                .all(|(&a, &b)| a.to_ascii_lowercase() == b)
+        })
+    }
+
     pub struct LinuxForegroundWatcher {
         ev_fds: Vec<(u32, c_int)>,
-        last_rescan_ms: u64,
         pub jack_plugged: bool,
         inotify_fd: c_int,
+        settings_wd: c_int,
+        dev_input_wd: c_int,
         playpause_taps: u8,
         last_playpause_ms: u64,
     }
@@ -527,42 +629,49 @@ mod linux_hw_watch {
         pub fn new() -> Self {
             let mut w = Self {
                 ev_fds: Vec::new(),
-                last_rescan_ms: 0,
                 jack_plugged: false,
                 inotify_fd: -1,
+                settings_wd: -1,
+                dev_input_wd: -1,
                 playpause_taps: 0,
                 last_playpause_ms: 0,
             };
             w.setup_inotify();
-            w.rescan_evdev(1);
+            w.rescan_evdev();
             w
         }
 
         fn setup_inotify(&mut self) {
-            let Some(ud) = std::env::var("USERDATA_PATH")
-                .ok()
-                .filter(|s| !s.trim().is_empty())
-            else {
-                return;
-            };
-            let Ok(c_dir) = CString::new(ud) else {
-                return;
-            };
             unsafe {
                 let ifd = inotify_init1(O_NONBLOCK | O_CLOEXEC);
-                if ifd >= 0 {
-                    let _ = inotify_add_watch(
-                        ifd,
-                        c_dir.as_ptr(),
-                        IN_CLOSE_WRITE | IN_MODIFY | IN_MOVED_TO,
-                    );
-                    self.inotify_fd = ifd;
+                if ifd < 0 {
+                    return;
+                }
+                self.inotify_fd = ifd;
+                self.dev_input_wd = inotify_add_watch(
+                    ifd,
+                    b"/dev/input\0".as_ptr() as *const c_char,
+                    IN_CREATE,
+                );
+                if let Some(ud) = std::env::var("USERDATA_PATH")
+                    .ok()
+                    .filter(|s| !s.trim().is_empty())
+                {
+                    if let Ok(c_dir) = CString::new(ud) {
+                        self.settings_wd = inotify_add_watch(
+                            ifd,
+                            c_dir.as_ptr(),
+                            IN_CLOSE_WRITE | IN_MODIFY | IN_MOVED_TO,
+                        );
+                    }
                 }
             }
         }
 
-        pub fn rescan_evdev(&mut self, now_ms: u64) {
-            self.last_rescan_ms = now_ms;
+        /// Mirrors pre-PR-1.4 `button-sdl.c` `add_node()`: ONLY keeps `/dev/input/event*` fds
+        /// that expose `SW_HEADPHONE_INSERT` or USB-C headset media keys — NEVER keeping
+        /// `axp20x-pek`/`axp2202-pek` (PMIC power key) or the gamepad open!
+        pub fn rescan_evdev(&mut self) {
             for idx in 0..16u32 {
                 if self.ev_fds.iter().any(|&(i, _)| i == idx) {
                     continue;
@@ -574,28 +683,79 @@ mod linux_hw_watch {
                         O_RDONLY | O_NONBLOCK | O_CLOEXEC,
                     )
                 };
-                if fd >= 0 {
-                    // Probe initial 3.5mm jack state via `EVIOCGSW`
-                    let mut sw_bits = [0u8; 8];
-                    let rc = unsafe { ioctl(fd, EVIOCGSW_8, sw_bits.as_mut_ptr()) };
-                    if rc >= 0 && (sw_bits[0] & (1 << SW_HEADPHONE_INSERT)) != 0 {
-                        self.jack_plugged = true;
-                        c_audio_set_hp35_jack(true);
+                if fd < 0 {
+                    continue;
+                }
+
+                let mut keep = false;
+                unsafe {
+                    let mut name_buf = [0u8; 64];
+                    let nrc = ioctl(fd, EVIOCGNAME_64, name_buf.as_mut_ptr());
+                    let is_pmic_power = if nrc > 0 {
+                        let nul = name_buf
+                            .iter()
+                            .position(|&b| b == 0)
+                            .unwrap_or(name_buf.len());
+                        let nm = &name_buf[..nul];
+                        contains_ascii_ci(nm, b"axp")
+                            || contains_ascii_ci(nm, b"pek")
+                            || contains_ascii_ci(nm, b"power")
+                    } else {
+                        false
+                    };
+
+                    if !is_pmic_power {
+                        let mut sw_cap = [0u8; 8];
+                        let has_hp_sw = ioctl(fd, EVIOCGBIT_SW_8, sw_cap.as_mut_ptr()) >= 0
+                            && (sw_cap[0] & (1u8 << SW_HEADPHONE_INSERT)) != 0;
+                        if has_hp_sw {
+                            keep = true;
+                            let mut sw_bits = [0u8; 8];
+                            if ioctl(fd, EVIOCGSW_8, sw_bits.as_mut_ptr()) >= 0 {
+                                let ins = (sw_bits[0] & (1u8 << SW_HEADPHONE_INSERT)) != 0;
+                                self.jack_plugged = ins;
+                                c_audio_set_hp35_jack(ins);
+                            }
+                        }
+
+                        let mut id = InputId {
+                            bustype: 0,
+                            vendor: 0,
+                            product: 0,
+                            version: 0,
+                        };
+                        let mut ev_cap = [0u8; 4];
+                        let mut key_cap = [0u8; 96];
+                        if !keep
+                            && ioctl(fd, EVIOCGID, &mut id as *mut InputId) == 0
+                            && id.bustype == BUS_USB
+                            && ioctl(fd, EVIOCGBIT_EV_4, ev_cap.as_mut_ptr()) >= 0
+                            && (ev_cap[0] & (1u8 << EV_ABS)) == 0
+                            && ioctl(fd, EVIOCGBIT_KEY_96, key_cap.as_mut_ptr()) >= 0
+                        {
+                            let pp_byte = (KEY_PLAYPAUSE as usize) / 8;
+                            let pp_bit = (KEY_PLAYPAUSE as usize) % 8;
+                            if (key_cap[pp_byte] & (1u8 << pp_bit)) != 0 {
+                                keep = true;
+                            }
+                        }
                     }
-                    self.ev_fds.push((idx, fd));
+
+                    if keep {
+                        self.ev_fds.push((idx, fd));
+                    } else {
+                        let _ = close(fd);
+                    }
                 }
             }
         }
 
         pub fn poll(&mut self, now_ms: u64, out: &mut PolledInputBatch) {
-            if now_ms.saturating_sub(self.last_rescan_ms) >= 3_000 {
-                self.rescan_evdev(now_ms);
-            }
-
-            // 1. Poll `msettings.bin` changes via `inotify`
+            // 1. Poll `msettings.bin` changes & `/dev/input` hotplug via `inotify` (zero 3s open loops!)
             if self.inotify_fd >= 0 {
                 let mut buf = [0u8; 512];
                 let mut changed = false;
+                let mut need_input_rescan = false;
                 loop {
                     let nr = unsafe {
                         read(
@@ -623,8 +783,11 @@ mod linux_hw_watch {
                                 .iter()
                                 .position(|&b| b == 0)
                                 .unwrap_or(raw_name.len());
-                            if &raw_name[..nul] == b"msettings.bin" {
+                            let name = &raw_name[..nul];
+                            if hdr.wd == self.settings_wd && name == b"msettings.bin" {
                                 changed = true;
+                            } else if hdr.wd == self.dev_input_wd && name.starts_with(b"event") {
+                                need_input_rescan = true;
                             }
                         }
                         off = name_end;
@@ -632,6 +795,9 @@ mod linux_hw_watch {
                 }
                 if changed {
                     c_audio_notify_nextui_settings_changed();
+                }
+                if need_input_rescan {
+                    self.rescan_evdev();
                 }
             }
 
@@ -726,6 +892,8 @@ pub struct SdlDisplayContext {
     gl_ctx: *mut c_void,
     #[cfg(all(not(test), any(target_os = "linux", target_os = "android")))]
     raw_blitter: Option<raw_sdl::RawFbBlitter>,
+    #[cfg(all(not(test), any(target_os = "linux", target_os = "android")))]
+    joy_handles: Vec<(bool, *mut c_void)>,
 
     pub ui: Option<UiEngine>,
     pub viz: Option<VizEngine>,
@@ -734,6 +902,11 @@ pub struct SdlDisplayContext {
         allow(dead_code)
     )]
     cjk_font_path: PathBuf,
+    #[cfg_attr(
+        any(test, not(any(target_os = "linux", target_os = "android"))),
+        allow(dead_code)
+    )]
+    zoom_scale: f32,
 
     pub drawable_w: u32,
     pub drawable_h: u32,
@@ -767,6 +940,10 @@ pub struct SdlDisplayContext {
 
 impl SdlDisplayContext {
     pub fn new_uninitialized(cjk_font_path: PathBuf) -> Self {
+        Self::new_uninitialized_with_zoom(cjk_font_path, 1.0)
+    }
+
+    pub fn new_uninitialized_with_zoom(cjk_font_path: PathBuf, zoom_scale: f32) -> Self {
         Self {
             #[cfg(all(not(test), any(target_os = "linux", target_os = "android")))]
             window: core::ptr::null_mut(),
@@ -774,9 +951,16 @@ impl SdlDisplayContext {
             gl_ctx: core::ptr::null_mut(),
             #[cfg(all(not(test), any(target_os = "linux", target_os = "android")))]
             raw_blitter: None,
+            #[cfg(all(not(test), any(target_os = "linux", target_os = "android")))]
+            joy_handles: Vec::new(),
             ui: None,
             viz: None,
             cjk_font_path,
+            zoom_scale: if zoom_scale.is_finite() && zoom_scale > 0.1 {
+                zoom_scale
+            } else {
+                1.0
+            },
             drawable_w: LOGICAL_W,
             drawable_h: LOGICAL_H,
             app_in_background: false,
@@ -820,6 +1004,20 @@ impl SdlDisplayContext {
         }
     }
 
+    #[cfg(all(not(test), any(target_os = "linux", target_os = "android")))]
+    unsafe fn configure_window_sdl_gl_attrs(gles_major: c_int, gles_minor: c_int) {
+        use raw_sdl::*;
+        // Match proven `window-sdl.c` 1:1 — do NOT force `RED/GREEN/BLUE=8` or `DEPTH=0`
+        // so EGL `AtLeast` config selection works identically across 16bpp & 32bpp fbdev!
+        SDL_GL_ResetAttributes();
+        let _ = SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, gles_major);
+        let _ = SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, gles_minor);
+        let _ = SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK, SDL_GL_CONTEXT_PROFILE_ES);
+        let _ = SDL_GL_SetAttribute(SDL_GL_DOUBLEBUFFER, 1);
+        let _ = SDL_GL_SetAttribute(SDL_GL_ALPHA_SIZE, 8);
+        let _ = SDL_GL_SetAttribute(SDL_GL_STENCIL_SIZE, 8);
+    }
+
     pub fn open_window_and_gl(&mut self, now_ms: u64) -> Result<(), String> {
         if self.ui.is_some() {
             return Ok(());
@@ -829,54 +1027,85 @@ impl SdlDisplayContext {
         unsafe {
             use raw_sdl::*;
 
-            let sub_flags = SDL_INIT_VIDEO | SDL_INIT_JOYSTICK | SDL_INIT_GAMECONTROLLER;
-            if SDL_InitSubSystem(sub_flags) != 0 {
+            let _ = SDL_SetHint(
+                b"SDL_ACCELEROMETER_AS_JOYSTICK\0".as_ptr() as *const c_char,
+                b"0\0".as_ptr() as *const c_char,
+            );
+
+            // 1. Initialize `SDL_INIT_VIDEO` independently (matching `system-sdl.c` + `window-sdl.c`)
+            if SDL_InitSubSystem(SDL_INIT_VIDEO) != 0 {
                 let err = CStr::from_ptr(SDL_GetError()).to_string_lossy();
-                return Err(format!("SDL_InitSubSystem failed: {err}"));
+                let msg = format!("SDL_InitSubSystem(VIDEO) failed: {err}");
+                crate::daemon::boot_log(&format!("[ERR] {msg}"));
+                return Err(msg);
             }
+            crate::daemon::boot_log("[02] sdl_video_init");
+
             let _ = SDL_SetHint(
                 b"SDL_JOYSTICK_ALLOW_BACKGROUND_EVENTS\0".as_ptr() as *const c_char,
                 b"1\0".as_ptr() as *const c_char,
             );
 
-            let _ = SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK, SDL_GL_CONTEXT_PROFILE_ES);
-            let _ = SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, 3);
-            let _ = SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, 0);
-            let _ = SDL_GL_SetAttribute(SDL_GL_RED_SIZE, 8);
-            let _ = SDL_GL_SetAttribute(SDL_GL_GREEN_SIZE, 8);
-            let _ = SDL_GL_SetAttribute(SDL_GL_BLUE_SIZE, 8);
-            let _ = SDL_GL_SetAttribute(SDL_GL_ALPHA_SIZE, 8);
-            let _ = SDL_GL_SetAttribute(SDL_GL_DEPTH_SIZE, 0);
-            let _ = SDL_GL_SetAttribute(SDL_GL_STENCIL_SIZE, 8);
-            let _ = SDL_GL_SetAttribute(SDL_GL_DOUBLEBUFFER, 1);
-
-            let mut win_flags = SDL_WINDOW_OPENGL | SDL_WINDOW_SHOWN;
+            let win_w = ((LOGICAL_W as f32 * self.zoom_scale).round() as c_int).max(1);
+            let win_h = ((LOGICAL_H as f32 * self.zoom_scale).round() as c_int).max(1);
+            let mut win_flags = SDL_WINDOW_ALLOW_HIGHDPI | SDL_WINDOW_OPENGL | SDL_WINDOW_SHOWN;
             if cfg!(target_os = "android") {
                 win_flags |= SDL_WINDOW_FULLSCREEN_DESKTOP | SDL_WINDOW_RESIZABLE;
             }
 
-            let win = SDL_CreateWindow(
+            // 2. Create SDL2 Window + GLES 3.0 context (with GLES 2.0 fallback if driver rejects 3.0)
+            Self::configure_window_sdl_gl_attrs(3, 0);
+            let mut win = SDL_CreateWindow(
                 b"UIPod\0".as_ptr() as *const c_char,
                 SDL_WINDOWPOS_CENTERED,
                 SDL_WINDOWPOS_CENTERED,
-                LOGICAL_W as c_int,
-                LOGICAL_H as c_int,
+                win_w,
+                win_h,
                 win_flags,
             );
-            if win.is_null() {
-                let err = CStr::from_ptr(SDL_GetError()).to_string_lossy();
-                return Err(format!("SDL_CreateWindow failed: {err}"));
+            let mut ctx = if !win.is_null() {
+                SDL_GL_CreateContext(win)
+            } else {
+                core::ptr::null_mut()
+            };
+
+            if ctx.is_null() {
+                if !win.is_null() {
+                    SDL_DestroyWindow(win);
+                }
+                crate::daemon::boot_log("[WARN] GLES 3.0 context unavailable; retrying GLES 2.0");
+                Self::configure_window_sdl_gl_attrs(2, 0);
+                win = SDL_CreateWindow(
+                    b"UIPod\0".as_ptr() as *const c_char,
+                    SDL_WINDOWPOS_CENTERED,
+                    SDL_WINDOWPOS_CENTERED,
+                    win_w,
+                    win_h,
+                    win_flags,
+                );
+                if win.is_null() {
+                    let err = CStr::from_ptr(SDL_GetError()).to_string_lossy();
+                    SDL_QuitSubSystem(SDL_INIT_VIDEO);
+                    let msg = format!("SDL_CreateWindow failed: {err}");
+                    crate::daemon::boot_log(&format!("[ERR] {msg}"));
+                    return Err(msg);
+                }
+                ctx = SDL_GL_CreateContext(win);
+                if ctx.is_null() {
+                    let err = CStr::from_ptr(SDL_GetError()).to_string_lossy();
+                    SDL_DestroyWindow(win);
+                    SDL_QuitSubSystem(SDL_INIT_VIDEO);
+                    let msg = format!("SDL_GL_CreateContext failed: {err}");
+                    crate::daemon::boot_log(&format!("[ERR] {msg}"));
+                    return Err(msg);
+                }
             }
 
-            let ctx = SDL_GL_CreateContext(win);
-            if ctx.is_null() {
-                let err = CStr::from_ptr(SDL_GetError()).to_string_lossy();
-                SDL_DestroyWindow(win);
-                return Err(format!("SDL_GL_CreateContext failed: {err}"));
-            }
             let _ = SDL_GL_MakeCurrent(win, ctx);
             let _ = SDL_GL_SetSwapInterval(1);
             let _ = SDL_ShowCursor(0);
+            clear_gl_screen_rgb(uipod_ui::DEFAULT_BG_RGB);
+            crate::daemon::boot_log("[03] gl_context_ok");
 
             let mut dw: c_int = LOGICAL_W as c_int;
             let mut dh: c_int = LOGICAL_H as c_int;
@@ -885,12 +1114,35 @@ impl SdlDisplayContext {
             self.drawable_h = dh.max(240) as u32;
             set_drawable_size_atomic(self.drawable_w as i32, self.drawable_h as i32);
 
+            // 3. Open joysticks non-fatally (matching `button-sdl.c`: `JOYSTICK` on Linux, `GAMECONTROLLER` on Android)
             self.open_all_joysticks();
 
             let cjk_opt = self.cjk_font_path.exists().then_some(self.cjk_font_path.as_path());
-            let ui_engine = UiEngine::new(|s| SDL_GL_GetProcAddress(s.as_ptr()), cjk_opt)?;
-            let viz_engine = VizEngine::new(|s| SDL_GL_GetProcAddress(s.as_ptr()))?;
+            let ui_engine = match UiEngine::new(|s| SDL_GL_GetProcAddress(s.as_ptr()), cjk_opt) {
+                Ok(u) => u,
+                Err(err) => {
+                    self.close_all_joysticks();
+                    SDL_GL_DeleteContext(ctx);
+                    SDL_DestroyWindow(win);
+                    SDL_QuitSubSystem(SDL_INIT_VIDEO);
+                    crate::daemon::boot_log(&format!("[ERR] UiEngine::new failed: {err}"));
+                    return Err(err);
+                }
+            };
+            let viz_engine = match VizEngine::new(|s| SDL_GL_GetProcAddress(s.as_ptr())) {
+                Ok(v) => v,
+                Err(err) => {
+                    drop(ui_engine);
+                    self.close_all_joysticks();
+                    SDL_GL_DeleteContext(ctx);
+                    SDL_DestroyWindow(win);
+                    SDL_QuitSubSystem(SDL_INIT_VIDEO);
+                    crate::daemon::boot_log(&format!("[ERR] VizEngine::new failed: {err}"));
+                    return Err(err);
+                }
+            };
             let blitter = RawFbBlitter::new();
+            crate::daemon::boot_log("[04] ui_engine_ok");
 
             self.window = win;
             self.gl_ctx = ctx;
@@ -907,21 +1159,63 @@ impl SdlDisplayContext {
         self.screen_blanked = false;
         self.last_activity_ms = now_ms;
         self.reset_held_inputs();
-        c_hw_backlight_on();
+        if c_hw_is_panel_dark() {
+            c_hw_backlight_on();
+        }
         Ok(())
     }
 
     #[cfg(all(not(test), any(target_os = "linux", target_os = "android")))]
-    unsafe fn open_all_joysticks(&self) {
+    unsafe fn open_all_joysticks(&mut self) {
         use raw_sdl::*;
+        self.close_all_joysticks();
+        let joy_flags = if cfg!(target_os = "android") {
+            SDL_INIT_JOYSTICK | SDL_INIT_GAMECONTROLLER
+        } else {
+            SDL_INIT_JOYSTICK
+        };
+        if SDL_InitSubSystem(joy_flags) != 0 {
+            return;
+        }
+        let _ = SDL_JoystickEventState(1);
+        if cfg!(target_os = "android") {
+            let _ = SDL_GameControllerEventState(1);
+        }
         let n = SDL_NumJoysticks();
         for i in 0..n {
             if cfg!(target_os = "android") && SDL_IsGameController(i) != 0 {
-                let _ = SDL_GameControllerOpen(i);
+                let h = SDL_GameControllerOpen(i);
+                if !h.is_null() {
+                    self.joy_handles.push((true, h));
+                }
             } else {
-                let _ = SDL_JoystickOpen(i);
+                let h = SDL_JoystickOpen(i);
+                if !h.is_null() {
+                    self.joy_handles.push((false, h));
+                }
             }
         }
+    }
+
+    #[cfg(all(not(test), any(target_os = "linux", target_os = "android")))]
+    unsafe fn close_all_joysticks(&mut self) {
+        use raw_sdl::*;
+        for (is_gc, h) in self.joy_handles.drain(..) {
+            if h.is_null() {
+                continue;
+            }
+            if is_gc {
+                SDL_GameControllerClose(h);
+            } else if SDL_JoystickGetAttached(h) != 0 {
+                SDL_JoystickClose(h);
+            }
+        }
+        let joy_flags = if cfg!(target_os = "android") {
+            SDL_INIT_JOYSTICK | SDL_INIT_GAMECONTROLLER
+        } else {
+            SDL_INIT_JOYSTICK
+        };
+        SDL_QuitSubSystem(joy_flags);
     }
 
     pub fn reset_held_inputs(&mut self) {
@@ -938,6 +1232,28 @@ impl SdlDisplayContext {
         set_analog_sticks_atomic(0, 0, 0, 0);
     }
 
+    /// Drains any pending SDL/evdev events, latches currently held physical buttons into
+    /// `suppressed_until_release` so held `A`/`B`/`START`/`MENU` cannot fire inside or after
+    /// modal plugin execution, and arms a `guard_ms` input debounce window.
+    pub fn drain_and_suppress_held_inputs(&mut self, now_ms: u64, guard_ms: u64) {
+        let _ = self.poll_input(now_ms, false);
+        let raw_now = self.kbd_mask
+            | self.joy_btn_mask
+            | self.hat_mask
+            | self.axis_dpad_mask
+            | self.trigger_mask;
+        self.suppressed_until_release = raw_now;
+        self.combined_held = 0;
+        self.vol_held_dir = 0;
+        self.minimize_chord_latched = false;
+        self.reattach_guard_until_ms = now_ms.saturating_add(guard_ms);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_test_joy_mask(&mut self, mask: u32) {
+        self.joy_btn_mask = mask;
+    }
+
     /// Tears down the SDL2 Window, GLES3 context, `UiEngine`, `VizEngine`, and foreground `evdev`
     /// handles when minimizing UIPod into headless background playback on TrimUI Brick.
     pub fn destroy_for_headless(&mut self) {
@@ -952,6 +1268,10 @@ impl SdlDisplayContext {
         #[cfg(all(not(test), any(target_os = "linux", target_os = "android")))]
         unsafe {
             self.raw_blitter = None;
+            self.close_all_joysticks();
+            if !self.window.is_null() && !self.gl_ctx.is_null() {
+                let _ = raw_sdl::SDL_GL_MakeCurrent(self.window, core::ptr::null_mut());
+            }
             if !self.gl_ctx.is_null() {
                 raw_sdl::SDL_GL_DeleteContext(self.gl_ctx);
                 self.gl_ctx = core::ptr::null_mut();
@@ -960,11 +1280,7 @@ impl SdlDisplayContext {
                 raw_sdl::SDL_DestroyWindow(self.window);
                 self.window = core::ptr::null_mut();
             }
-            raw_sdl::SDL_QuitSubSystem(
-                raw_sdl::SDL_INIT_VIDEO
-                    | raw_sdl::SDL_INIT_JOYSTICK
-                    | raw_sdl::SDL_INIT_GAMECONTROLLER,
-            );
+            raw_sdl::SDL_QuitSubSystem(raw_sdl::SDL_INIT_VIDEO);
         }
 
         self.reset_held_inputs();
@@ -1132,9 +1448,15 @@ impl SdlDisplayContext {
                     SDL_JOYDEVICEADDED | SDL_CONTROLLERDEVICEADDED => {
                         let idx = ev.joy_which();
                         if cfg!(target_os = "android") && SDL_IsGameController(idx) != 0 {
-                            let _ = SDL_GameControllerOpen(idx);
-                        } else {
-                            let _ = SDL_JoystickOpen(idx);
+                            let h = SDL_GameControllerOpen(idx);
+                            if !h.is_null() {
+                                self.joy_handles.push((true, h));
+                            }
+                        } else if idx >= self.joy_handles.len() as i32 {
+                            let h = SDL_JoystickOpen(idx);
+                            if !h.is_null() {
+                                self.joy_handles.push((false, h));
+                            }
                         }
                     }
                     SDL_KEYDOWN => {
@@ -1325,7 +1647,7 @@ impl SdlDisplayContext {
         self.axis_dpad_mask = if suppress_analog_dpad {
             0
         } else {
-            compute_stick_dpad_mask(&self.analog_axes)
+            compute_stick_dpad_mask(&self.analog_axes, self.axis_dpad_mask)
         };
 
         let raw_now =
@@ -1358,6 +1680,7 @@ impl SdlDisplayContext {
         }
 
         let effective_now = if now_ms < self.reattach_guard_until_ms {
+            self.suppressed_until_release |= raw_now;
             0
         } else {
             raw_now & !self.suppressed_until_release
@@ -1374,13 +1697,14 @@ impl SdlDisplayContext {
             return batch;
         }
 
-        if newly_pressed != 0 || newly_released != 0 {
+        if effective_now != 0 || newly_pressed != 0 || newly_released != 0 {
             self.last_activity_ms = now_ms;
         }
 
         self.combined_held = effective_now;
         batch.pressed_mask = newly_pressed;
         batch.released_mask = newly_released;
+        batch.held_mask = effective_now;
         batch
     }
 }
@@ -1391,17 +1715,37 @@ impl Drop for SdlDisplayContext {
     }
 }
 
-fn compute_stick_dpad_mask(axes: &[i32; 4]) -> u32 {
+fn compute_stick_dpad_mask(axes: &[i32; 4], prev: u32) -> u32 {
     let mut m = 0u32;
+    let left_thresh = if (prev & btn::LEFT) != 0 {
+        -STICK_RELEASE_DEADZONE
+    } else {
+        -STICK_PRESS_DEADZONE
+    };
+    let right_thresh = if (prev & btn::RIGHT) != 0 {
+        STICK_RELEASE_DEADZONE
+    } else {
+        STICK_PRESS_DEADZONE
+    };
+    let up_thresh = if (prev & btn::UP) != 0 {
+        -STICK_RELEASE_DEADZONE
+    } else {
+        -STICK_PRESS_DEADZONE
+    };
+    let down_thresh = if (prev & btn::DOWN) != 0 {
+        STICK_RELEASE_DEADZONE
+    } else {
+        STICK_PRESS_DEADZONE
+    };
     for &(ax, ay) in &[(axes[0], axes[1]), (axes[2], axes[3])] {
-        if ax < -STICK_DEADZONE {
+        if ax < left_thresh {
             m |= btn::LEFT;
-        } else if ax > STICK_DEADZONE {
+        } else if ax > right_thresh {
             m |= btn::RIGHT;
         }
-        if ay < -STICK_DEADZONE {
+        if ay < up_thresh {
             m |= btn::UP;
-        } else if ay > STICK_DEADZONE {
+        } else if ay > down_thresh {
             m |= btn::DOWN;
         }
     }

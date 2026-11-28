@@ -821,6 +821,14 @@ static void pcmbuf_manual_skip_splice(bool dj_quick_cut_armed)
     s_last_req_write_ptr = NULL;
     crossfade_cancel();
 
+    /* Clear all stale `pos_key` markers across the ring so recycled post-seek / post-skip
+       chunks never skip `stamp_chunk` / `commit_chunks` or emit pre-seek `elapsed` values! */
+    if (pcmbuf_descriptors)
+    {
+        for (unsigned int i = 0; i < pcmbuf_desc_count; i++)
+            pcmbuf_descriptors[i].pos_key = 0;
+    }
+
     size_t ridx = __atomic_load_n(&chunk_ridx, __ATOMIC_ACQUIRE);
     size_t widx = __atomic_load_n(&chunk_widx, __ATOMIC_ACQUIRE);
     if (ridx != widx)

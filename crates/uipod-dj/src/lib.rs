@@ -711,4 +711,233 @@ mod tests {
             snap.audible_remaining_ms
         );
     }
+
+    #[test]
+    fn test_4bar_master_tempo_crossfade_timeline_3s_pcmbuf_delay_zero_reset_and_atomic_midpoint() {
+        let sr = 44_100u32;
+        // Track 1: 180_000 ms (120 BPM = 2_000 ms/bar, 16s = 8-bar tail captured from 164_000 ms).
+        // Track 2: 200_000 ms (124 BPM, 14s intro buffered).
+        // Downstream pcmbuf delay: 3_000 ms (`132_300` stereo frames).
+        let tail_a_sec = 16.0f32;
+        let intro_b_sec = 14.0f32;
+        let f_a = synth_beat_signal(sr, tail_a_sec, 120.0, 330.0);
+        let f_b = synth_beat_signal(sr, intro_b_sec, 124.0, 440.0);
+        let s16_a: Vec<i16> = f_a.iter().map(|&x| (x * 22_000.0) as i16).collect();
+        let s16_b: Vec<i16> = f_b.iter().map(|&x| (x * 22_000.0) as i16).collect();
+
+        let mut mixer = DualDeckMixer::new(sr);
+        mixer.set_config(DjConfig {
+            mode: CrossfadeMode::DjMasterTempo,
+            length: TransitionLength::Short4Bars, // 4 bars @ 120 BPM = 8_000 ms
+            max_stretch: MaxTempoStretch::Pct10,
+            keep_album_gapless: true,
+            quick_cut_on_next: true,
+        });
+
+        let downstream_delay_frames = (sr as usize) * 3; // 3_000 ms pcmbuf delay
+        mixer.begin_deck_a_capture(sr, "Club Mix A", 1, false, false);
+        mixer.set_track_timing(164_000, 180_000, 0);
+        mixer.set_deck_intel_hints(Some((120.0, 0.95, Some(0))), Some((124.0, 0.95, Some(0))));
+        mixer.push_deck_a_frames(&s16_a);
+
+        // Reproduce exact `uipod_dj_on_auto_track_change` sequence when Deck B begins decoding:
+        // calling `set_track_timing(0, 0, 200_000)` MUST NEVER wipe Deck A's anchor to 0:00!
+        mixer.set_track_timing(0, 0, 200_000);
+        mixer.finish_deck_a_and_begin_deck_b("Club Mix B", 1, false);
+
+        let snap_at_b_open = mixer.playhead_at_delay_frames(downstream_delay_frames);
+        assert!(
+            !snap_at_b_open.is_deck_b_foreground,
+            "Track 1 must still own foreground when Deck B starts decoding"
+        );
+        assert!(
+            (160_500..=176_000).contains(&snap_at_b_open.audible_elapsed_ms),
+            "elapsed_ms dropped to {} ms when Deck B started decoding (expected ~161_000..176_000 ms)",
+            snap_at_b_open.audible_elapsed_ms
+        );
+
+        assert!(mixer.push_deck_b_frames(&s16_b, false));
+
+        // Drain 100% of `PreMixDeckA` + `Mixing` + `DrainingDeckB` into a simulated pcmbuf + Track 2 passthrough
+        let mut out_chunk = [0i16; 1024 * 2];
+        let mut dj_emitted_total = 0usize;
+        while mixer.phase() != MixerPhase::Idle {
+            let (n, _mid, _el) = mixer.render_s16_timed(&mut out_chunk);
+            assert!(n > 0);
+            dj_emitted_total += n;
+        }
+        // Even after `DualDeckMixer` finishes draining to `Idle`, `has_playhead_history()` MUST remain true
+        // so the 3_000 ms downstream `pcmbuf` still plays out with exact speaker-synced metadata & elapsed!
+        assert_eq!(mixer.phase(), MixerPhase::Idle);
+        assert!(mixer.has_playhead_history());
+
+        // Step speaker frame-by-frame (20 ms = 882 frames per UI poll) from 3.0s pre-capture through
+        // `PreMixDeckA`, `Mixing` midpoint, `DrainingDeckB`, and into Track 2 passthrough (`12_000 ms+`).
+        let pre_capture_frames = downstream_delay_frames;
+        let post_mix_passthrough_frames = (sr as usize) * 8;
+        let total_timeline_frames =
+            pre_capture_frames + dj_emitted_total + post_mix_passthrough_frames;
+        let ui_step_frames = (sr as usize) / 50; // 20 ms
+
+        let mut prev_track1_el = 0u32;
+        let mut prev_track2_el = 0u32;
+        let mut saw_pre_midpoint_mix = false;
+        let mut midpoint_switched = false;
+        let mut track2_final_el = 0u32;
+
+        let mut speaker_pos = 0usize;
+        while speaker_pos <= total_timeline_frames {
+            let dj_end_pos = pre_capture_frames + dj_emitted_total;
+            let (title, length_ms, elapsed_ms, tel_active) = if speaker_pos < dj_end_pos {
+                let ds = dj_end_pos - speaker_pos;
+                let snap = mixer.playhead_at_delay_frames(ds);
+                if snap.is_deck_b_foreground {
+                    ("Track 2", 200_000u32, snap.deck_b_elapsed_ms, snap.telemetry.active != 0)
+                } else {
+                    ("Track 1", 180_000u32, snap.deck_a_elapsed_ms, snap.telemetry.active != 0)
+                }
+            } else {
+                // Past `s_dj_last_pcmbuf_frame`: pure Track 2 passthrough continues seamlessly
+                let end_snap = mixer.playhead_at_delay_frames(0);
+                let extra_ms = (((speaker_pos - dj_end_pos) as u64) * 1000 / (sr as u64)) as u32;
+                ("Track 2", 200_000u32, end_snap.deck_b_elapsed_ms + extra_ms, false)
+            };
+
+            if !midpoint_switched {
+                if title == "Track 1" {
+                    assert_eq!(length_ms, 180_000);
+                    assert!(
+                        elapsed_ms >= 160_500,
+                        "Track 1 elapsed_ms must never reset to 0:00 (got {elapsed_ms} ms)"
+                    );
+                    assert!(
+                        elapsed_ms + 5 >= prev_track1_el,
+                        "Track 1 elapsed_ms regressed ({prev_track1_el} -> {elapsed_ms} ms)"
+                    );
+                    if tel_active {
+                        saw_pre_midpoint_mix = true;
+                        assert!(
+                            elapsed_ms >= 170_000,
+                            "Pre-midpoint mix on Track 1 must stay in outgoing tail, got {elapsed_ms} ms"
+                        );
+                    }
+                    prev_track1_el = elapsed_ms;
+                } else {
+                    assert!(
+                        prev_track1_el >= 172_000,
+                        "Track 1 pre-midpoint elapsed must reach >= 172_000 ms before handoff, got {prev_track1_el} ms"
+                    );
+                    midpoint_switched = true;
+                    assert_eq!(title, "Track 2");
+                    assert_eq!(length_ms, 200_000);
+                    // At midpoint (`p = 0.50`) of an 8_000 ms (4-bar) transition, Track 2 elapsed is ~4_000 ms!
+                    assert!(
+                        (3_500..=4_600).contains(&elapsed_ms),
+                        "Expected Track 2 midpoint handoff around ~4_000 ms, got {elapsed_ms} ms"
+                    );
+                    prev_track2_el = elapsed_ms;
+                }
+            } else {
+                assert_eq!(title, "Track 2", "Metadata must stay locked on Track 2 after midpoint");
+                assert_eq!(length_ms, 200_000);
+                assert!(
+                    elapsed_ms > 0,
+                    "Track 2 elapsed_ms must never reset to 0:00 after midpoint"
+                );
+                assert!(
+                    elapsed_ms + 25 >= prev_track2_el,
+                    "Track 2 elapsed_ms regressed ({prev_track2_el} -> {elapsed_ms} ms)"
+                );
+                prev_track2_el = elapsed_ms;
+                track2_final_el = elapsed_ms;
+            }
+
+            speaker_pos += ui_step_frames;
+        }
+
+        assert!(saw_pre_midpoint_mix, "Must observe active pre-midpoint crossfade on Track 1");
+        assert!(midpoint_switched, "Must atomically switch to Track 2 at speaker midpoint");
+        assert!(
+            track2_final_el >= 12_000,
+            "Track 2 must advance smoothly past 12_000 ms (got {track2_final_el} ms)"
+        );
+    }
+
+    #[test]
+    fn test_seek_under_active_crossfade_0_10_to_1_20_midtrack_and_near_eof_never_jumps_back() {
+        let sr = 44_100u32;
+        let one_sec_pcm = vec![3_500i16; (sr as usize) * 2];
+        let mut drain_buf = vec![0i16; 4096 * 2];
+
+        // Test both mid-track (`180_000 ms` = 3:00) AND within 20s of EOF (`95_000 ms` = 1:35)
+        for track_dur_ms in [180_000u32, 95_000u32] {
+            let mut mixer = DualDeckMixer::new(sr);
+            mixer.set_config(DjConfig {
+                mode: CrossfadeMode::DjMasterTempo,
+                length: TransitionLength::Short4Bars,
+                max_stretch: MaxTempoStretch::Pct10,
+                keep_album_gapless: true,
+                quick_cut_on_next: true,
+            });
+
+            // 1. Play from 10_000 ms (0:10) and feed 30s of audio into `DualDeckMixer`
+            mixer.begin_deck_a_capture(sr, "SeekSet", 1, false, false);
+            mixer.set_track_timing(10_000, track_dur_ms, 0);
+            for _ in 0..30 {
+                mixer.push_deck_a_frames(&one_sec_pcm);
+                while mixer.pop_spill_s16(&mut drain_buf).0 > 0 {}
+            }
+
+            // 2. Seek forward to 80_000 ms (1:20)!
+            mixer.on_seek(80_000, track_dur_ms);
+            mixer.begin_deck_a_capture(sr, "SeekSet", 1, false, false);
+            mixer.set_track_timing(80_000, track_dur_ms, 0);
+
+            // Immediately post-seek (even with hypothetical 3s unprimed downstream lookback),
+            // `audible_elapsed_ms` MUST start at 80_000 ms (± 50 ms), NEVER 50_000..60_000 ms!
+            for ds in [0usize, (sr as usize) * 3, (sr as usize) * 25] {
+                let snap0 = mixer.playhead_at_delay_frames(ds);
+                assert!(
+                    (79_950..=80_050).contains(&snap0.audible_elapsed_ms),
+                    "dur={track_dur_ms}ms ds={ds}: post-seek elapsed snapped to {} ms instead of 80_000 ms!",
+                    snap0.audible_elapsed_ms
+                );
+            }
+
+            // 3. Feed 3 seconds of post-seek audio (80_000 -> 81_000 -> 82_000 -> 83_000 ms)
+            //    and verify immediate spill emission + monotonic `80_000 -> 81_000 -> 82_000 ms` advancement!
+            for sec in 0..3u32 {
+                mixer.push_deck_a_frames(&one_sec_pcm);
+                let mut emitted_this_sec = 0usize;
+                loop {
+                    let (got, chunk_el) = mixer.pop_spill_s16(&mut drain_buf);
+                    if got == 0 {
+                        break;
+                    }
+                    if emitted_this_sec == 0 {
+                        let expected_chunk_start = 80_000 + sec * 1_000;
+                        assert!(
+                            (chunk_el as i64 - expected_chunk_start as i64).abs() <= 50,
+                            "dur={track_dur_ms}ms sec={sec}: chunk_el={chunk_el} != {expected_chunk_start}"
+                        );
+                    }
+                    emitted_this_sec += got;
+                }
+                assert_eq!(
+                    emitted_this_sec, sr as usize,
+                    "dur={track_dur_ms}ms sec={sec}: post-seek frames must emit immediately without 20-30s holdback"
+                );
+
+                // Speaker has heard `(sec + 1)` seconds since seek (`downstream_frames = 0`)
+                let snap = mixer.playhead_at_delay_frames(0);
+                let expected_el = 80_000 + (sec + 1) * 1_000;
+                assert!(
+                    (snap.audible_elapsed_ms as i64 - expected_el as i64).abs() <= 50,
+                    "dur={track_dur_ms}ms: expected {} ms, got {} ms",
+                    expected_el,
+                    snap.audible_elapsed_ms
+                );
+            }
+        }
+    }
 }

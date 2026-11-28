@@ -46,6 +46,19 @@ void power_off(void)
     sim_do_exit();
 }
 
+void sim_emergency_exit(int code)
+{
+#ifdef __unix__
+    const char *sock_env = getenv("UIPOD_SOCK_PATH");
+    const char *pid_env  = getenv("UIPOD_PID_PATH");
+    unlink((sock_env && sock_env[0]) ? sock_env : "/tmp/uipod.sock");
+    unlink((pid_env && pid_env[0]) ? pid_env : "/tmp/uipod.pid");
+    _exit(code);
+#else
+    exit(code);
+#endif
+}
+
 void sim_do_exit(void)
 {
     sim_kernel_shutdown();
@@ -106,6 +119,13 @@ void system_init(void)
     stackbegin = stackend = &dummy_stack_anchor;
 
 #ifdef __unix__
+    {
+        sigset_t usr1_mask;
+        sigemptyset(&usr1_mask);
+        sigaddset(&usr1_mask, SIGUSR1);
+        pthread_sigmask(SIG_BLOCK, &usr1_mask, NULL);
+    }
+
     struct sigaction sa;
     memset(&sa, 0, sizeof sa);
     sa.sa_sigaction = crash_handler;
@@ -119,11 +139,14 @@ void system_init(void)
     /* Keep audio playing when the handheld screen turns off or app backgrounds */
     SDL_SetHint(SDL_HINT_ANDROID_BLOCK_ON_PAUSE, "0");
     SDL_SetHint(SDL_HINT_ANDROID_BLOCK_ON_PAUSE_PAUSEAUDIO, "0");
-    SDL_SetHint("SDL_ACCELEROMETER_AS_JOYSTICK", "0");
 #endif
+    SDL_SetHint("SDL_ACCELEROMETER_AS_JOYSTICK", "0");
 
-    if (SDL_InitSubSystem(SDL_INIT_TIMER))
-        panicf("%s", SDL_GetError());
+    if (!(SDL_WasInit(SDL_INIT_TIMER) & SDL_INIT_TIMER))
+    {
+        if (SDL_InitSubSystem(SDL_INIT_TIMER))
+            panicf("%s", SDL_GetError());
+    }
 }
 
 void system_reboot(void)

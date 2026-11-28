@@ -13,7 +13,9 @@ use uipod_codecs::{
     get_nsf_endless_loop, reset_nsf_runtime_session, set_nsf_channel_mute_mask,
     set_nsf_endless_loop, set_nsf_tempo_ratio, NsfDecoder, RustAudioDecoder,
 };
-use uipod_core::{PlatformHost, UIPodApp, AUTOEQ_PRESETS};
+use uipod_core::{
+    bundled_autoeq_items, convert_parametric_eq_to_10band, PlatformHost, UIPodApp,
+};
 use uipod_dj::{
     build_in_memory_deck_track, CrossfadeMode, DjConfig, DjTelemetry, DualDeckMixer,
     MaxTempoStretch, MixerPhase, TransitionLength,
@@ -334,8 +336,8 @@ impl UIPodWasm {
         menu_click: bool,
     ) {
         self.app.settings.dsp.eq_enabled = eq_enabled;
-        if self.app.settings.dsp.autoeq_idx != autoeq_idx % AUTOEQ_PRESETS.len() {
-            self.app.apply_autoeq_preset(autoeq_idx);
+        if autoeq_idx == 0 && !self.app.settings.autoeq_profile.is_empty() {
+            self.app.reset_eq();
         }
         self.app.settings.dsp.tape_enabled = tape_enabled;
         self.app.settings.dsp.tape_wow = wow.min(100);
@@ -343,9 +345,47 @@ impl UIPodWasm {
         self.app.settings.dsp.tape_sat = sat.min(100);
         self.app.settings.dsp.tape_hf_rolloff = hf.min(100);
         self.app.settings.dsp.tape_stop_start = stop_start;
-        self.app.settings.dsp.speed_pct = speed_pct.clamp(50, 150);
+        let clamped_pct = speed_pct.clamp(6, 150);
+        self.app
+            .settings
+            .dsp
+            .set_speed_permille(clamped_pct.saturating_mul(10));
+        self.app.settings.speed_permille = self.app.settings.dsp.speed_permille;
         self.app.settings.dsp.menu_click = menu_click;
         self.app.state_dirty = true;
+    }
+
+    pub fn apply_autoeq_parametric_txt(&mut self, model_name: &str, txt: &str) -> bool {
+        let Ok((bands, preamp)) = convert_parametric_eq_to_10band(txt) else {
+            return false;
+        };
+        self.host
+            .autoeq_curves
+            .insert(model_name.to_string(), (bands, preamp));
+        let _ = self.host.save_eq_preset(model_name, &bands, preamp);
+        if self
+            .app
+            .settings
+            .autoeq_profile
+            .eq_ignore_ascii_case(model_name)
+        {
+            self.app.settings.eq_bands = bands;
+            for (dst, src) in self
+                .app
+                .settings
+                .dsp
+                .eq_bands_tenths_db
+                .iter_mut()
+                .zip(bands.iter())
+            {
+                *dst = src.gain_tenths_db;
+            }
+            self.app.settings.dsp.eq_preamp_tenths_db = preamp;
+            self.app.settings.dsp.eq_enabled = true;
+            self.host.apply_dsp(&self.app.settings);
+            self.app.state_dirty = true;
+        }
+        true
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1366,12 +1406,10 @@ pub fn get_viz_preset_shader(idx: usize) -> String {
 
 #[wasm_bindgen]
 pub fn get_autoeq_presets_json() -> String {
-    let mut out = String::from("[");
-    for (i, name) in AUTOEQ_PRESETS.iter().enumerate() {
-        if i > 0 {
-            out.push(',');
-        }
-        out.push_str(&format!(r#""{name}""#));
+    let mut out = String::from(r#"["Off""#);
+    for item in bundled_autoeq_items().iter().take(24) {
+        let esc = item.display_name.replace('\\', "\\\\").replace('"', "\\\"");
+        out.push_str(&format!(r#","{esc}""#));
     }
     out.push(']');
     out
@@ -1420,7 +1458,14 @@ mod wasm_tests {
         UIPodApp::toggle_nsf_channel_row(&mut host, cflags, 7);
         assert_eq!(get_nsf_channel_mute_mask(), 1 << 7);
         let summary = app.now_playing_context_items_summary(&mut host);
-        assert!(summary.iter().any(|(l, r)| l == "Channels" && r == "7/8 ON"));
+        assert!(summary.iter().any(|(l, r)| l == "APU Channels" && r == "7/8 ON"));
+        assert!(!app
+            .playlists_items_summary(&mut host)
+            .iter()
+            .any(|(l, _)| l.to_ascii_lowercase().contains("favourit")));
+        assert_eq!(app.sound_menu_items_summary().len(), 9);
+        assert_eq!(app.equalizer_menu_items_summary().len(), 5);
+        assert_eq!(app.effects_menu_items_summary().len(), 7);
 
         UIPodApp::solo_or_restore_nsf_channel(&mut host, cflags, 2);
         assert_eq!(get_nsf_channel_mute_mask(), 0b1111_1011);

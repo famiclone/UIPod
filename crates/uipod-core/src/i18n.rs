@@ -90,8 +90,8 @@ pub const TRANSITION_NAMES_UK: &[&str] = &[
     "Жалюзі",
 ];
 
-pub const REPEAT_MODES_EN: &[&str] = &["Off", "All", "One", "Shuffle"];
-pub const REPEAT_MODES_UK: &[&str] = &["Вимк.", "Всі", "Один", "Випадково"];
+pub const REPEAT_MODES_EN: &[&str] = &["Off", "All", "One"];
+pub const REPEAT_MODES_UK: &[&str] = &["Вимк.", "Всі", "Один"];
 
 pub const AUDIO_QUALITY_EN: &[&str] = &["Original", "320 kbps", "192 kbps", "128 kbps"];
 pub const AUDIO_QUALITY_UK: &[&str] = &["Оригінал", "320 кбіт/с", "192 кбіт/с", "128 кбіт/с"];
@@ -152,11 +152,22 @@ pub enum StrKey {
     EmptyFolder,
 
     // Queue & Playlists
+    Queue,
+    QueueEmpty,
+    Play,
+    Shuffle,
     PlayNow,
     PlayNext,
+    PlayingNext,
     PlayShuffled,
     AddedToQueue,
     AddToQueue,
+    RemoveFromQueue,
+    ClearUpcoming,
+    ClearQueue,
+    SaveAsPlaylist,
+    SaveQueueAsPlaylist,
+    PlaylistSaved,
     AddToPlaylist,
     AddedToPlaylist,
     AddPlaylistRow,
@@ -168,10 +179,10 @@ pub enum StrKey {
     DeletePlaylistConfirm,
     SelectPlaylist,
     EmptyPlaylist,
-    Favourites,
 
     // Chiptune, MIDI & SoundFonts
     Channels,
+    ApuChannels,
     EndlessLoop,
     EnableAllChannels,
     SoundFont,
@@ -181,10 +192,10 @@ pub enum StrKey {
     // Equalizer & AutoEQ
     Equalizer,
     GraphicEqualizer,
-    AutoEqHeadphone,
-    SearchHeadphone,
+    AutoEq,
+    AutoEqSearch,
     DownloadingAutoEq,
-    SaveEqPreset,
+    AutoEqApplied,
     BrowseEqPresets,
     EqPresetSaved,
     ResetEq,
@@ -317,12 +328,25 @@ pub const fn t(lang: Lang, key: StrKey) -> &'static str {
         StrKey::ItemDeleted => lang.tr("Deleted", "Видалено"),
         StrKey::EmptyFolder => lang.tr("(Empty folder)", "(Порожня тека)"),
 
+        StrKey::Queue => lang.tr("Queue", "Черга"),
+        StrKey::QueueEmpty => lang.tr("Queue is empty", "Черга порожня"),
+        StrKey::Play => lang.tr("Play", "Відтворити"),
+        StrKey::Shuffle => lang.tr("Shuffle", "Перемішати"),
         StrKey::PlayNow => lang.tr("Play Now", "Відтворити зараз"),
-        StrKey::PlayNext => lang.tr("Play Next", "Відтворити наступним"),
+        StrKey::PlayNext => lang.tr("Play Next", "Грати наступним"),
+        StrKey::PlayingNext => lang.tr("Playing next", "Гратиме наступним"),
         StrKey::PlayShuffled => lang.tr("Play Shuffled", "Грати випадково"),
-        StrKey::AddedToQueue => lang.tr("Added to queue", "Додано в чергу"),
+        StrKey::AddedToQueue => lang.tr("Added to Queue", "Додано в чергу"),
         StrKey::AddToQueue => lang.tr("Add to Queue", "Додати в чергу"),
-        StrKey::AddToPlaylist => lang.tr("Add to Playlist", "Додати у плейлист"),
+        StrKey::RemoveFromQueue => lang.tr("Remove from Queue", "Видалити з черги"),
+        StrKey::ClearUpcoming => lang.tr("Clear Upcoming", "Очистити наступні"),
+        StrKey::ClearQueue => lang.tr("Clear Queue", "Очистити чергу"),
+        StrKey::SaveAsPlaylist => lang.tr("Save as Playlist...", "Зберегти як плейлист..."),
+        StrKey::SaveQueueAsPlaylist => {
+            lang.tr("Save Queue as Playlist...", "Зберегти чергу як плейлист...")
+        }
+        StrKey::PlaylistSaved => lang.tr("Playlist saved", "Плейлист збережено"),
+        StrKey::AddToPlaylist => lang.tr("Add to Playlist", "Додати до плейлиста"),
         StrKey::AddedToPlaylist => lang.tr("Added to playlist", "Додано до плейлиста"),
         StrKey::AddPlaylistRow => lang.tr("+ Add Playlist", "+ Додати плейлист"),
         StrKey::CreatePlaylist => lang.tr("Create Playlist", "Створити плейлист"),
@@ -333,9 +357,9 @@ pub const fn t(lang: Lang, key: StrKey) -> &'static str {
         StrKey::DeletePlaylistConfirm => lang.tr("Delete playlist?", "Видалити плейлист?"),
         StrKey::SelectPlaylist => lang.tr("Select Playlist", "Оберіть плейлист"),
         StrKey::EmptyPlaylist => lang.tr("(Empty playlist)", "(Плейлист порожній)"),
-        StrKey::Favourites => lang.tr("Favourites", "Обране"),
 
         StrKey::Channels => lang.tr("Channels", "Канали"),
+        StrKey::ApuChannels => lang.tr("APU Channels", "Канали APU"),
         StrKey::EndlessLoop => lang.tr("Endless Loop", "Нескінченний цикл"),
         StrKey::EnableAllChannels => lang.tr("Enable All Channels", "Увімкнути всі канали"),
         StrKey::SoundFont => lang.tr("SoundFont", "Саундфонт"),
@@ -346,11 +370,11 @@ pub const fn t(lang: Lang, key: StrKey) -> &'static str {
 
         StrKey::Equalizer => lang.tr("Equalizer", "Еквалайзер"),
         StrKey::GraphicEqualizer => lang.tr("Graphic Equalizer", "Графічний еквалайзер"),
-        StrKey::AutoEqHeadphone => lang.tr("AutoEQ Headphone", "AutoEQ для навушників"),
-        StrKey::SearchHeadphone => lang.tr("Search Headphone...", "Пошук навушників..."),
+        StrKey::AutoEq => lang.tr("AutoEQ", "AutoEQ"),
+        StrKey::AutoEqSearch => lang.tr("Search", "Пошук"),
         StrKey::DownloadingAutoEq => lang.tr("Downloading AutoEQ...", "Завантаження AutoEQ..."),
-        StrKey::SaveEqPreset => lang.tr("Save EQ Preset", "Зберегти пресет EQ"),
-        StrKey::BrowseEqPresets => lang.tr("Browse EQ Presets", "Пресети EQ"),
+        StrKey::AutoEqApplied => lang.tr("Saved & Applied", "Збережено й застосовано"),
+        StrKey::BrowseEqPresets => lang.tr("Browse Presets", "Пресети EQ"),
         StrKey::EqPresetSaved => lang.tr("EQ preset saved", "Пресет EQ збережено"),
         StrKey::ResetEq => lang.tr("Reset EQ", "Скинути EQ"),
         StrKey::NoPresetsFound => lang.tr("(No presets found)", "(Пресети не знайдено)"),
@@ -435,16 +459,16 @@ pub const fn t(lang: Lang, key: StrKey) -> &'static str {
         StrKey::OutputHeadphones => lang.tr("3.5mm Headphones", "Навушники 3.5 мм"),
         StrKey::OutputBluetooth => lang.tr("Bluetooth", "Bluetooth"),
         StrKey::OutputUsbDac => lang.tr("USB-C DAC", "USB-C ЦАП"),
-        StrKey::DirectDac => lang.tr("Direct DAC (48 kHz)", "Прямий ЦАП (48 кГц)"),
+        StrKey::DirectDac => lang.tr("Direct DAC", "Прямий ЦАП"),
         StrKey::HeadphoneWarmth => lang.tr("Headphone Warmth", "Теплота навушників"),
         StrKey::WarmthSubtle => lang.tr("Subtle (+2.5 dB)", "М'який (+2.5 дБ)"),
         StrKey::WarmthWarm => lang.tr("Warm (+4.0 dB)", "Теплий (+4.0 дБ)"),
         StrKey::WarmthDeep => lang.tr("Deep (+6.0 dB)", "Глибокий (+6.0 дБ)"),
-        StrKey::PlaybackSpeed => lang.tr("Playback Speed", "Швидкість відтворення"),
+        StrKey::PlaybackSpeed => lang.tr("Speed", "Швидкість"),
         StrKey::Balance => lang.tr("Balance", "Баланс"),
         StrKey::Crossfeed => lang.tr("Crossfeed", "Кросфід"),
         StrKey::Effects => lang.tr("Effects", "Ефекти"),
-        StrKey::CrossfadeAutoDj => lang.tr("Crossfade & Auto-DJ", "Авто-DJ і кросфейд"),
+        StrKey::CrossfadeAutoDj => lang.tr("Crossfade", "Кросфейд"),
         StrKey::MenuClick => lang.tr("Menu Click", "Звук кліку"),
 
         StrKey::Power => lang.tr("Power", "Живлення"),

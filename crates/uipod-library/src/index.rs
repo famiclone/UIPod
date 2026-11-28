@@ -144,8 +144,9 @@ pub struct RawTrackInput {
 /// iPod-style artist sort key: strips leading `"the "` (case-insensitive) and Unicode-lowercases.
 pub fn make_sort_artist(browse_artist: &str) -> String {
     let trimmed = browse_artist.trim();
-    let rest = if trimmed.len() >= 4 && trimmed[..4].eq_ignore_ascii_case("the ") {
-        trimmed[4..].trim_start()
+    let bytes = trimmed.as_bytes();
+    let rest = if bytes.len() >= 4 && bytes[..4].eq_ignore_ascii_case(b"the ") {
+        trimmed.get(4..).unwrap_or("").trim_start()
     } else {
         trimmed
     };
@@ -797,6 +798,11 @@ impl LibraryIndex {
     }
 
     pub fn load_from_file(path: &Path) -> Result<Self, &'static str> {
+        let meta = std::fs::metadata(path).map_err(|_| "Failed to stat library file")?;
+        let file_len = meta.len();
+        if file_len < HEADER_LEN as u64 || file_len > 64 * 1024 * 1024 {
+            return Err("Invalid library file size");
+        }
         let bytes = std::fs::read(path).map_err(|_| "Failed to read library file")?;
         Self::decode_bytes(&bytes)
     }

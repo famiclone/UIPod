@@ -16,19 +16,17 @@ use uipod_jellyfin::tp_jellyfin_cover_path_for;
 use uipod_library::{
     display_title_for, extract_embedded_cover_bytes, rewrite_playlists_with_map, LibraryCoordinator,
 };
-use uipod_navidrome::{tp_navidrome_ensure_cover_cached, FAVOURITES_SENTINEL_NAME};
+use uipod_navidrome::tp_navidrome_ensure_cover_cached;
 use uipod_nsf::{
     format_subtrack_uri, is_nsf_path, parse_subtrack_uri, scan_nsf_container, TrackKind,
 };
 use uipod_plugins::find_viewer_plugin_for_path;
-use uipod_ui::image_decode::decode_image_rgb24;
+use uipod_ui::image_decode::{decode_image_rgb24_256, ALBUM_ART_DIM};
 
 use crate::c_bridge::with_bridge;
 
 const LRU_BOOKMARK_CAP: usize = 256;
 const ART_CACHE_CAP: usize = 24;
-const ART_MAX_DIM: u32 = 320;
-const FAVOURITES_FILENAME: &str = "Favourites.m3u8";
 
 #[derive(Clone, Debug)]
 pub struct HostPaths {
@@ -86,32 +84,34 @@ impl HostPaths {
         };
 
         #[cfg(target_os = "android")]
-        let data_dir = {
+        let (data_dir, legacy_parent_ud): (PathBuf, Option<PathBuf>) = {
             let pkg_files = PathBuf::from("/data/data/dev.famiclone.uipod/files/uipod");
             if pkg_files.exists() || Path::new("/data/data/dev.famiclone.uipod/files").exists() {
-                pkg_files
+                (pkg_files, None)
             } else {
-                home.join("uipod")
+                (home.join("uipod"), None)
             }
         };
 
         #[cfg(not(target_os = "android"))]
-        let data_dir = if let Some(ud) = env_nonempty("USERDATA_PATH") {
-            let sub = ud.join("UIPod");
-            if ud.ends_with("UIPod") || ud.ends_with("uipod") {
-                ud
-            } else if sub.exists() {
-                sub
+        let (data_dir, legacy_parent_ud): (PathBuf, Option<PathBuf>) =
+            if let Some(ud) = env_nonempty("USERDATA_PATH") {
+                if ud.ends_with("UIPod") || ud.ends_with("uipod") {
+                    (ud, None)
+                } else {
+                    let sub = ud.join("UIPod");
+                    (sub, Some(ud))
+                }
+            } else if Path::new("/mnt/SDCARD/.userdata/tg5040").exists() {
+                (
+                    PathBuf::from("/mnt/SDCARD/.userdata/tg5040/UIPod"),
+                    Some(PathBuf::from("/mnt/SDCARD/.userdata/tg5040")),
+                )
+            } else if Path::new("/mnt/SDCARD/.userdata").exists() {
+                (PathBuf::from("/mnt/SDCARD/.userdata/uipod"), None)
             } else {
-                ud
-            }
-        } else if Path::new("/mnt/SDCARD/.userdata/tg5040").exists() {
-            PathBuf::from("/mnt/SDCARD/.userdata/tg5040/UIPod")
-        } else if Path::new("/mnt/SDCARD/.userdata").exists() {
-            PathBuf::from("/mnt/SDCARD/.userdata/uipod")
-        } else {
-            home.join(".config").join("uipod")
-        };
+                (home.join(".config").join("uipod"), None)
+            };
 
         let sdcard_root = if let Some(sd) = env_nonempty("UIPOD_SDCARD_DIR") {
             sd
@@ -124,6 +124,11 @@ impl HostPaths {
         };
 
         let _ = fs::create_dir_all(&data_dir);
+        if let Some(ref parent_ud) = legacy_parent_ud {
+            migrate_legacy_userdata_files(parent_ud, &data_dir);
+        }
+        migrate_legacy_userdata_files(&rb_dir, &data_dir);
+        mark_legacy_folders_migrated(&data_dir);
 
         let sd_playlists = sdcard_root.join("Playlists");
         let playlists_dir = if fs::create_dir_all(&sd_playlists).is_ok() {
@@ -355,6 +360,7 @@ pub struct SavedResumeQueue {
     pub elapsed_ms: u32,
     pub repeat_mode: u8,
     pub shuffle: bool,
+    pub context: Option<String>,
 }
 
 pub fn save_resume_queue(paths: &HostPaths, state: &SavedResumeQueue) {
@@ -368,6 +374,12 @@ pub fn save_resume_queue(paths: &HostPaths, state: &SavedResumeQueue) {
     out.push_str(&format!("elapsed_ms={}\n", state.elapsed_ms));
     out.push_str(&format!("repeat_mode={}\n", state.repeat_mode));
     out.push_str(&format!("shuffle={}\n", if state.shuffle { 1 } else { 0 }));
+    if let Some(ref ctx) = state.context {
+        let clean_ctx = ctx.replace(['\t', '\n', '\r'], " ");
+        if !clean_ctx.trim().is_empty() {
+            out.push_str(&format!("context={clean_ctx}\n"));
+        }
+    }
     for t in &state.tracks {
         let clean = |s: &str| s.replace(['\t', '\n', '\r'], " ");
         out.push_str(&format!(
@@ -397,6 +409,11 @@ pub fn load_resume_queue(paths: &HostPaths) -> Option<SavedResumeQueue> {
             state.repeat_mode = rest.trim().parse().unwrap_or(0);
         } else if let Some(rest) = line.strip_prefix("shuffle=") {
             state.shuffle = rest.trim() == "1" || rest.trim().eq_ignore_ascii_case("true");
+        } else if let Some(rest) = line.strip_prefix("context=") {
+            let trimmed = rest.trim();
+            if !trimmed.is_empty() {
+                state.context = Some(trimmed.to_string());
+            }
         } else if let Some(rest) = line.strip_prefix("track\t") {
             let parts: Vec<&str> = rest.splitn(5, '\t').collect();
             if parts.len() == 5 && !parts[0].is_empty() {
@@ -405,10 +422,7 @@ pub fn load_resume_queue(paths: &HostPaths) -> Option<SavedResumeQueue> {
                 let nsf = is_nsf_path(&uri);
                 let (base_file_exists, sub_idx) = {
                     let parsed_nsf = parse_subtrack_uri(&uri);
-                    (
-                        Path::new(parsed_nsf.file_path).is_file(),
-                        parsed_nsf.subtrack_index,
-                    )
+                    (!is_remote, parsed_nsf.subtrack_index)
                 };
                 let codec = ext_uppercase_tag(&uri);
                 state.tracks.push(TrackItem {
@@ -526,47 +540,76 @@ fn folder_list_filename(kind: u8) -> &'static str {
     }
 }
 
-fn default_seeded_folders(paths: &HostPaths, kind: u8) -> Vec<String> {
-    let sd = &paths.sdcard_root;
-    let cands: Vec<PathBuf> = match kind {
-        0 => vec![sd.join("Music"), sd.join("Roms").join("MUSIC")],
-        1 => vec![sd.join("Podcasts")],
-        2 => vec![sd.join("Audiobooks")],
-        3 => vec![sd.join("Videos"), sd.join("Movies")],
-        4 => vec![sd.join("TV"), sd.join("Series")],
-        _ => vec![sd.join("SoundFonts"), paths.rb_dir.join("soundfonts")],
-    };
-    let mut out = Vec::new();
-    for c in &cands {
-        if c.exists() {
-            out.push(c.to_string_lossy().into_owned());
+const FOLDER_MIGRATION_MARKER: &str = ".folders_migrated_v1";
+
+fn mark_legacy_folders_migrated(data_dir: &Path) {
+    let marker = data_dir.join(FOLDER_MIGRATION_MARKER);
+    if !marker.exists() {
+        let _ = fs::write(&marker, b"1\n");
+    }
+}
+
+pub fn migrate_legacy_userdata_files(src_dir: &Path, dst_dir: &Path) {
+    if src_dir == dst_dir || !src_dir.exists() {
+        return;
+    }
+    const MIGRATABLE_FILES: &[&str] = &[
+        "config.cfg",
+        "mainmenu.cfg",
+        ".resume.cfg",
+        "m4b_resume.tsv",
+        "video_resume.tsv",
+        "library_v2.uipod",
+        "library_v1.uipod",
+        "navidrome_v1.uipod",
+        "jellyfin_v1.uipod",
+    ];
+    for &fname in MIGRATABLE_FILES {
+        let src = src_dir.join(fname);
+        let dst = dst_dir.join(fname);
+        if !dst.exists() && src.is_file() {
+            let _ = fs::copy(&src, &dst);
         }
     }
-    if out.is_empty() {
-        if let Some(first) = cands.into_iter().next() {
-            out.push(first.to_string_lossy().into_owned());
+
+    // One-time folder-list migration: move/delete legacy `folders.txt` copies so `data_dir`
+    // is the sole source of truth and deleting `data_dir/folders.txt` permanently clears roots!
+    const FOLDER_FILES: &[&str] = &[
+        "folders.txt",
+        "podcasts.txt",
+        "audiobooks.txt",
+        "movies.txt",
+        "television.txt",
+        "soundfonts.txt",
+    ];
+    let already_migrated = dst_dir.join(FOLDER_MIGRATION_MARKER).exists();
+    for &fname in FOLDER_FILES {
+        let src = src_dir.join(fname);
+        let dst = dst_dir.join(fname);
+        if src.is_file() {
+            if !already_migrated && !dst.exists() {
+                if fs::rename(&src, &dst).is_err() {
+                    let _ = fs::copy(&src, &dst);
+                    let _ = fs::remove_file(&src);
+                }
+            } else {
+                let _ = fs::remove_file(&src);
+            }
         }
     }
-    out
 }
 
 pub fn load_library_folders(paths: &HostPaths, kind: u8) -> Vec<String> {
     let file = paths.data_dir.join(folder_list_filename(kind));
-    let fallback = paths.rb_dir.join(folder_list_filename(kind));
-    let raw = fs::read_to_string(&file).or_else(|_| fs::read_to_string(&fallback));
-    match raw {
-        Ok(txt) => txt
-            .lines()
-            .map(str::trim)
-            .filter(|l| !l.is_empty() && !l.starts_with('#'))
-            .map(String::from)
-            .collect(),
-        Err(_) => {
-            let seeded = default_seeded_folders(paths, kind);
-            save_library_folders(paths, kind, &seeded);
-            seeded
-        }
-    }
+    let Ok(txt) = fs::read_to_string(&file) else {
+        // Never silently inject `/mnt/SDCARD` or `/mnt/SDCARD/Music` when `folders.txt` is missing!
+        return Vec::new();
+    };
+    txt.lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with('#'))
+        .map(String::from)
+        .collect()
 }
 
 pub fn save_library_folders(paths: &HostPaths, kind: u8, list: &[String]) {
@@ -647,29 +690,15 @@ impl BookmarkLru {
 // ============================================================================
 
 pub fn is_audio_ext(ext_lower: &str) -> bool {
-    matches!(
-        ext_lower,
-        "mp3" | "flac" | "ogg" | "oga" | "opus" | "m4a" | "m4b" | "mp4a" | "aac" | "wav"
-            | "wave" | "aif" | "aiff" | "wv" | "ape" | "mpc" | "spx" | "wma" | "alac" | "dsf"
-            | "dff" | "mod" | "s3m" | "xm" | "it" | "nsf" | "nsfe" | "spc" | "vgm" | "vgz"
-            | "gbs" | "hes" | "ay" | "sap" | "sid" | "kss" | "mid" | "midi" | "rmi" | "kar"
-    )
+    uipod_core::is_standalone_audio_extension(ext_lower)
 }
 
 pub fn is_video_ext(ext_lower: &str) -> bool {
-    matches!(
-        ext_lower,
-        "mp4" | "mkv" | "avi" | "mov" | "webm" | "m4v" | "mpg" | "mpeg" | "ts"
-    )
+    uipod_core::is_video_extension(ext_lower)
 }
 
 pub fn is_midi_path(uri: &str) -> bool {
-    let base = uri.split('#').next().unwrap_or(uri);
-    Path::new(base)
-        .extension()
-        .and_then(|e| e.to_str())
-        .map(|e| matches!(e.to_ascii_lowercase().as_str(), "mid" | "midi" | "rmi" | "kar"))
-        .unwrap_or(false)
+    uipod_core::is_midi_extension(uipod_core::path_extension_str(uri))
 }
 
 pub fn classify_fs_entry(path: &Path, is_dir: bool) -> (FsEntryKind, String) {
@@ -679,32 +708,11 @@ pub fn classify_fs_entry(path: &Path, is_dir: bool) -> (FsEntryKind, String) {
     let ext = path
         .extension()
         .and_then(|e| e.to_str())
-        .map(|e| e.to_ascii_lowercase())
         .unwrap_or_default();
-    let tag = ext.to_ascii_uppercase();
-
-    let kind = if matches!(ext.as_str(), "nsf" | "nsfe") {
-        FsEntryKind::NsfContainer
-    } else if is_audio_ext(&ext) || ext == "cue" {
-        FsEntryKind::Audio
-    } else if is_video_ext(&ext) {
-        FsEntryKind::Video
-    } else if matches!(ext.as_str(), "m3u" | "m3u8") {
-        FsEntryKind::Playlist
-    } else if matches!(ext.as_str(), "sf2" | "sf3") {
-        FsEntryKind::SoundFont
-    } else if ext == "uipod" || ext == "so" {
-        FsEntryKind::Plugin
-    } else if matches!(
-        ext.as_str(),
-        "txt" | "md" | "cfg" | "ini" | "log" | "json" | "toml" | "nfo" | "lrc" | "srt" | "epub"
-    ) || find_viewer_plugin_for_path(path).is_some()
-    {
-        FsEntryKind::EbookOrText
-    } else {
-        FsEntryKind::Other
-    };
-
+    let (mut kind, tag) = uipod_core::classify_fs_extension(ext);
+    if kind == FsEntryKind::Other && find_viewer_plugin_for_path(path).is_some() {
+        kind = FsEntryKind::EbookOrText;
+    }
     (kind, tag)
 }
 
@@ -722,6 +730,9 @@ pub fn list_directory(dir_path: &str, lib_coord: &LibraryCoordinator) -> Result<
         let is_dir = meta.as_ref().map(|m| m.is_dir()).unwrap_or(false);
         let size_bytes = meta.as_ref().map(|m| m.len()).unwrap_or(0);
         let (kind, icon_tag) = classify_fs_entry(&full, is_dir);
+        if kind == FsEntryKind::CompanionBank {
+            continue;
+        }
         let full_str = full.to_string_lossy().into_owned();
         let right_hint = if kind == FsEntryKind::NsfContainer {
             snap.nsf_music_count(&full_str)
@@ -794,6 +805,32 @@ pub fn track_item_from_local_path(path: &Path, lib_coord: &LibraryCoordinator) -
         .unwrap_or("")
         .to_string();
 
+    if path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("gsf") || e.eq_ignore_ascii_case("minigsf"))
+    {
+        if let Some(gsf) = uipod_codecs::parse_gsf_metadata_from_file(path) {
+            return TrackItem {
+                id: full_str.clone(),
+                uri: full_str.clone(),
+                title: gsf.title.unwrap_or(stem),
+                artist: gsf.artist.unwrap_or_default(),
+                album: gsf.album.unwrap_or(folder),
+                genre: gsf.genre.unwrap_or_else(|| "Chiptune".to_string()),
+                codec: ext_uppercase_tag(&full_str),
+                samplerate: format!("{:.1} kHz", gsf.sample_rate as f32 / 1000.0),
+                duration_ms: gsf.duration_ms,
+                track_num: gsf.track_num.max(0) as u32,
+                disc_num: 1,
+                is_nsf: false,
+                is_remote: false,
+                is_cached: true,
+                ..Default::default()
+            };
+        }
+    }
+
     TrackItem {
         id: full_str.clone(),
         uri: full_str.clone(),
@@ -859,7 +896,11 @@ fn collect_audio_paths_inner(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
         if child.is_dir() {
             collect_audio_paths_inner(&child, depth + 1, out);
         } else if let Some(ext) = child.extension().and_then(|e| e.to_str()) {
-            if is_audio_ext(&ext.to_ascii_lowercase()) {
+            let low = ext.to_ascii_lowercase();
+            if is_audio_ext(&low)
+                && !uipod_core::is_companion_audio_bank(&low)
+                && !uipod_core::is_soundfont_extension(&low)
+            {
                 out.push(child);
             }
         }
@@ -1094,16 +1135,8 @@ pub fn scan_soundfonts(paths: &HostPaths, current_sf2: Option<&str>) -> Vec<Soun
 }
 
 // ============================================================================
-// Playlists (`Favourites.m3u8` + `<playlists_dir>/*.m3u8` + Server Synced `.m3u8`)
+// Playlists (`<playlists_dir>/*.m3u8` + Server Synced `.m3u8`)
 // ============================================================================
-
-fn ensure_favourites_playlist(paths: &HostPaths) -> PathBuf {
-    let fav = paths.playlists_dir.join(FAVOURITES_FILENAME);
-    if !fav.exists() {
-        let _ = write_atomic(&fav, b"#EXTM3U\n");
-    }
-    fav
-}
 
 fn resolve_any_track_uri(uri: &str, lib_coord: &LibraryCoordinator) -> TrackItem {
     // Check remote catalogs first
@@ -1240,12 +1273,11 @@ fn write_m3u8_tracks(path: &Path, tracks: &[TrackItem]) -> Result<(), String> {
 }
 
 pub fn save_synced_remote_playlist(paths: &HostPaths, is_jellyfin: bool, name: &str, m3u8: &str) {
+    if name.starts_with("__") {
+        return;
+    }
     let dir = paths.remote_playlists_dir(is_jellyfin);
-    let stem = if name == FAVOURITES_SENTINEL_NAME || name == "__FAVOURITES__" {
-        "__FAVOURITES__".to_string()
-    } else {
-        sanitize_playlist_stem(name).unwrap_or_else(|_| "Playlist".to_string())
-    };
+    let stem = sanitize_playlist_stem(name).unwrap_or_else(|_| "Playlist".to_string());
     let _ = write_atomic(&dir.join(format!("{stem}.m3u8")), m3u8.as_bytes());
 }
 
@@ -1259,7 +1291,6 @@ pub fn clear_synced_remote_playlists(paths: &HostPaths, is_jellyfin: bool) {
 }
 
 pub fn list_all_playlists(paths: &HostPaths, source: MediaSource) -> Vec<PlaylistSummary> {
-    let fav_path = ensure_favourites_playlist(paths);
     let count_m3u_lines = |p: &Path| -> usize {
         fs::read_to_string(p)
             .map(|t| {
@@ -1272,21 +1303,11 @@ pub fn list_all_playlists(paths: &HostPaths, source: MediaSource) -> Vec<Playlis
     };
 
     let mut out = Vec::new();
-    out.push(PlaylistSummary {
-        id: fav_path.to_string_lossy().into_owned(),
-        name: "Favourites".to_string(),
-        track_count: count_m3u_lines(&fav_path),
-        is_favourites: true,
-        is_remote: false,
-    });
 
     if let Ok(rd) = fs::read_dir(&paths.playlists_dir) {
         let mut local_pls = Vec::new();
         for item in rd.flatten() {
             let p = item.path();
-            if p == fav_path {
-                continue;
-            }
             let is_m3u = p
                 .extension()
                 .and_then(|e| e.to_str())
@@ -1304,7 +1325,6 @@ pub fn list_all_playlists(paths: &HostPaths, source: MediaSource) -> Vec<Playlis
                 id: p.to_string_lossy().into_owned(),
                 name: stem,
                 track_count: count_m3u_lines(&p),
-                is_favourites: false,
                 is_remote: false,
             });
         }
@@ -1335,25 +1355,17 @@ pub fn list_all_playlists(paths: &HostPaths, source: MediaSource) -> Vec<Playlis
                     .file_stem()
                     .and_then(|s| s.to_str())
                     .unwrap_or("Playlist");
-                let is_fav = stem == "__FAVOURITES__";
-                let disp = if is_fav {
-                    "Server Favourites".to_string()
-                } else {
-                    stem.to_string()
-                };
+                if stem.starts_with("__") {
+                    continue;
+                }
                 rem_pls.push(PlaylistSummary {
                     id: format!("remote-m3u:{}", p.to_string_lossy()),
-                    name: disp,
+                    name: stem.to_string(),
                     track_count: count_m3u_lines(&p),
-                    is_favourites: is_fav,
                     is_remote: true,
                 });
             }
-            rem_pls.sort_by(|a, b| {
-                b.is_favourites
-                    .cmp(&a.is_favourites)
-                    .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
-            });
+            rem_pls.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
             out.extend(rem_pls);
         }
     }
@@ -1386,6 +1398,7 @@ fn sanitize_playlist_stem(name: &str) -> Result<String, String> {
 
 pub fn create_local_playlist(paths: &HostPaths, name: &str) -> Result<String, String> {
     let stem = sanitize_playlist_stem(name)?;
+    let _ = fs::create_dir_all(&paths.playlists_dir);
     let target = paths.playlists_dir.join(format!("{stem}.m3u8"));
     if target.exists() {
         return Err("Playlist already exists".to_string());
@@ -1402,11 +1415,7 @@ pub fn rename_local_playlist(
     if playlist_id.starts_with("remote-m3u:") {
         return Err("Cannot rename remote playlist".to_string());
     }
-    let fav = ensure_favourites_playlist(paths);
     let old_p = Path::new(playlist_id);
-    if old_p == fav {
-        return Err("Cannot rename Favourites".to_string());
-    }
     let stem = sanitize_playlist_stem(new_name)?;
     let new_p = paths.playlists_dir.join(format!("{stem}.m3u8"));
     if new_p == old_p {
@@ -1418,15 +1427,11 @@ pub fn rename_local_playlist(
     fs::rename(old_p, new_p).map_err(|e| e.to_string())
 }
 
-pub fn delete_local_playlist(paths: &HostPaths, playlist_id: &str) -> Result<(), String> {
+pub fn delete_local_playlist(_paths: &HostPaths, playlist_id: &str) -> Result<(), String> {
     if playlist_id.starts_with("remote-m3u:") {
         return Err("Cannot delete remote playlist".to_string());
     }
-    let fav = ensure_favourites_playlist(paths);
     let p = Path::new(playlist_id);
-    if p == fav {
-        return write_atomic(&fav, b"#EXTM3U\n").map_err(|e| e.to_string());
-    }
     fs::remove_file(p).map_err(|e| e.to_string())
 }
 
@@ -1469,10 +1474,10 @@ pub fn remove_track_from_local_playlist(
 
 #[derive(Default)]
 pub struct AlbumArtCache {
-    entries: VecDeque<(String, Option<Arc<(u32, u32, Vec<u8>)>>)>,
+    entries: VecDeque<(String, Option<Arc<[u8]>>)>,
     dir_art_lookup: HashMap<String, Option<PathBuf>>,
     last_served_uri: String,
-    last_served: Option<Arc<(u32, u32, Vec<u8>)>>,
+    last_served: Option<Arc<[u8]>>,
 }
 
 impl AlbumArtCache {
@@ -1483,7 +1488,7 @@ impl AlbumArtCache {
         self.last_served = None;
     }
 
-    pub fn load_rgb24_ref(&mut self, uri: &str) -> Option<(u32, u32, &[u8])> {
+    pub fn load_arc_256(&mut self, uri: &str) -> Option<Arc<[u8]>> {
         if uri.is_empty() {
             return None;
         }
@@ -1497,9 +1502,8 @@ impl AlbumArtCache {
             } else {
                 let decoded = self
                     .load_raw_cover_bytes(base_uri)
-                    .and_then(|bytes| decode_image_rgb24(&bytes))
-                    .map(|(w, h, rgb)| downscale_rgb24_if_needed(w, h, rgb, ART_MAX_DIM))
-                    .map(Arc::new);
+                    .and_then(|bytes| decode_image_rgb24_256(&bytes))
+                    .map(Arc::<[u8]>::from);
 
                 if self.entries.len() >= ART_CACHE_CAP {
                     self.entries.pop_front();
@@ -1511,8 +1515,13 @@ impl AlbumArtCache {
             self.last_served_uri = base_uri.to_string();
             self.last_served = arc_opt;
         }
+        self.last_served.clone()
+    }
+
+    pub fn load_rgb24_ref(&mut self, uri: &str) -> Option<(u32, u32, &[u8])> {
+        let _ = self.load_arc_256(uri)?;
         let arc = self.last_served.as_ref()?;
-        Some((arc.0, arc.1, arc.2.as_slice()))
+        Some((ALBUM_ART_DIM as u32, ALBUM_ART_DIM as u32, arc.as_ref()))
     }
 
     fn load_raw_cover_bytes(&mut self, base_uri: &str) -> Option<Vec<u8>> {
@@ -1594,10 +1603,22 @@ fn lookup_remote_cover_id(uri: &str) -> Option<(bool, String)> {
         if let Some(r) = nav.lookup_by_path(uri) {
             return Some((false, nav.arena.get(r.cover_id).to_string()));
         }
+        if let Some(rest) = uri.strip_prefix("uipod-nd://") {
+            let sid = rest.split('/').next().unwrap_or(rest);
+            if let Some(r) = nav.tracks.iter().find(|t| nav.arena.get(t.song_id) == sid) {
+                return Some((false, nav.arena.get(r.cover_id).to_string()));
+            }
+        }
     }
     if let Ok(jf) = jf_arc.lock() {
         if let Some(r) = jf.lookup_track_by_path(uri) {
             return Some((true, jf.arena.get(r.cover_id).to_string()));
+        }
+        if let Some(rest) = uri.strip_prefix("uipod-jf://") {
+            let sid = rest.split('/').next().unwrap_or(rest);
+            if let Some(r) = jf.tracks.iter().find(|t| jf.arena.get(t.song_id) == sid) {
+                return Some((true, jf.arena.get(r.cover_id).to_string()));
+            }
         }
     }
     None
@@ -1633,28 +1654,6 @@ fn find_folder_cover_file(dir: &Path) -> Option<PathBuf> {
     None
 }
 
-fn downscale_rgb24_if_needed(w: u32, h: u32, rgb: Vec<u8>, max_dim: u32) -> (u32, u32, Vec<u8>) {
-    if w <= max_dim && h <= max_dim {
-        return (w, h, rgb);
-    }
-    let scale = (max_dim as f32) / (w.max(h) as f32);
-    let dst_w = ((w as f32 * scale).round() as u32).max(1);
-    let dst_h = ((h as f32 * scale).round() as u32).max(1);
-    let mut out = vec![0u8; (dst_w * dst_h * 3) as usize];
-    for dy in 0..dst_h {
-        let sy = ((dy as u64 * h as u64) / dst_h as u64).min((h - 1) as u64) as usize;
-        for dx in 0..dst_w {
-            let sx = ((dx as u64 * w as u64) / dst_w as u64).min((w - 1) as u64) as usize;
-            let s_off = (sy * w as usize + sx) * 3;
-            let d_off = ((dy * dst_w + dx) as usize) * 3;
-            if s_off + 3 <= rgb.len() {
-                out[d_off..d_off + 3].copy_from_slice(&rgb[s_off..s_off + 3]);
-            }
-        }
-    }
-    (dst_w, dst_h, out)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1683,10 +1682,10 @@ mod tests {
         };
         add_track_to_local_playlist(&pl_id, &track, &coord).expect("add track");
         let pls = list_all_playlists(&paths, MediaSource::Local);
-        assert_eq!(pls.len(), 2); // Favourites + Chill Vibes
-        assert!(pls[0].is_favourites);
-        assert_eq!(pls[1].name, "Chill Vibes");
-        assert_eq!(pls[1].track_count, 1);
+        assert_eq!(pls.len(), 1);
+        assert_eq!(pls[0].name, "Chill Vibes");
+        assert_eq!(pls[0].track_count, 1);
+        assert!(!paths.playlists_dir.join("Favourites.m3u8").exists());
 
         let loaded = load_playlist_tracks(&pl_id, &coord);
         assert_eq!(loaded.len(), 1);
@@ -1698,6 +1697,37 @@ mod tests {
         bm.save_to(&bm_path);
         let bm2 = BookmarkLru::load_from(&bm_path);
         assert_eq!(bm2.get("/Audiobooks/Dune.m4b"), Some(123_456));
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn minigsf_and_gsflib_directory_listing_and_folder_queue() {
+        let tmp =
+            std::env::temp_dir().join(format!("uipod_storage_minigsf_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        let gba_dir = tmp.join("Music").join("GBA");
+        fs::create_dir_all(&gba_dir).unwrap();
+
+        fs::write(gba_dir.join("01 Main Theme.minigsf"), b"PSF\x22dummy1").unwrap();
+        fs::write(gba_dir.join("02 Battle.minigsf"), b"PSF\x22dummy2").unwrap();
+        fs::write(gba_dir.join("game.gsflib"), b"PSF\x22lib").unwrap();
+
+        let coord = LibraryCoordinator::new();
+        let dir_str = gba_dir.to_string_lossy().into_owned();
+
+        let entries = list_directory(&dir_str, &coord).expect("list_directory");
+        assert_eq!(entries.len(), 2, ".gsflib must be hidden in Files listing");
+        assert_eq!(entries[0].name, "01 Main Theme.minigsf");
+        assert_eq!(entries[0].kind, FsEntryKind::Audio);
+        assert_eq!(entries[0].icon_tag, "MINIGSF");
+        assert_eq!(entries[1].name, "02 Battle.minigsf");
+        assert_eq!(entries[1].kind, FsEntryKind::Audio);
+
+        let queue = collect_folder_tracks_recursive(&dir_str, &coord);
+        assert_eq!(queue.len(), 2, ".gsflib must be excluded from folder queue");
+        assert!(queue[0].uri.ends_with("01 Main Theme.minigsf"));
+        assert!(queue[1].uri.ends_with("02 Battle.minigsf"));
 
         let _ = fs::remove_dir_all(&tmp);
     }

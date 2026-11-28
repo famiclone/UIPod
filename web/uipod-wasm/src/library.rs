@@ -1,6 +1,6 @@
 use std::sync::Arc;
 use uipod_core::TrackItem;
-use uipod_ui::image_decode::decode_image_rgb24;
+use uipod_ui::image_decode::decode_image_rgb24_256;
 
 #[derive(Debug, Clone)]
 #[allow(dead_code)]
@@ -56,46 +56,8 @@ impl Track {
     }
 }
 
-/// Resizes an arbitrary decoded RGB24 image into `256x256` RGB24 using center-crop + bilinear filter.
-pub fn resize_rgb24_to_256(src_w: u32, src_h: u32, src: &[u8]) -> Vec<u8> {
-    let mut out = vec![0u8; 256 * 256 * 3];
-    if src_w == 0 || src_h == 0 || src.len() < (src_w as usize) * (src_h as usize) * 3 {
-        return out;
-    }
-    let side = src_w.min(src_h) as f32;
-    let ox = (src_w as f32 - side) * 0.5;
-    let oy = (src_h as f32 - side) * 0.5;
-
-    for y in 0..256usize {
-        let fy = oy + ((y as f32 + 0.5) / 256.0) * side - 0.5;
-        let y0 = (fy.floor() as i32).clamp(0, src_h as i32 - 1) as usize;
-        let y1 = (y0 + 1).min(src_h as usize - 1);
-        let ty = (fy - y0 as f32).clamp(0.0, 1.0);
-        for x in 0..256usize {
-            let fx = ox + ((x as f32 + 0.5) / 256.0) * side - 0.5;
-            let x0 = (fx.floor() as i32).clamp(0, src_w as i32 - 1) as usize;
-            let x1 = (x0 + 1).min(src_w as usize - 1);
-            let tx = (fx - x0 as f32).clamp(0.0, 1.0);
-
-            let i00 = (y0 * src_w as usize + x0) * 3;
-            let i10 = (y0 * src_w as usize + x1) * 3;
-            let i01 = (y1 * src_w as usize + x0) * 3;
-            let i11 = (y1 * src_w as usize + x1) * 3;
-
-            let dst = (y * 256 + x) * 3;
-            for c in 0..3 {
-                let top = src[i00 + c] as f32 * (1.0 - tx) + src[i10 + c] as f32 * tx;
-                let bot = src[i01 + c] as f32 * (1.0 - tx) + src[i11 + c] as f32 * tx;
-                out[dst + c] = (top * (1.0 - ty) + bot * ty).round().clamp(0.0, 255.0) as u8;
-            }
-        }
-    }
-    out
-}
-
 pub fn decode_cover_256(bytes: &[u8]) -> Option<Arc<[u8]>> {
-    let (w, h, rgb) = decode_image_rgb24(bytes)?;
-    Some(Arc::from(resize_rgb24_to_256(w, h, &rgb)))
+    decode_image_rgb24_256(bytes).map(Arc::from)
 }
 
 /// Generates crisp, high-contrast procedural 256x256 RGB24 cover artwork tailored to look awesome

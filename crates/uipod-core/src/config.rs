@@ -7,25 +7,54 @@ use crate::themes::{
     THEME_PRESETS,
 };
 
-pub const AUTOEQ_PRESETS: &[&str] = &[
-    "Off",
-    "Sony WH-1000XM4",
-    "Moondrop Aria",
-    "Sennheiser HD 650",
-    "Koss Porta Pro",
-    "AirPods Pro 2",
-    "Studio Warm",
+/// Exact pre-PR-1.4 UIPod `Sound -> Effects -> Speed` permille steps & classic multiplier/fraction labels.
+pub const FX_SPEED_STEPS: &[(u16, &str)] = &[
+    (62, "1/16x"),
+    (83, "1/12x"),
+    (125, "1/8x"),
+    (167, "1/6x"),
+    (250, "1/4x"),
+    (333, "1/3x"),
+    (500, "0.5x"),
+    (650, "0.65x"),
+    (750, "0.75x"),
+    (850, "0.85x"),
+    (1000, "1.0x"),
+    (1150, "1.15x"),
+    (1250, "1.25x"),
+    (1500, "1.5x"),
 ];
 
-pub const AUTOEQ_CURVES_TENTHS: [([i16; 10], i16); 7] = [
-    ([0, 0, 0, 0, 0, 0, 0, 0, 0, 0], 0),
-    ([-45, -52, -40, -18, 4, 15, 22, 34, 18, 10], -35),
-    ([12, 8, -5, -10, 2, 8, 15, -12, 6, 15], -15),
-    ([48, 32, 5, -14, -6, 0, 12, 18, 22, 16], -50),
-    ([25, 5, -35, -30, -8, 6, 20, 38, 42, 30], -45),
-    ([10, 6, -8, -4, 0, 4, 10, -6, 14, 20], -20),
-    ([28, 22, 12, 4, -4, 0, 6, 12, -8, -14], -30),
-];
+pub fn format_fx_speed(permille: u16) -> String {
+    for &(pm, label) in FX_SPEED_STEPS {
+        if pm == permille {
+            return label.to_string();
+        }
+    }
+    format!("{}.{:02}x", permille / 1000, (permille % 1000) / 10)
+}
+
+pub fn nearest_fx_speed_index(permille: u16) -> usize {
+    FX_SPEED_STEPS
+        .iter()
+        .enumerate()
+        .min_by_key(|(_, &(pm, _))| (pm as i32 - permille as i32).abs())
+        .map(|(i, _)| i)
+        .unwrap_or(10)
+}
+
+pub fn step_fx_speed(cur_permille: u16, left: bool, wrap_on_cycle: bool) -> u16 {
+    let idx = nearest_fx_speed_index(cur_permille);
+    let len = FX_SPEED_STEPS.len();
+    let next_idx = if wrap_on_cycle {
+        (idx + 1) % len
+    } else if left {
+        idx.saturating_sub(1)
+    } else {
+        (idx + 1).min(len - 1)
+    };
+    FX_SPEED_STEPS[next_idx].0
+}
 
 /// Parametric 10-band EQ filter definition matching Rockbox `struct eq_band_setting`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -66,7 +95,6 @@ pub struct DspConfig {
     pub fx_enabled: bool,
     pub eq_enabled: bool,
     pub eq_bypass: bool,
-    pub autoeq_idx: usize,
     pub eq_preamp_tenths_db: i16,
     pub eq_bands_tenths_db: [i16; 10],
     pub tape_enabled: bool,
@@ -98,6 +126,7 @@ pub struct DspConfig {
     pub flanger_depth: u8,
     pub flanger_feedback: i8,
     pub flanger_mix: u8,
+    pub speed_permille: u16,
     pub speed_pct: u16,
     pub menu_click: bool,
     pub rg_type: usize,
@@ -121,7 +150,6 @@ impl Default for DspConfig {
             fx_enabled: true,
             eq_enabled: true,
             eq_bypass: false,
-            autoeq_idx: 0,
             eq_preamp_tenths_db: 0,
             eq_bands_tenths_db: [0; 10],
             tape_enabled: false,
@@ -153,6 +181,7 @@ impl Default for DspConfig {
             flanger_depth: 60,
             flanger_feedback: 60,
             flanger_mix: 45,
+            speed_permille: 1000,
             speed_pct: 100,
             menu_click: true,
             rg_type: 1,
@@ -176,7 +205,7 @@ impl DspConfig {
     #[inline]
     pub fn is_fx_active(&self) -> bool {
         self.fx_enabled
-            && (self.speed_pct != 100
+            && (self.speed_permille != 1000
                 || self.tape_enabled
                 || self.reverb_enabled
                 || self.delay_enabled
@@ -184,15 +213,11 @@ impl DspConfig {
                 || self.flanger_enabled)
     }
 
-    pub fn apply_autoeq_preset(&mut self, idx: usize) {
-        let clamped = idx % AUTOEQ_CURVES_TENTHS.len();
-        self.autoeq_idx = clamped;
-        let (bands, preamp) = AUTOEQ_CURVES_TENTHS[clamped];
-        self.eq_bands_tenths_db = bands;
-        self.eq_preamp_tenths_db = preamp;
-        if clamped > 0 {
-            self.eq_enabled = true;
-        }
+    #[inline]
+    pub fn set_speed_permille(&mut self, permille: u16) {
+        let clamped = permille.clamp(62, 1500);
+        self.speed_permille = clamped;
+        self.speed_pct = ((clamped + 5) / 10).clamp(6, 150);
     }
 }
 
@@ -422,9 +447,6 @@ impl UipodSettings {
                 }
                 "autoeq profile" => {
                     s.autoeq_profile = val.to_string();
-                    if let Some(idx) = AUTOEQ_PRESETS.iter().position(|p| p.eq_ignore_ascii_case(val)) {
-                        s.dsp.autoeq_idx = idx;
-                    }
                 }
                 "fx enabled" => {
                     if let Some(b) = parse_bool(val) {
@@ -433,8 +455,8 @@ impl UipodSettings {
                 }
                 "fx speed" => {
                     if let Ok(pm) = val.parse::<u16>() {
-                        s.speed_permille = pm.clamp(62, 2000);
-                        s.dsp.speed_pct = ((s.speed_permille + 5) / 10).clamp(6, 200);
+                        s.speed_permille = pm.clamp(62, 1500);
+                        s.dsp.set_speed_permille(s.speed_permille);
                     }
                 }
                 "tape mode" => {
@@ -707,7 +729,12 @@ impl UipodSettings {
                 }
                 "idle poweroff" => {
                     if let Ok(v) = val.parse::<u16>() {
-                        s.idle_poweroff_sec = v;
+                        // Legacy Rockbox `config.cfg` stored `idle poweroff` in minutes (`1..=60`).
+                        s.idle_poweroff_sec = if v > 0 && v <= 60 {
+                            v.saturating_mul(60)
+                        } else {
+                            v
+                        };
                     } else if val.eq_ignore_ascii_case("off") {
                         s.idle_poweroff_sec = 0;
                     }
@@ -815,10 +842,10 @@ impl UipodSettings {
         }
 
         out.push_str(&format!("fx enabled: {}\n", fmt_on_off(self.dsp.fx_enabled)));
-        let eff_permille = if (self.speed_permille + 5) / 10 == self.dsp.speed_pct {
-            self.speed_permille
+        let eff_permille = if self.dsp.speed_permille != 1000 {
+            self.dsp.speed_permille
         } else {
-            self.dsp.speed_pct.saturating_mul(10)
+            self.speed_permille
         };
         out.push_str(&format!("fx speed: {eff_permille}\n"));
         out.push_str(&format!("tape mode: {}\n", fmt_on_off(self.dsp.tape_enabled)));

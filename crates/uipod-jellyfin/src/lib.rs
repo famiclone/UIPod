@@ -236,7 +236,10 @@ fn cache_slot() -> &'static Mutex<Option<Arc<JfCacheManager>>> {
 }
 
 fn current_cache() -> Option<Arc<JfCacheManager>> {
-    cache_slot().lock().unwrap().clone()
+    cache_slot()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
 }
 
 fn c_buf_to_string(buf: &[u8], fallback: &str) -> String {
@@ -254,7 +257,10 @@ fn write_str_to_c_buf(s: &str, out: &mut [u8]) -> usize {
         return 0;
     }
     let bytes = s.as_bytes();
-    let max_copy = bytes.len().min(out.len() - 1);
+    let mut max_copy = bytes.len().min(out.len() - 1);
+    while max_copy > 0 && !s.is_char_boundary(max_copy) {
+        max_copy -= 1;
+    }
     out[..max_copy].copy_from_slice(&bytes[..max_copy]);
     out[max_copy] = 0;
     max_copy
@@ -530,13 +536,17 @@ pub unsafe extern "C" fn tp_jellyfin_init(
     }
     let transport: Arc<dyn JfHttpTransport> = Arc::new(DefaultJfTransport);
     let mgr = JfCacheManager::new(PathBuf::from(vroot), PathBuf::from(aroot), transport);
-    *cache_slot().lock().unwrap() = Some(mgr);
+    *cache_slot().lock().unwrap_or_else(|e| e.into_inner()) = Some(mgr);
     true
 }
 
 #[no_mangle]
 pub extern "C" fn tp_jellyfin_shutdown() {
-    if let Some(mgr) = cache_slot().lock().unwrap().take() {
+    if let Some(mgr) = cache_slot()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take()
+    {
         mgr.shutdown();
     }
 }
@@ -567,7 +577,7 @@ fn apply_jf_config(mut cfg: JellyfinConfig) -> bool {
             mgr.shutdown();
             let new_mgr = JfCacheManager::new(desired_vroot, desired_aroot, transport);
             new_mgr.set_config(cfg);
-            *cache_slot().lock().unwrap() = Some(new_mgr);
+            *cache_slot().lock().unwrap_or_else(|e| e.into_inner()) = Some(new_mgr);
             return true;
         }
     }

@@ -91,9 +91,10 @@ bool tape_deck_fx_take_pause_request(void);
 void tape_deck_fx_begin_resume(void);
 void tape_deck_fx_on_seek_or_stop(void);
 
-/* Fast-Forward (+1) / Rewind (-1) / Normal (0) motor sound hook */
+/* Fast-Forward (+1) / Rewind (-1) / Normal (0) motor sound & scrub-mute hooks */
 void tape_deck_fx_set_ffmode(int dir);
 bool tape_deck_fx_ff_active(void);
+bool tape_deck_fx_scrub_active(void);
 
 /* Lock-free fast block processor for steady 1.0x playback (1 in = 1 out) */
 void tape_deck_fx_process_steady_block(const int16_t *in_interleaved,

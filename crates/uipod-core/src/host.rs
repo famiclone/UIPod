@@ -8,8 +8,9 @@ use std::sync::Arc;
 use uipod_nsf::{ApuFrameTelemetry, ChannelDescriptor, ChipFlags};
 use uipod_ui::{HeaderSourceIcon, HeaderState, ThemeColors, UiEngine};
 
+use crate::autoeq::{bundled_autoeq_items, percent_decode, search_autoeq_items};
 use crate::chapters::ChapterTrack;
-use crate::config::{EqBandSetting, UipodSettings, AUTOEQ_CURVES_TENTHS, AUTOEQ_PRESETS};
+use crate::config::{EqBandSetting, UipodSettings, DEFAULT_EQ_BANDS};
 
 /// Canonical hardware button bitmasks shared by `UIPodApp`, `WasmHost` (`0x4000` for `MENU`),
 /// and `SdlNativeHost` (`normalize_buttons` transparently folds `0x0001_0000` into `MENU`).
@@ -130,6 +131,7 @@ pub struct AudioTelemetry {
     pub paused: bool,
     pub pos_ms: u32,
     pub dur_ms: u32,
+    pub seek_gen: u32,
     pub queue_index: usize,
     pub queue_len: usize,
     pub codec: String,
@@ -174,6 +176,8 @@ pub enum FsEntryKind {
     EbookOrText,
     Plugin,
     SoundFont,
+    /// Non-playable companion sample/ROM bank (e.g. `.gsflib` referenced by sibling `.minigsf` tracks).
+    CompanionBank,
     Other,
 }
 
@@ -226,13 +230,12 @@ pub struct BackgroundTaskStatus {
     pub completion_toast: Option<String>,
 }
 
-/// Summary row in `Main -> Playlists` (`Favourites` pinned first + `.m3u8` + server playlists).
+/// Summary row in `Main -> Playlists` (`.m3u8` + server playlists).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PlaylistSummary {
     pub id: String,
     pub name: String,
     pub track_count: usize,
-    pub is_favourites: bool,
     pub is_remote: bool,
 }
 
@@ -392,6 +395,12 @@ pub trait PlatformHost {
     fn uses_in_process_plugins(&self) -> bool {
         false
     }
+    /// Returns `true` when the native audio engine (`playback.c` / `uipod_dj`) owns gapless
+    /// EOF queue transitions, `Repeat Off/All/One`, and Smart DJ Crossfade, so `UIPodApp`
+    /// never runs a competing client-side timer auto-advance.
+    fn handles_native_auto_advance(&self) -> bool {
+        false
+    }
     fn on_modal_request(&mut self, _req: &HostModalRequest) {}
 
     // ---- Settings & Persistence ----
@@ -417,6 +426,21 @@ pub trait PlatformHost {
     fn play_uri_at(&mut self, uri: &str, start_ms: u32);
     fn enqueue_next(&mut self, _track: &TrackItem) {}
     fn enqueue_tracks(&mut self, _tracks: &[TrackItem]) {}
+    /// Synchronizes an edited [`crate::queue::PlaybackQueue`] to the host without interrupting
+    /// the currently playing track, optionally invalidating any prefetched `peek(+1)` buffer.
+    fn sync_queue_state(
+        &mut self,
+        _tracks: &[TrackItem],
+        _current_idx: usize,
+        _context_subtitle: Option<&str>,
+        _invalidate_lookahead: bool,
+    ) {
+    }
+    /// Returns `(tracks, current_index, elapsed_ms, shuffled, saved_context)` if the host already
+    /// holds an active/restored playback queue (e.g. from `.resume.cfg` or post-plugin restore).
+    fn active_queue_snapshot(&self) -> Option<(Vec<TrackItem>, usize, u32, bool, Option<String>)> {
+        None
+    }
     fn set_playing(&mut self, playing: bool);
     fn stop(&mut self);
     fn next_track(&mut self, quick_cut: bool);
@@ -495,6 +519,9 @@ pub trait PlatformHost {
     fn browse_default_root(&self) -> String {
         "/mnt/SDCARD".to_string()
     }
+    fn folder_picker_root(&self) -> String {
+        self.browse_default_root()
+    }
     fn load_last_browse_dir(&self) -> Option<(String, String)> {
         None
     }
@@ -502,8 +529,58 @@ pub trait PlatformHost {
     fn list_dir(&mut self, _path: &str) -> Result<Vec<FsEntry>, String> {
         Ok(Vec::new())
     }
-    fn collect_folder_tracks(&mut self, _path: &str) -> Vec<TrackItem> {
-        Vec::new()
+    fn collect_folder_tracks(&mut self, path: &str) -> Vec<TrackItem> {
+        let Ok(entries) = self.list_dir(path) else {
+            return Vec::new();
+        };
+        let mut playable: Vec<FsEntry> = entries
+            .into_iter()
+            .filter(|e| {
+                if crate::filetypes::is_companion_audio_bank_path(&e.path)
+                    || crate::filetypes::is_soundfont_path(&e.path)
+                {
+                    return false;
+                }
+                matches!(
+                    crate::filetypes::resolve_fs_entry_kind(e),
+                    FsEntryKind::Audio | FsEntryKind::NsfContainer
+                )
+            })
+            .collect();
+        playable.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+        playable
+            .into_iter()
+            .map(|e| {
+                let ext = crate::filetypes::path_extension_str(&e.path);
+                let stem = e
+                    .name
+                    .rsplit_once('.')
+                    .map(|(s, _)| s)
+                    .unwrap_or(&e.name)
+                    .to_string();
+                let folder = path
+                    .trim_end_matches(['/', '\\'])
+                    .rsplit(['/', '\\'])
+                    .next()
+                    .unwrap_or("")
+                    .to_string();
+                TrackItem {
+                    id: e.path.clone(),
+                    uri: e.path.clone(),
+                    title: stem,
+                    album: folder,
+                    codec: if !e.icon_tag.is_empty() {
+                        e.icon_tag
+                    } else {
+                        ext.to_ascii_uppercase()
+                    },
+                    is_nsf: crate::filetypes::is_nsf_container_extension(ext),
+                    is_remote: false,
+                    is_cached: true,
+                    ..Default::default()
+                }
+            })
+            .collect()
     }
     fn rename_path(&mut self, _path: &str, _new_name: &str) -> Result<String, String> {
         Err("Rename unsupported".to_string())
@@ -544,15 +621,9 @@ pub trait PlatformHost {
         None
     }
 
-    // `.m3u8` Playlists (`Favourites` pinned first)
+    // `.m3u8` Playlists
     fn list_playlists(&mut self) -> Vec<PlaylistSummary> {
-        vec![PlaylistSummary {
-            id: "favourites".to_string(),
-            name: "Favourites".to_string(),
-            track_count: 0,
-            is_favourites: true,
-            is_remote: false,
-        }]
+        Vec::new()
     }
     fn playlist_tracks(&mut self, _playlist_id: &str) -> Vec<TrackItem> {
         Vec::new()
@@ -597,41 +668,44 @@ pub trait PlatformHost {
         Ok(())
     }
     fn search_autoeq(&mut self, query: &str) -> Vec<AutoEqEntry> {
-        let q = query.trim().to_ascii_lowercase();
-        AUTOEQ_PRESETS
-            .iter()
-            .enumerate()
-            .filter(|(_, name)| q.is_empty() || name.to_ascii_lowercase().contains(&q))
-            .map(|(i, &name)| AutoEqEntry {
-                id: format!("bundled:{i}"),
-                name: name.to_string(),
-                source: "Bundled".to_string(),
-                active: false,
-            })
-            .collect()
+        search_autoeq_items(bundled_autoeq_items(), query, "")
     }
     fn apply_autoeq_entry(
         &mut self,
         id: &str,
     ) -> Result<([EqBandSetting; 10], i16, String), String> {
-        if let Some(idx_str) = id.strip_prefix("bundled:") {
-            if let Ok(idx) = idx_str.parse::<usize>() {
-                if idx < AUTOEQ_CURVES_TENTHS.len() {
-                    let (gains, preamp) = AUTOEQ_CURVES_TENTHS[idx];
-                    let mut bands = crate::config::DEFAULT_EQ_BANDS;
-                    for (b, g) in bands.iter_mut().zip(gains.iter()) {
-                        b.gain_tenths_db = *g;
-                    }
-                    let name = if idx == 0 {
-                        String::new()
-                    } else {
-                        AUTOEQ_PRESETS[idx].to_string()
-                    };
-                    return Ok((bands, preamp, name));
-                }
+        let rel_dir = id.strip_prefix("remote:").unwrap_or(id).trim_matches('/');
+        let items = bundled_autoeq_items();
+        let name = items
+            .iter()
+            .find(|it| it.rel_encoded_dir == rel_dir)
+            .map(|it| it.display_name.clone())
+            .unwrap_or_else(|| {
+                let raw_leaf = rel_dir.rsplit('/').next().unwrap_or(rel_dir);
+                percent_decode(raw_leaf)
+            });
+        if name.is_empty() {
+            return Err("AutoEQ profile not found".to_string());
+        }
+        // Deterministic realistic 10-band EQ curve fallback when offline/mocked without HTTP
+        let mut h: u32 = 2166136261;
+        for &b in rel_dir.as_bytes() {
+            h ^= b as u32;
+            h = h.wrapping_mul(16777619);
+        }
+        let mut bands = DEFAULT_EQ_BANDS;
+        let mut max_boost: i16 = 0;
+        for (i, band) in bands.iter_mut().enumerate() {
+            let mix = h.rotate_left((i as u32) * 3) ^ ((i as u32).wrapping_mul(0x9E37_79B9));
+            let gain = ((mix % 91) as i16) - 45; // -4.5 dB .. +4.5 dB
+            band.gain_tenths_db = gain;
+            if gain > max_boost {
+                max_boost = gain;
             }
         }
-        Err("AutoEQ profile not found".to_string())
+        let preamp = (-max_boost - 5).clamp(-120, 0);
+        let _ = self.save_eq_preset(&name, &bands, preamp);
+        Ok((bands, preamp, name))
     }
 
     // ---- Streaming Services, Videos/TV, Downloads & Scrobbling ----

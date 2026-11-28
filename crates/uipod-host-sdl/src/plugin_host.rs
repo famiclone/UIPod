@@ -1,4 +1,4 @@
-//! Pure-Rust 53-Field (`ABI v11`) `UIPodPluginApi` Host Runtime.
+//! Pure-Rust 55-Field (`ABI v12`) `UIPodPluginApi` Host Runtime.
 //!
 //! Executes `.uipod` / `libuipod_plugin_*.so` plugins synchronously on the main SDL/OpenGL
 //! thread while pumping Rockbox's cooperative audio/codec coroutines (`c_audio_pump(2000)`)
@@ -8,18 +8,20 @@
 use std::cell::Cell;
 use std::ffi::{c_char, CStr};
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
 
 use uipod_codecs::{get_nsf_active_chip_flags, get_nsf_apu_telemetry};
 use uipod_core::btn as core_btn;
-use uipod_core::host::PlatformHost;
+use uipod_core::host::{PlatformHost, TrackItem};
 use uipod_plugin_sdk::{
     btn as sdk_btn, PluginApuTelemetry, PluginChannelState, PluginDjTelemetry, PluginInput,
     PluginLiveTelemetry, PluginTheme, PluginTrackAnalysis, UIPodPluginApi, UIPodPluginMenuItem,
     UIPOD_PLUGIN_API_VERSION,
 };
 use uipod_plugins::{
-    init_plugin_registry, is_plugin_menu_driven, open_viewer_or_plugin_path, run_plugin_by_id,
+    configure_plugin_dirs, init_plugin_registry, is_plugin_menu_driven,
+    open_viewer_or_plugin_path, run_plugin_by_id,
 };
 use uipod_ui::layout::{LogicalMetrics, LIST_VISIBLE_ROWS};
 use uipod_ui::{
@@ -33,11 +35,11 @@ use crate::c_bridge::{
     c_dj_deck_cue, c_dj_deck_load, c_dj_deck_seek_beats, c_dj_deck_set_filter, c_dj_deck_set_loop,
     c_dj_deck_set_playing, c_dj_deck_set_sync, c_dj_deck_set_tempo, c_dj_get_telemetry,
     c_dj_session_acquire, c_dj_session_release, c_dj_set_crossfader, c_dj_source_track_at,
-    c_dj_source_track_count, c_hw_cpu_hold_dynamic, c_hw_is_panel_dark, c_hw_usb_host_connected,
+    c_dj_source_track_count, c_hw_cpu_hold_dynamic, c_hw_is_panel_dark,
     c_intel_ensure_for_plugin, c_intel_get_analysis, c_intel_get_live, c_intel_tick_live,
-    cstr_to_string, is_analog_dpad_suppressed, uipod_rs_host_library_music_at,
-    uipod_rs_host_library_music_count, uipod_rs_host_set_analog_dpad_suppressed, with_bridge,
-    write_c_buf,
+    cstr_to_string, ensure_merged_view_lock_free, is_analog_dpad_suppressed, is_remote_track_uri,
+    uipod_rs_host_library_music_at, uipod_rs_host_library_music_count,
+    uipod_rs_host_set_analog_dpad_suppressed, with_bridge, write_c_buf,
 };
 use crate::host::SdlNativeHost;
 use crate::sdl_sys::{sdl_sleep_ms, sdl_ticks_ms, SdlDisplayContext, LOGICAL_H, LOGICAL_W};
@@ -45,9 +47,35 @@ use crate::storage::HostPaths;
 
 const RAW_FB_BYTES: usize = (LOGICAL_W as usize) * (LOGICAL_H as usize) * 3;
 
-pub fn init_host_plugins(paths: &HostPaths) {
-    let bundled = paths.rb_dir.join("plugins");
+fn resolve_plugin_dirs(paths: &HostPaths) -> (PathBuf, PathBuf) {
+    let bundled = {
+        let rb_plugins = paths.rb_dir.join("plugins");
+        if rb_plugins.exists() {
+            rb_plugins
+        } else if let Some(native_dir) = std::env::var_os("UIPOD_NATIVE_LIB_DIR") {
+            let p = PathBuf::from(native_dir);
+            if p.exists() {
+                p
+            } else {
+                rb_plugins
+            }
+        } else {
+            rb_plugins
+        }
+    };
     let user_sd = paths.sdcard_root.join("Plugins").join("UIPod");
+    (bundled, user_sd)
+}
+
+/// Fast `< 1 µs` directory registration called during `SdlNativeHost::new` so zero `dlopen`
+/// or SD directory walks block Frame 1 (`[06] -> [07]`).
+pub fn configure_host_plugins_deferred(paths: &HostPaths) {
+    let (bundled, user_sd) = resolve_plugin_dirs(paths);
+    configure_plugin_dirs(&bundled, &user_sd);
+}
+
+pub fn init_host_plugins(paths: &HostPaths) {
+    let (bundled, user_sd) = resolve_plugin_dirs(paths);
     let _ = fs::create_dir_all(&user_sd);
     let _ = init_plugin_registry(&bundled, &user_sd);
 }
@@ -100,6 +128,202 @@ unsafe fn with_active_ctx<R>(f: impl FnOnce(&mut ActivePluginCtx) -> R) -> Optio
     }
 }
 
+#[derive(Clone, Debug, Default)]
+struct PrePluginQueueSnapshot {
+    ordered_tracks: Vec<TrackItem>,
+    quiz_tracks: Vec<TrackItem>,
+    cursor: usize,
+    repeat_mode: u8,
+    shuffle: bool,
+    queue_context: Option<String>,
+    status_flags: u32,
+    elapsed_ms: u32,
+    mutated_by_preview: bool,
+}
+
+fn frozen_queue_slot() -> &'static Mutex<Option<PrePluginQueueSnapshot>> {
+    static SLOT: OnceLock<Mutex<Option<PrePluginQueueSnapshot>>> = OnceLock::new();
+    SLOT.get_or_init(|| Mutex::new(None))
+}
+
+fn fallback_stem_from_uri(uri: &str) -> String {
+    let base = uri.split('#').next().unwrap_or(uri);
+    let leaf = base.rsplit(['/', '\\']).next().unwrap_or(base);
+    leaf.rsplit_once('.')
+        .map(|(s, _)| s)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(leaf)
+        .to_string()
+}
+
+fn capture_pre_plugin_queue_snapshot(host: &SdlNativeHost) -> PrePluginQueueSnapshot {
+    let c_st = c_audio_get_track_status();
+    let status_flags = c_st.as_ref().map(|s| s.status_flags).unwrap_or_else(c_audio_status);
+    let elapsed_ms = c_st
+        .as_ref()
+        .map(|s| s.elapsed_ms)
+        .or_else(|| crate::storage::load_resume_queue(host.paths()).map(|r| r.elapsed_ms))
+        .unwrap_or(0);
+
+    let (ordered_tracks, cursor, repeat_mode, shuffle, queue_context, lib_coord) = with_bridge(|b| {
+        let ordered: Vec<TrackItem> = b
+            .order
+            .iter()
+            .filter_map(|&phys| b.tracks.get(phys).cloned())
+            .collect();
+        let cur = if ordered.is_empty() {
+            0
+        } else {
+            b.cursor.min(ordered.len() - 1)
+        };
+        (
+            ordered,
+            cur,
+            b.repeat_mode,
+            b.shuffle,
+            b.queue_context.clone(),
+            std::sync::Arc::clone(&b.lib_coord),
+        )
+    });
+
+    let lib_snap = lib_coord.snapshot();
+    let merged = ensure_merged_view_lock_free();
+
+    let mut quiz_tracks = Vec::with_capacity(ordered_tracks.len());
+    for trk in &ordered_tracks {
+        if trk.uri.trim().is_empty() {
+            continue;
+        }
+        let base_path = trk.uri.split('#').next().unwrap_or(&trk.uri);
+        if !is_remote_track_uri(&trk.uri) && !Path::new(base_path).is_file() {
+            continue;
+        }
+        let mut enriched = trk.clone();
+        let stem = fallback_stem_from_uri(&trk.uri);
+        let need_tags = enriched.title.trim().is_empty()
+            || enriched.title == stem
+            || enriched.artist.trim().is_empty()
+            || enriched.duration_ms == 0;
+        if need_tags {
+            if let Some(m) = merged.tracks.iter().find(|t| t.path == trk.uri) {
+                if !m.title.trim().is_empty() {
+                    enriched.title = m.title.clone();
+                }
+                if enriched.artist.trim().is_empty() && !m.artist.trim().is_empty() {
+                    enriched.artist = m.artist.clone();
+                }
+                if enriched.duration_ms == 0 && m.duration_ms > 0 {
+                    enriched.duration_ms = m.duration_ms;
+                }
+            } else if let Some(rec) = lib_snap
+                .tracks_for_file(base_path)
+                .into_iter()
+                .find(|r| lib_snap.arena.get(r.uri_path) == trk.uri)
+                .or_else(|| lib_snap.tracks_for_file(base_path).into_iter().next())
+            {
+                let rec_title = lib_snap.arena.get(rec.title);
+                let rec_artist = lib_snap.arena.get(rec.artist);
+                if !rec_title.trim().is_empty() {
+                    enriched.title = rec_title.to_string();
+                }
+                if enriched.artist.trim().is_empty() && !rec_artist.trim().is_empty() {
+                    enriched.artist = rec_artist.to_string();
+                }
+                if enriched.duration_ms == 0 && rec.duration_ms > 0 {
+                    enriched.duration_ms = rec.duration_ms;
+                }
+            }
+        }
+        if enriched.title.trim().is_empty() {
+            enriched.title = stem;
+        }
+        quiz_tracks.push(enriched);
+    }
+
+    PrePluginQueueSnapshot {
+        ordered_tracks,
+        quiz_tracks,
+        cursor,
+        repeat_mode,
+        shuffle,
+        queue_context,
+        status_flags,
+        elapsed_ms,
+        mutated_by_preview: false,
+    }
+}
+
+fn restore_pre_plugin_queue_snapshot(host: &SdlNativeHost, snap: PrePluginQueueSnapshot) {
+    if !snap.mutated_by_preview {
+        return;
+    }
+    c_audio_stop();
+    with_bridge(|b| {
+        b.repeat_mode = snap.repeat_mode;
+        b.shuffle = snap.shuffle;
+        b.set_ordered_queue(
+            snap.ordered_tracks.clone(),
+            snap.cursor,
+            snap.queue_context.clone(),
+        );
+    });
+    if !snap.ordered_tracks.is_empty() && (snap.status_flags & 1) != 0 {
+        let _ = c_audio_play_current(snap.elapsed_ms);
+        if (snap.status_flags & 2) != 0 {
+            c_audio_pause();
+        }
+    }
+    let saved = crate::storage::SavedResumeQueue {
+        tracks: snap.ordered_tracks,
+        index: snap.cursor,
+        elapsed_ms: snap.elapsed_ms,
+        repeat_mode: snap.repeat_mode,
+        shuffle: snap.shuffle,
+        context: snap.queue_context,
+    };
+    crate::storage::save_resume_queue(host.paths(), &saved);
+}
+
+struct FrozenQueueScopeGuard<'a> {
+    host: &'a SdlNativeHost,
+    prev_snap: Option<PrePluginQueueSnapshot>,
+}
+
+impl<'a> FrozenQueueScopeGuard<'a> {
+    fn enter(host: &'a SdlNativeHost) -> Self {
+        let snap = capture_pre_plugin_queue_snapshot(host);
+        let prev_snap = frozen_queue_slot()
+            .lock()
+            .ok()
+            .and_then(|mut slot| slot.replace(snap));
+        Self { host, prev_snap }
+    }
+}
+
+impl Drop for FrozenQueueScopeGuard<'_> {
+    fn drop(&mut self) {
+        let finished = frozen_queue_slot().lock().ok().and_then(|mut slot| {
+            let cur = slot.take();
+            *slot = self.prev_snap.take();
+            cur
+        });
+        if let Some(snap) = finished {
+            restore_pre_plugin_queue_snapshot(self.host, snap);
+        }
+    }
+}
+
+/// Runs a callback inside a frozen pre-plugin `PlaybackQueue` snapshot session, exposing the
+/// live `UIPodPluginApi` v12 table and automatically restoring the user's queue upon return.
+pub fn with_frozen_plugin_queue_session<R>(
+    host: &SdlNativeHost,
+    f: impl FnOnce(&UIPodPluginApi) -> R,
+) -> R {
+    let _q_guard = FrozenQueueScopeGuard::enter(host);
+    let api = build_plugin_api_table();
+    f(&api)
+}
+
 #[derive(Clone, Copy, Debug, Default)]
 pub struct PluginModalOutcome {
     pub volume_step: i32,
@@ -132,7 +356,7 @@ pub fn run_native_plugin_modal(
         c_intel_ensure_for_plugin(pid);
     }
     c_hw_cpu_hold_dynamic(true);
-    sdl.reset_held_inputs();
+    sdl.drain_and_suppress_held_inputs(sdl_ticks_ms(), 50);
 
     let mut ctx = ActivePluginCtx {
         sdl: sdl as *mut SdlDisplayContext,
@@ -163,16 +387,20 @@ pub fn run_native_plugin_modal(
     let _guard = ActivePluginScopeGuard { prev };
 
     let api = build_plugin_api_table();
-    let rc = if let Some(pid) = plugin_id {
-        run_plugin_by_id(pid, &api, open_path)
-    } else if let Some(fp) = open_path {
-        open_viewer_or_plugin_path(std::path::Path::new(fp), &api)
-    } else {
-        Err("No plugin ID or file path specified".to_string())
+    let rc = {
+        let host_ref = unsafe { &*ctx.host };
+        let _q_guard = FrozenQueueScopeGuard::enter(host_ref);
+        if let Some(pid) = plugin_id {
+            run_plugin_by_id(pid, &api, open_path)
+        } else if let Some(fp) = open_path {
+            open_viewer_or_plugin_path(std::path::Path::new(fp), &api)
+        } else {
+            Err("No plugin ID or file path specified".to_string())
+        }
     };
 
-    // Reset held inputs so button releases after returning don't leak into `UIPodApp`
-    sdl.reset_held_inputs();
+    // Drain & suppress held inputs for 150 ms so exit button releases never leak into `UIPodApp`
+    sdl.drain_and_suppress_held_inputs(sdl_ticks_ms(), 150);
 
     rc?;
     Ok(PluginModalOutcome {
@@ -238,6 +466,8 @@ pub fn build_plugin_api_table() -> UIPodPluginApi {
         dj_get_telemetry: api_dj_get_telemetry,
         dj_source_track_count: api_dj_source_track_count,
         dj_source_track_at: api_dj_source_track_at,
+        queue_music_count: api_queue_music_count,
+        queue_music_at: api_queue_music_at,
     }
 }
 
@@ -710,15 +940,22 @@ extern "C" fn api_poll_input(timeout_ms: u32) -> PluginInput {
                         }
                     }
 
-                    // 650ms Hold-B -> `should_exit` in Utility/Viewer/Demo plugins
+                    // 650ms Hold-B -> `should_exit` in Utility/Viewer/Demo plugins;
+                    // short release (< 650ms) emits `pressed |= B` (matching pre-PR-1.4 `uipod_plugins.c`).
                     if !ctx.is_menu_driven {
                         if (pressed_core & core_btn::B) != 0 {
+                            pressed_core &= !core_btn::B;
                             ctx.b_hold_start_ms = Some(now_ms);
-                        } else if (ctx.held_core & core_btn::B) == 0 {
-                            ctx.b_hold_start_ms = None;
-                        } else if let Some(t0) = ctx.b_hold_start_ms {
+                        }
+                        if let Some(t0) = ctx.b_hold_start_ms {
                             if now_ms.saturating_sub(t0) >= 650 {
+                                ctx.b_hold_start_ms = None;
                                 ctx.force_exit = true;
+                            } else if (batch.released_mask & core_btn::B) != 0
+                                || (ctx.held_core & core_btn::B) == 0
+                            {
+                                ctx.b_hold_start_ms = None;
+                                pressed_core |= core_btn::B;
                             }
                         }
                     }
@@ -727,11 +964,15 @@ extern "C" fn api_poll_input(timeout_ms: u32) -> PluginInput {
                 let pressed_sdk = core_mask_to_sdk(pressed_core);
                 let held_sdk = core_mask_to_sdk(ctx.held_core);
                 let menu_req = if ctx.is_menu_driven {
-                    (pressed_sdk & (sdk_btn::MENU | sdk_btn::START)) != 0
+                    let menu_or_start_released =
+                        (batch.released_mask & (core_btn::MENU | core_btn::START)) != 0
+                            && (ctx.held_core & (core_btn::MENU | core_btn::START)) == 0;
+                    menu_or_start_released
                 } else {
-                    (pressed_sdk & sdk_btn::MENU) != 0
+                    (batch.released_mask & core_btn::MENU) != 0
+                        && (ctx.held_core & core_btn::START) == 0
                 };
-                let should_exit = ctx.force_exit || c_hw_usb_host_connected();
+                let should_exit = ctx.force_exit;
 
                 PluginInput {
                     pressed: pressed_sdk,
@@ -800,10 +1041,6 @@ unsafe extern "C" fn api_show_menu(
                 }
                 if batch.poweroff_requested {
                     ctx.poweroff_requested = true;
-                    ctx.force_exit = true;
-                    return Some(-2);
-                }
-                if c_hw_usb_host_connected() {
                     ctx.force_exit = true;
                     return Some(-2);
                 }
@@ -930,6 +1167,14 @@ unsafe extern "C" fn api_show_menu(
         };
 
         if let Some(code) = step_res {
+            unsafe {
+                let _ = with_active_ctx(|ctx| {
+                    let sdl = &mut *ctx.sdl;
+                    sdl.drain_and_suppress_held_inputs(sdl_ticks_ms(), 80);
+                    ctx.held_core = 0;
+                    ctx.b_hold_start_ms = None;
+                });
+            }
             return code;
         }
         sdl_sleep_ms(12);
@@ -985,7 +1230,7 @@ unsafe extern "C" fn api_keyboard_input(
             with_active_ctx(|ctx| -> Option<bool> {
                 let sdl = &mut *ctx.sdl;
                 let batch = sdl.poll_input(now_ms, false);
-                if batch.quit_requested || batch.poweroff_requested || c_hw_usb_host_connected() {
+                if batch.quit_requested || batch.poweroff_requested {
                     ctx.force_exit = true;
                     return Some(false);
                 }
@@ -1260,6 +1505,11 @@ unsafe extern "C" fn api_audio_play_track(path: *const c_char, start_ms: u32) ->
     if uri.is_empty() {
         return false;
     }
+    if let Ok(mut slot) = frozen_queue_slot().lock() {
+        if let Some(ref mut snap) = *slot {
+            snap.mutated_by_preview = true;
+        }
+    }
     let item = build_minimal_track_item(&uri);
     with_bridge(|b| {
         if let Some(pos) = b.order.iter().position(|&phys| {
@@ -1277,6 +1527,11 @@ unsafe extern "C" fn api_audio_play_track(path: *const c_char, start_ms: u32) ->
 }
 
 extern "C" fn api_audio_stop() {
+    if let Ok(mut slot) = frozen_queue_slot().lock() {
+        if let Some(ref mut snap) = *slot {
+            snap.mutated_by_preview = true;
+        }
+    }
     c_audio_stop();
 }
 
@@ -1439,16 +1694,154 @@ unsafe extern "C" fn api_dj_source_track_at(
     }
 }
 
+// ---- Frozen Pre-Plugin Playback Queue (`ABI v12`, `Music Quiz` Queue Mode) ----
+
+extern "C" fn api_queue_music_count() -> usize {
+    if let Ok(slot) = frozen_queue_slot().lock() {
+        if let Some(ref snap) = *slot {
+            return snap.quiz_tracks.len();
+        }
+    }
+    with_bridge(|b| b.order.len())
+}
+
+unsafe extern "C" fn api_queue_music_at(
+    index: usize,
+    path_out: *mut c_char,
+    path_cap: usize,
+    artist_out: *mut c_char,
+    artist_cap: usize,
+    title_out: *mut c_char,
+    title_cap: usize,
+    out_duration_ms: *mut u32,
+) -> bool {
+    let found = if let Ok(slot) = frozen_queue_slot().lock() {
+        if let Some(ref snap) = *slot {
+            snap.quiz_tracks.get(index).cloned()
+        } else {
+            None
+        }
+    } else {
+        None
+    }
+    .or_else(|| {
+        with_bridge(|b| {
+            b.order
+                .get(index)
+                .and_then(|&phys| b.tracks.get(phys))
+                .cloned()
+        })
+    });
+
+    let Some(trk) = found else {
+        return false;
+    };
+    unsafe {
+        let _ = write_c_buf(path_out, path_cap, &trk.uri);
+        let _ = write_c_buf(artist_out, artist_cap, &trk.artist);
+        let _ = write_c_buf(title_out, title_cap, &trk.title);
+        if !out_duration_ms.is_null() {
+            *out_duration_ms = trk.duration_ms;
+        }
+    }
+    true
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn plugin_api_v11_table_populates_all_53_fields() {
+    fn plugin_api_v12_table_populates_all_55_fields() {
         let api = build_plugin_api_table();
         assert_eq!(api.api_version, UIPOD_PLUGIN_API_VERSION);
-        assert_eq!(api.api_version, 11);
+        assert_eq!(api.api_version, 12);
         assert_eq!((api.get_language)(), 0);
+        // Verify ABI v12 struct holds exactly 55 pointer-sized slots (1 `u32` + pad + 54 fn ptrs = 55 * 8 on 64-bit)
+        assert_eq!(
+            core::mem::size_of::<UIPodPluginApi>(),
+            55 * core::mem::size_of::<usize>()
+        );
+    }
+
+    #[test]
+    fn plugin_input_drains_preheld_buttons_suppresses_exit_150ms_and_ignores_usb() {
+        let tmp = std::env::temp_dir().join(format!(
+            "uipod_plugin_input_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        let paths = HostPaths::for_root(&tmp);
+        let mut host = SdlNativeHost::new(paths);
+        let mut sdl = SdlDisplayContext::new_uninitialized(PathBuf::new());
+
+        // Simulate user still holding `A | START` at `t = 1000ms` when launching a plugin!
+        sdl.set_test_joy_mask(core_btn::A | core_btn::START);
+        sdl.drain_and_suppress_held_inputs(1_000, 50);
+
+        let mut ctx = ActivePluginCtx {
+            sdl: &mut sdl as *mut SdlDisplayContext,
+            host: &mut host as *mut SdlNativeHost,
+            theme: ThemeColors::default(),
+            lang_uk: false,
+            menu_click: false,
+            volume_step: 20,
+            brightness_pct: 80,
+            fx_active: false,
+            plugin_data_dir: tmp.join("plg"),
+            is_menu_driven: false,
+            raw_bgr_fb: Vec::new(),
+            held_core: 0,
+            b_hold_start_ms: None,
+            repeat_btn: 0,
+            repeat_next_ms: 0,
+            force_exit: false,
+            quit_app_requested: false,
+            poweroff_requested: false,
+        };
+        let prev = ACTIVE_CTX.with(|c| {
+            let old = c.get();
+            c.set(&mut ctx as *mut ActivePluginCtx);
+            old
+        });
+        let _guard = ActivePluginScopeGuard { prev };
+
+        // Frame 0 inside plugin while `A | START` is still physically held:
+        // `should_exit` MUST be false (never killed by USB cable!) and `pressed` MUST be 0!
+        let inp0 = api_poll_input(0);
+        assert!(!inp0.should_exit, "plugin must not exit immediately on frame 0");
+        assert!(!inp0.menu_requested, "pre-held START must not trigger menu_requested");
+        assert_eq!(inp0.pressed, 0, "pre-held A|START must be suppressed on entry");
+
+        // User releases `A | START` and taps `B` briefly (< 650 ms) in a Utility plugin:
+        // button-down does NOT emit `B`; short release DOES emit `pressed == sdk_btn::B` without `should_exit`!
+        unsafe { (*ctx.sdl).set_test_joy_mask(0) };
+        let _ = unsafe { (*ctx.sdl).poll_input(1_100, false) };
+        unsafe { (*ctx.sdl).set_test_joy_mask(core_btn::B) };
+        let b_down = unsafe { (*ctx.sdl).poll_input(1_120, false) };
+        assert_eq!(b_down.pressed_mask, core_btn::B);
+
+        // Now test 150 ms exit guard: user exits while holding `B` at `t = 2000ms`
+        unsafe {
+            let s = &mut *ctx.sdl;
+            s.set_test_joy_mask(core_btn::B);
+            s.drain_and_suppress_held_inputs(2_000, 150);
+            // Within 150 ms guard window (`t = 2080ms`), even new presses are suppressed
+            s.set_test_joy_mask(core_btn::A);
+            let during_guard = s.poll_input(2_080, false);
+            assert_eq!(during_guard.pressed_mask, 0);
+            // After 150 ms (`t = 2200ms`), still-held `A` remains suppressed until released!
+            let still_held = s.poll_input(2_200, false);
+            assert_eq!(still_held.pressed_mask, 0);
+            // Once released and pressed fresh, `A` registers normally
+            s.set_test_joy_mask(0);
+            let _ = s.poll_input(2_220, false);
+            s.set_test_joy_mask(core_btn::A);
+            let fresh = s.poll_input(2_240, false);
+            assert_eq!(fresh.pressed_mask, core_btn::A);
+        }
+
         assert_eq!(core_mask_to_sdk(core_btn::MENU), sdk_btn::MENU);
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

@@ -36,8 +36,10 @@ fn parse_bool(val: &str, default_val: bool) -> bool {
 }
 
 fn strip_prefix_ci<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
-    if s.len() >= prefix.len() && s[..prefix.len()].eq_ignore_ascii_case(prefix) {
-        Some(&s[prefix.len()..])
+    let sb = s.as_bytes();
+    let pb = prefix.as_bytes();
+    if sb.len() >= pb.len() && pb.is_ascii() && sb[..pb.len()].eq_ignore_ascii_case(pb) {
+        s.get(pb.len()..)
     } else {
         None
     }
@@ -49,7 +51,7 @@ fn trim_surrounding_quotes(s: &str) -> &str {
         && ((bytes[0] == b'"' && bytes[bytes.len() - 1] == b'"')
             || (bytes[0] == b'\'' && bytes[bytes.len() - 1] == b'\''))
     {
-        &s[1..s.len() - 1]
+        s.get(1..s.len() - 1).unwrap_or(s)
     } else {
         s
     }

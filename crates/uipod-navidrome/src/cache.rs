@@ -449,13 +449,18 @@ impl CacheManager {
     }
 
     pub fn get_config(&self) -> NavidromeConfig {
-        self.shared.0.lock().unwrap().config.clone()
+        self.shared.0.lock().unwrap_or_else(|e| e.into_inner()).config.clone()
+    }
+
+    pub fn set_config_no_evict(&self, cfg: NavidromeConfig) {
+        let mut st = self.shared.0.lock().unwrap_or_else(|e| e.into_inner());
+        st.config = cfg;
     }
 
     pub fn set_config(&self, cfg: NavidromeConfig) {
         let limit_mb = cfg.cache_limit_mb;
         {
-            let mut st = self.shared.0.lock().unwrap();
+            let mut st = self.shared.0.lock().unwrap_or_else(|e| e.into_inner());
             st.config = cfg;
         }
         if limit_mb > 0 {
@@ -469,7 +474,7 @@ impl CacheManager {
             return false;
         }
         let snapshot = {
-            let mut st = self.shared.0.lock().unwrap();
+            let mut st = self.shared.0.lock().unwrap_or_else(|e| e.into_inner());
             if !st.pinned.insert(local_path.to_path_buf()) {
                 return true;
             }
@@ -479,11 +484,11 @@ impl CacheManager {
     }
 
     pub fn is_pinned(&self, local_path: &Path) -> bool {
-        self.shared.0.lock().unwrap().pinned.contains(local_path)
+        self.shared.0.lock().unwrap_or_else(|e| e.into_inner()).pinned.contains(local_path)
     }
 
     pub fn is_busy(&self) -> bool {
-        !self.shared.0.lock().unwrap().in_flight.is_empty()
+        !self.shared.0.lock().unwrap_or_else(|e| e.into_inner()).in_flight.is_empty()
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -595,7 +600,7 @@ impl CacheManager {
                 }
             }
 
-            let mut st = self.shared.0.lock().unwrap();
+            let mut st = self.shared.0.lock().unwrap_or_else(|e| e.into_inner());
             if Self::file_ready(local_path) {
                 return Ok(());
             }
@@ -635,7 +640,7 @@ impl CacheManager {
         );
 
         {
-            let mut st = self.shared.0.lock().unwrap();
+            let mut st = self.shared.0.lock().unwrap_or_else(|e| e.into_inner());
             st.in_flight.remove(local_path);
             if let Err(ref e) = res {
                 st.recent_err = Some((local_path.to_path_buf(), e.clone()));
@@ -677,7 +682,7 @@ impl CacheManager {
         if dest.as_os_str().is_empty() || Self::file_ready(&dest) {
             return;
         }
-        let mut st = self.shared.0.lock().unwrap();
+        let mut st = self.shared.0.lock().unwrap_or_else(|e| e.into_inner());
         let already_queued = st.bg_queue.iter().any(|job| match job {
             BgJob::FetchCover { dest_path, .. } => dest_path == &dest,
             BgJob::PrefetchTrack { cover_dest, .. } => cover_dest == &dest,
@@ -695,7 +700,7 @@ impl CacheManager {
     /// Replace stale upcoming-track prefetches with the new next 1-3 tracks in the queue,
     /// while preserving any queued Subsonic scrobbles.
     pub fn set_prefetch_targets(&self, targets: Vec<(PathBuf, String, String)>) {
-        let mut st = self.shared.0.lock().unwrap();
+        let mut st = self.shared.0.lock().unwrap_or_else(|e| e.into_inner());
         st.bg_queue
             .retain(|job| matches!(job, BgJob::Scrobble { .. } | BgJob::FetchCover { .. }));
         let mut seen_paths = HashSet::new();
@@ -740,7 +745,7 @@ impl CacheManager {
         if song_id.is_empty() {
             return;
         }
-        let mut st = self.shared.0.lock().unwrap();
+        let mut st = self.shared.0.lock().unwrap_or_else(|e| e.into_inner());
         st.last_scrobbled_song.clear();
         Self::push_priority_job(
             &mut st.bg_queue,
@@ -762,7 +767,7 @@ impl CacheManager {
         if played_secs < threshold {
             return;
         }
-        let mut st = self.shared.0.lock().unwrap();
+        let mut st = self.shared.0.lock().unwrap_or_else(|e| e.into_inner());
         if st.last_scrobbled_song == song_id {
             return;
         }
@@ -778,7 +783,7 @@ impl CacheManager {
     }
 
     fn pinned_snapshot(&self) -> (HashSet<PathBuf>, HashSet<PathBuf>) {
-        let pinned_files = self.shared.0.lock().unwrap().pinned.clone();
+        let pinned_files = self.shared.0.lock().unwrap_or_else(|e| e.into_inner()).pinned.clone();
         let mut pinned_dirs = HashSet::new();
         for p in &pinned_files {
             if Self::file_ready(p) {
@@ -831,7 +836,7 @@ impl CacheManager {
     /// while preserving explicitly `Download`ed tracks and their album `cover.jpg`.
     pub fn clear_cache(&self) -> bool {
         {
-            let mut st = self.shared.0.lock().unwrap();
+            let mut st = self.shared.0.lock().unwrap_or_else(|e| e.into_inner());
             st.bg_queue
                 .retain(|job| matches!(job, BgJob::Scrobble { .. }));
         }
@@ -1063,9 +1068,9 @@ impl CacheManager {
     ) {
         loop {
             let (job, cfg) = {
-                let mut st = shared.0.lock().unwrap();
+                let mut st = shared.0.lock().unwrap_or_else(|e| e.into_inner());
                 while st.bg_queue.is_empty() && !st.shutdown {
-                    st = shared.1.wait(st).unwrap();
+                    st = shared.1.wait(st).unwrap_or_else(|e| e.into_inner());
                 }
                 if st.shutdown {
                     break;
@@ -1122,7 +1127,7 @@ impl CacheManager {
                     }
 
                     let should_dl = {
-                        let mut st = shared.0.lock().unwrap();
+                        let mut st = shared.0.lock().unwrap_or_else(|e| e.into_inner());
                         if Self::file_ready(&local_path) || st.in_flight.contains(&local_path) {
                             false
                         } else {
@@ -1142,7 +1147,7 @@ impl CacheManager {
                         );
                         let ok = res.is_ok();
                         {
-                            let mut st = shared.0.lock().unwrap();
+                            let mut st = shared.0.lock().unwrap_or_else(|e| e.into_inner());
                             st.in_flight.remove(&local_path);
                             if let Err(e) = res {
                                 st.recent_err = Some((local_path.clone(), e));
@@ -1162,7 +1167,7 @@ impl CacheManager {
 impl Drop for CacheManager {
     fn drop(&mut self) {
         {
-            let mut st = self.shared.0.lock().unwrap();
+            let mut st = self.shared.0.lock().unwrap_or_else(|e| e.into_inner());
             st.shutdown = true;
             self.shared.1.notify_all();
         }
@@ -1347,7 +1352,7 @@ mod tests {
         mgr.notify_track_played("song1", 150, 200); // deduplicated!
 
         thread::sleep(Duration::from_millis(80));
-        let sc = mock.scrobbles.lock().unwrap().clone();
+        let sc = mock.scrobbles.lock().unwrap_or_else(|e| e.into_inner()).clone();
         assert_eq!(sc.len(), 2);
         assert!(!sc[0].1); // Now Playing
         assert!(sc[1].1); // Scrobbled once

@@ -596,21 +596,23 @@ pub unsafe extern "C" fn uipod_rs_library_load_nsf_indexed(
         subs[n].fade_ms = 0;
         subs[n].loop_point_ms = r.loop_point_ms;
 
-        subs[n].title.fill(0);
-        let tit = snap.arena.get(r.title).as_bytes();
-        let tn = tit.len().min(subs[n].title.len() - 1);
-        subs[n].title[..tn].copy_from_slice(&tit[..tn]);
+        let copy_utf8_c = |dst: &mut [u8], src: &str| {
+            dst.fill(0);
+            if dst.is_empty() || src.is_empty() {
+                return;
+            }
+            let mut end = src.len().min(dst.len() - 1);
+            while end > 0 && !src.is_char_boundary(end) {
+                end -= 1;
+            }
+            dst[..end].copy_from_slice(&src.as_bytes()[..end]);
+        };
+
+        copy_utf8_c(&mut subs[n].title, snap.arena.get(r.title));
 
         if n == 0 {
-            hdr.game_title.fill(0);
-            let alb = snap.arena.get(r.album).as_bytes();
-            let an = alb.len().min(hdr.game_title.len() - 1);
-            hdr.game_title[..an].copy_from_slice(&alb[..an]);
-
-            hdr.artist.fill(0);
-            let art = snap.arena.get(r.artist).as_bytes();
-            let arn = art.len().min(hdr.artist.len() - 1);
-            hdr.artist[..arn].copy_from_slice(&art[..arn]);
+            copy_utf8_c(&mut hdr.game_title, snap.arena.get(r.album));
+            copy_utf8_c(&mut hdr.artist, snap.arena.get(r.artist));
 
             hdr.chip_flags = r.chip_flags;
         }

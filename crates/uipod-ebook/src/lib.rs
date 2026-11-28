@@ -259,9 +259,11 @@ pub fn clean_stem_title(file_name: &str) -> String {
         .next()
         .unwrap_or(file_name)
         .trim();
-    let lower = leaf.to_ascii_lowercase();
-    if lower.ends_with(".fb2.zip") && leaf.len() > 8 {
-        return leaf[..leaf.len() - 8].to_string();
+    let lb = leaf.as_bytes();
+    if lb.len() > 8 && lb[lb.len() - 8..].eq_ignore_ascii_case(b".fb2.zip") {
+        if let Some(stem) = leaf.get(..leaf.len() - 8) {
+            return stem.to_string();
+        }
     }
     if let Some((stem, ext)) = leaf.rsplit_once('.') {
         if !stem.is_empty() && matches!(ext.to_ascii_lowercase().as_str(), "epub" | "fb2" | "mobi" | "prc" | "azw" | "md") {
