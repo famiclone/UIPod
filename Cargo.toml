@@ -7,6 +7,7 @@ members = [
     "crates/uipod-codecs",
     "crates/uipod-nsf",
     "crates/uipod-dj",
+    "crates/uipod-audio",
     "crates/uipod-track-intel",
     "crates/uipod-net",
     "crates/uipod-navidrome",

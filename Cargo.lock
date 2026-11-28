@@ -784,6 +784,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "uipod-audio"
+version = "0.1.0"
+dependencies = [
+ "symphonia",
+ "uipod-codecs",
+ "uipod-core",
+ "uipod-dj",
+ "uipod-nsf",
+ "uipod-plugin-sdk",
+ "uipod-track-intel",
+]
+
+[[package]]
 name = "uipod-codecs"
 version = "0.1.0"
 dependencies = [
