@@ -13,14 +13,63 @@ mod rhythm;
 use std::path::Path;
 
 use rhythm::{BeatClock, BeatFrameInput, BeatStep};
+use uipod_plugin_sdk::ui::{
+    show_context_menu_step, HelpControl, MenuDirOutcome, NativeConfirmPopup, PluginHelpContent,
+    PopupAction,
+};
 use uipod_plugin_sdk::{
-    btn, uipod_declare_plugin, FontWeight, HostContext, MenuItem, MenuOutcome, PluginCategory,
+    btn, uipod_declare_plugin, FontWeight, HostContext, MenuItem, PluginCategory,
     PluginKind, PluginTheme, TextAlign, CONTENT_TOP_Y,
 };
 
 const PLUGIN_ID: &str = "beat_stack";
 const SAVE_FILE: &str = "beat_stack_save.bin";
 const SAVE_MAGIC: &[u8; 4] = b"BST1";
+
+const BEAT_STACK_HELP: PluginHelpContent = PluginHelpContent {
+    title_en: "Beat Stack — Help",
+    title_uk: "Біт Стек — Довідка",
+    controls: &[
+        HelpControl {
+            key_en: "Left / Right",
+            key_uk: "Вліво / Вправо",
+            action_en: "Move & push single crate",
+            action_uk: "Рух і штовхання ящика",
+        },
+        HelpControl {
+            key_en: "B",
+            key_uk: "B",
+            action_en: "Jump vertically",
+            action_uk: "Вертикальний стрибок",
+        },
+        HelpControl {
+            key_en: "L1 / R1 or B+←/→",
+            key_uk: "L1 / R1 або B+←/→",
+            action_en: "Diagonal leap onto crate",
+            action_uk: "Діагональний стрибок",
+        },
+        HelpControl {
+            key_en: "L2 / R2",
+            key_uk: "L2 / R2",
+            action_en: "Previous / Next track",
+            action_uk: "Попередній / Наступний трек",
+        },
+        HelpControl {
+            key_en: "Start / Menu",
+            key_uk: "Start / Menu",
+            action_en: "Pause, sync & difficulty",
+            action_uk: "Пауза, синхр. та складність",
+        },
+    ],
+    rules_en: &[
+        "Push crates into 2×2+ matching color squares or a full 12-crate floor row.",
+        "Armed crate groups detonate on Strong Beats (1 & 3); dodge falling crates!",
+    ],
+    rules_uk: &[
+        "Збирайте ящики одного типу у квадрати 2×2+ або повний ряд із 12 ящиків.",
+        "Групи вибухають на Сильні долі (1 і 3); уникайте падіння ящиків на голову!",
+    ],
+};
 
 pub const GRID_COLS: usize = 12;
 pub const GRID_ROWS: usize = 7;
@@ -43,8 +92,6 @@ struct LayoutSpec {
     frame_radius: f32,
     wall_stroke: f32,
     thin_stroke: f32,
-    hint_card_h: f32,
-    hint_radius: f32,
 
     // Proportional ratios relative to computed square `tile` size
     crane_zone_ratio: f32,
@@ -57,14 +104,10 @@ struct LayoutSpec {
     min_tile: f32,
     max_tile: f32,
 
-    // Typography tokens (`Geologica`)
-    font_banner_lg: f32,
-    font_banner_sm: f32,
+    // Typography tokens (`Geologica` — main-app font scale)
     font_hud_val: f32,
     font_hud_lbl: f32,
     font_callout: f32,
-    font_hint_main: f32,
-    font_hint_sub: f32,
 }
 
 const SPEC: LayoutSpec = LayoutSpec {
@@ -72,13 +115,11 @@ const SPEC: LayoutSpec = LayoutSpec {
     outer_top_offset: 8.0,
     outer_bottom_pad: 12.0,
     hud_gap_y: 10.0,
-    hud_bar_h: 56.0,
+    hud_bar_h: 68.0,
     hud_radius: 10.0,
     frame_radius: 8.0,
     wall_stroke: 3.5,
     thin_stroke: 2.0,
-    hint_card_h: 48.0,
-    hint_radius: 8.0,
 
     crane_zone_ratio: 1.50,
     floor_plate_ratio: 0.28,
@@ -90,13 +131,9 @@ const SPEC: LayoutSpec = LayoutSpec {
     min_tile: 26.0,
     max_tile: 70.0,
 
-    font_banner_lg: 32.0,
-    font_banner_sm: 18.0,
-    font_hud_val: 22.0,
-    font_hud_lbl: 13.0,
-    font_callout: 22.0,
-    font_hint_main: 13.5,
-    font_hint_sub: 12.5,
+    font_hud_val: 28.0,
+    font_hud_lbl: 20.0,
+    font_callout: 26.0,
 };
 
 #[derive(Clone, Copy, Debug)]
@@ -2167,8 +2204,9 @@ fn draw_worker(
 }
 
 fn draw_game_frame(
-    ctx: &HostContext<'_>,
+    ctx: &mut HostContext<'_>,
     game: &BeatStackGame,
+    lose_popup: &NativeConfirmPopup,
     track_badge: &str,
     music_playing: bool,
 ) {
@@ -2322,11 +2360,11 @@ fn draw_game_frame(
     if let Some(ref co) = game.callout {
         let cx = lay.grid_x + co.col_center * tile;
         let cy = lay.grid_y + co.row_y * tile;
-        let tw = ctx.measure_text(&co.text, SPEC.font_callout, FontWeight::Bold) + 20.0;
-        ctx.fill_rect(cx - tw * 0.5, cy - 16.0, tw, 30.0, 7.0, t.fg);
+        let tw = ctx.measure_text(&co.text, SPEC.font_callout, FontWeight::Bold) + 24.0;
+        ctx.fill_rect(cx - tw * 0.5, cy - 18.0, tw, 36.0, 8.0, t.fg);
         ctx.draw_text(
             cx,
-            cy - 1.0,
+            cy,
             &co.text,
             SPEC.font_callout,
             FontWeight::Bold,
@@ -2335,48 +2373,7 @@ fn draw_game_frame(
         );
     }
 
-    // 9. Concise 2-Line Onboarding Rules Hint Banner (fades after first clear or toggle via X / Pause)
-    if game.show_hint && game.lose_reason.is_none() {
-        let hw = (lay.grid_w - 20.0).max(260.0);
-        let hx = lay.grid_x + (lay.grid_w - hw) * 0.5;
-        let hy = lay.grid_y + 6.0;
-        ctx.fill_rect(hx, hy, hw, SPEC.hint_card_h, SPEC.hint_radius, t.bg);
-        ctx.stroke_rect(
-            hx,
-            hy,
-            hw,
-            SPEC.hint_card_h,
-            SPEC.hint_radius,
-            SPEC.thin_stroke,
-            t.fg2,
-        );
-        ctx.draw_text(
-            hx + hw * 0.5,
-            hy + 16.0,
-            ctx.tr(
-                "Push crates into 2×2 matching squares or a full floor row — matches explode on the strong beat!",
-                "Складай ящики у квадрати 2×2 або повний ряд підлоги — вибух на сильну долю!",
-            ),
-            SPEC.font_hint_main,
-            FontWeight::SemiBold,
-            TextAlign::Center,
-            t.fg,
-        );
-        ctx.draw_text(
-            hx + hw * 0.5,
-            hy + 35.0,
-            ctx.tr(
-                "B: Jump · L1/R1: Diag Jump · START: Pause",
-                "B: Стрибок · L1/R1: Діаг. стрибок · START: Пауза",
-            ),
-            SPEC.font_hint_sub,
-            FontWeight::Medium,
-            TextAlign::Center,
-            t.fg2,
-        );
-    }
-
-    // 10. Compact Floor HUD Strip (`SCORE`, `HIGH`, `CHAIN ×N`, `BPM` Strong-Beat Pulse)
+    // 9. Compact Floor HUD Strip (`SCORE`, `HIGH`, `CHAIN ×N`, `BPM` Strong-Beat Pulse)
     ctx.fill_rect(
         lay.hud_x,
         lay.hud_y,
@@ -2396,8 +2393,8 @@ fn draw_game_frame(
     );
 
     let col_w = lay.hud_w / 4.0;
-    let lbl_y = lay.hud_y + 16.0;
-    let val_y = lay.hud_y + 39.0;
+    let lbl_y = lay.hud_y + 20.0;
+    let val_y = lay.hud_y + 48.0;
 
     // Slot 1: SCORE
     let c0 = lay.hud_x + col_w * 0.5;
@@ -2443,7 +2440,7 @@ fn draw_game_frame(
 
     // Slot 3: CHAIN ×N & WAVE
     let c2 = lay.hud_x + col_w * 2.5;
-    let wave_lbl = format!("{} {} · CHAIN", ctx.tr("W", "ХВ"), game.wave);
+    let wave_lbl = format!("{} {} · {}", ctx.tr("W", "ХВ"), game.wave, ctx.tr("CHAIN", "СЕРІЯ"));
     ctx.draw_text(
         c2,
         lbl_y,
@@ -2471,7 +2468,7 @@ fn draw_game_frame(
     } else if music_playing {
         ctx.tr("LIVE AUDIO", "ЖИВИЙ ЗВУК")
     } else {
-        ctx.tr("INTERNAL CLOCK", "ВНУТР. РИТМ")
+        ctx.tr("120 BPM", "120 BPM")
     };
     ctx.draw_text(
         c3,
@@ -2484,9 +2481,9 @@ fn draw_game_frame(
     );
     let bpm_str = format!("{:.0} BPM", game.last_beat.effective_bpm.round());
     let bpm_w = ctx.measure_text(&bpm_str, SPEC.font_hud_val, FontWeight::Bold);
-    let pip_r = 4.5 + game.bpm_pulse * 2.0 + game.strong_pulse * 2.8;
+    let pip_r = 5.0 + game.bpm_pulse * 2.0 + game.strong_pulse * 2.8;
     ctx.fill_circle(
-        c3 - bpm_w * 0.5 - 12.0,
+        c3 - bpm_w * 0.5 - 14.0,
         val_y,
         pip_r,
         if game.strong_pulse > 0.35 || game.bpm_pulse > 0.55 {
@@ -2511,59 +2508,9 @@ fn draw_game_frame(
         ctx.draw_line(dx, lay.hud_y + 10.0, dx, lay.hud_y + lay.hud_h - 10.0, 1.5, t.fg1);
     }
 
-    // 11. Game Over Banner Overlay
-    if let Some(reason) = game.lose_reason {
-        let card_w = (lay.grid_w * 0.76).clamp(320.0, 520.0);
-        let card_h = 168.0;
-        let card_x = lay.grid_x + (lay.grid_w - card_w) * 0.5;
-        let card_y = lay.grid_y + (lay.grid_h - card_h) * 0.5;
-
-        ctx.fill_rect(card_x, card_y, card_w, card_h, 14.0, t.bg);
-        ctx.stroke_rect(card_x, card_y, card_w, card_h, 14.0, 4.0, t.fg);
-
-        let headline = match reason {
-            LoseReason::Crushed => ctx.tr("CRUSHED!", "ПРИДАВИЛО!"),
-            LoseReason::ShaftJammed => ctx.tr("SHAFT JAMMED!", "ШАХТУ ЗАБЛОКОВАНО!"),
-        };
-        ctx.draw_text(
-            card_x + card_w * 0.5,
-            card_y + 44.0,
-            headline,
-            SPEC.font_banner_lg,
-            FontWeight::Bold,
-            TextAlign::Center,
-            t.fg,
-        );
-
-        let stats = format!(
-            "{}: {}   ·   {}: ×{}",
-            ctx.tr("Score", "Рахунок"),
-            game.score,
-            ctx.tr("Max Chain", "Макс. ланцюг"),
-            game.max_chain
-        );
-        ctx.draw_text(
-            card_x + card_w * 0.5,
-            card_y + 92.0,
-            &stats,
-            SPEC.font_banner_sm,
-            FontWeight::SemiBold,
-            TextAlign::Center,
-            t.fg2,
-        );
-
-        ctx.draw_text(
-            card_x + card_w * 0.5,
-            card_y + 134.0,
-            ctx.tr(
-                "A: Play Again  ·  START: Pause / Quit",
-                "A: Ще раз  ·  START: Пауза / Вихід",
-            ),
-            15.0,
-            FontWeight::Medium,
-            TextAlign::Center,
-            t.fg,
-        );
+    // 10. Native Game Over Modal Popup
+    if lose_popup.open {
+        lose_popup.draw_w(ctx, t, win_w, win_h);
     }
 
     ctx.present();
@@ -2592,8 +2539,9 @@ fn truncate_badge(ctx: &HostContext<'_>, raw: &str, max_px: f32) -> String {
 // ============================================================================
 
 fn run_pause_menu(
-    ctx: &HostContext<'_>,
+    ctx: &mut HostContext<'_>,
     game: &mut BeatStackGame,
+    lose_popup: &mut NativeConfirmPopup,
     clock: &mut BeatClock,
 ) -> bool {
     let mut sel = 0usize;
@@ -2610,11 +2558,6 @@ fn run_pause_menu(
             Difficulty::Overtime => ctx.tr("Overtime", "Хардкор"),
         };
         let sync_lbl = format!("+{} ms", SYNC_OFFSETS_MS[game.prefs.latency_idx]);
-        let hint_lbl = if game.show_hint {
-            ctx.tr("On", "Увімк.")
-        } else {
-            ctx.tr("Off", "Вимк.")
-        };
 
         let items = [
             MenuItem::action(ctx.tr("Resume", "Продовжити")),
@@ -2622,58 +2565,68 @@ fn run_pause_menu(
             MenuItem::action(music_lbl),
             MenuItem::option(ctx.tr("Difficulty", "Складність"), diff_lbl),
             MenuItem::option(ctx.tr("Audio Sync", "Синхронізація"), &sync_lbl),
-            MenuItem::option(ctx.tr("Rules Hint", "Підказка"), hint_lbl),
+            MenuItem::submenu(ctx.tr("Help", "Довідка")),
             MenuItem::action(ctx.tr("Quit", "Вихід")),
         ];
 
         let menu_title = ctx.tr("Beat Stack", "Біт Стек");
-        match ctx.show_menu(menu_title, &items, sel) {
-            MenuOutcome::Cancelled => return false,
-            MenuOutcome::ForceExit => return true,
-            MenuOutcome::Selected(idx) => {
-                sel = idx;
-                match idx {
-                    0 => return false,
-                    1 => {
-                        let seed = ctx.ticks_ms() ^ 0xB3A7_57AC;
-                        game.restart(seed);
-                        clock.reset_full();
-                        return false;
-                    }
-                    2 => {
-                        if ctx.audio_status() == 0 {
-                            let cnt = ctx.library_track_count();
-                            if cnt > 0 {
-                                let pick = (ctx.ticks_ms() as usize) % cnt;
-                                if let Some(lt) = ctx.library_track_at(pick) {
-                                    let _ = ctx.audio_play_track(&lt.path, 0);
-                                }
-                            }
-                        } else {
-                            ctx.audio_toggle_play_pause();
-                        }
-                    }
-                    3 => {
-                        game.prefs.difficulty = match game.prefs.difficulty {
-                            Difficulty::Shift => Difficulty::Foreman,
-                            Difficulty::Foreman => Difficulty::Overtime,
-                            Difficulty::Overtime => Difficulty::Shift,
-                        };
-                        game.prefs.save(ctx);
-                    }
-                    4 => {
-                        game.prefs.latency_idx =
-                            (game.prefs.latency_idx + 1) % SYNC_OFFSETS_MS.len();
-                        clock.set_audio_latency_sec(game.prefs.latency_sec());
-                        game.prefs.save(ctx);
-                    }
-                    5 => {
-                        game.show_hint = !game.show_hint;
-                        game.hint_pinned = game.show_hint;
-                    }
-                    _ => return true,
+        let Some(outcome) =
+            show_context_menu_step(ctx, menu_title, &items, &mut sel, 5, &BEAT_STACK_HELP)
+        else {
+            continue;
+        };
+        match outcome {
+            MenuDirOutcome::Cancelled => return false,
+            MenuDirOutcome::ForceExit => return true,
+            MenuDirOutcome::Activated { index, dir } => match index {
+                0 => return false,
+                1 if dir >= 0 => {
+                    let seed = ctx.ticks_ms() ^ 0xB3A7_57AC;
+                    lose_popup.close();
+                    game.restart(seed);
+                    clock.reset_full();
+                    return false;
                 }
-            }
+                2 if dir >= 0 => {
+                    if ctx.audio_status() == 0 {
+                        let cnt = ctx.library_track_count();
+                        if cnt > 0 {
+                            let pick = (ctx.ticks_ms() as usize) % cnt;
+                            if let Some(lt) = ctx.library_track_at(pick) {
+                                let _ = ctx.audio_play_track(&lt.path, 0);
+                            }
+                        }
+                    } else {
+                        ctx.audio_toggle_play_pause();
+                    }
+                }
+                1 | 2 => {}
+                3 => {
+                    game.prefs.difficulty = match (game.prefs.difficulty, dir < 0) {
+                        (Difficulty::Shift, false) | (Difficulty::Overtime, true) => {
+                            Difficulty::Foreman
+                        }
+                        (Difficulty::Foreman, false) | (Difficulty::Shift, true) => {
+                            Difficulty::Overtime
+                        }
+                        (Difficulty::Overtime, false) | (Difficulty::Foreman, true) => {
+                            Difficulty::Shift
+                        }
+                    };
+                    game.prefs.save(ctx);
+                }
+                4 => {
+                    let n = SYNC_OFFSETS_MS.len();
+                    game.prefs.latency_idx = if dir < 0 {
+                        (game.prefs.latency_idx + n - 1) % n
+                    } else {
+                        (game.prefs.latency_idx + 1) % n
+                    };
+                    clock.set_audio_latency_sec(game.prefs.latency_sec());
+                    game.prefs.save(ctx);
+                }
+                _ => return true,
+            },
         }
     }
 }
@@ -2687,6 +2640,7 @@ fn run_beat_stack(ctx: &mut HostContext<'_>, _file_path: Option<&Path>) -> i32 {
     let mut clock = BeatClock::new(prefs.latency_sec());
 
     let mut game = BeatStackGame::new(prefs, ctx.ticks_ms() ^ 0x57AC_CA7E);
+    let mut lose_popup = NativeConfirmPopup::default();
 
     let mut last_frame_ms = ctx.ticks_ms();
     let mut last_track_poll_ms = 0u64;
@@ -2708,7 +2662,7 @@ fn run_beat_stack(ctx: &mut HostContext<'_>, _file_path: Option<&Path>) -> i32 {
 
         // `START` / `MENU` opens Pause Menu (`B` & `Hold B` NEVER exit gameplay!)
         if inp.menu_requested {
-            if run_pause_menu(ctx, &mut game, &mut clock) {
+            if run_pause_menu(ctx, &mut game, &mut lose_popup, &mut clock) {
                 game.prefs.save(ctx);
                 return 0;
             }
@@ -2725,10 +2679,19 @@ fn run_beat_stack(ctx: &mut HostContext<'_>, _file_path: Option<&Path>) -> i32 {
             last_track_poll_ms = 0;
         }
 
-        // Quick restart with A on Game Over
-        if game.lose_reason.is_some() && inp.pressed(btn::A) {
-            game.restart(now_ms ^ 0x9E37_79B9);
-            clock.reset_full();
+        if lose_popup.open {
+            match lose_popup.handle_input(inp.pressed) {
+                PopupAction::Selected(0) => {
+                    lose_popup.close();
+                    game.restart(now_ms ^ 0x9E37_79B9);
+                    clock.reset_full();
+                }
+                PopupAction::Selected(_) => {
+                    game.prefs.save(ctx);
+                    return 0;
+                }
+                PopupAction::None | PopupAction::Moved | PopupAction::Cancelled => {}
+            }
         }
 
         // Poll active background track metadata ~4x per second
@@ -2798,22 +2761,24 @@ fn run_beat_stack(ctx: &mut HostContext<'_>, _file_path: Option<&Path>) -> i32 {
         };
 
         let mut move_dir = 0;
-        if inp.held(btn::LEFT) {
-            move_dir -= 1;
-        }
-        if inp.held(btn::RIGHT) {
-            move_dir += 1;
+        if !lose_popup.open {
+            if inp.held(btn::LEFT) {
+                move_dir -= 1;
+            }
+            if inp.held(btn::RIGHT) {
+                move_dir += 1;
+            }
         }
 
         let frame_inp = FrameInput {
             move_dir,
-            press_left: inp.pressed(btn::LEFT),
-            press_right: inp.pressed(btn::RIGHT),
-            jump_b: inp.pressed(btn::B),
-            held_b: inp.held(btn::B),
-            diag_left: inp.pressed(btn::L),
-            diag_right: inp.pressed(btn::R),
-            toggle_hint: inp.pressed(btn::X),
+            press_left: !lose_popup.open && inp.pressed(btn::LEFT),
+            press_right: !lose_popup.open && inp.pressed(btn::RIGHT),
+            jump_b: !lose_popup.open && inp.pressed(btn::B),
+            held_b: !lose_popup.open && inp.held(btn::B),
+            diag_left: !lose_popup.open && inp.pressed(btn::L),
+            diag_right: !lose_popup.open && inp.pressed(btn::R),
+            toggle_hint: false,
         };
 
         game.step(
@@ -2828,12 +2793,34 @@ fn run_beat_stack(ctx: &mut HostContext<'_>, _file_path: Option<&Path>) -> i32 {
             ctx.is_ukrainian(),
         );
 
+        if let Some(reason) = game.lose_reason {
+            if !lose_popup.open {
+                let headline = match reason {
+                    LoseReason::Crushed => ctx.tr("Crushed!", "Придавило!"),
+                    LoseReason::ShaftJammed => ctx.tr("Shaft Jammed!", "Шахту заблоковано!"),
+                };
+                let stats = format!(
+                    "{}: {}  •  {}: {}  •  ×{}",
+                    ctx.tr("Score", "Рахунок"),
+                    game.score,
+                    ctx.tr("High", "Рекорд"),
+                    game.prefs.hi_score.max(game.score),
+                    game.max_chain
+                );
+                lose_popup.open_result(
+                    headline,
+                    &stats,
+                    &[ctx.tr("New Game", "Нова гра"), ctx.tr("Quit", "Вихід")],
+                );
+            }
+        }
+
         if game.prefs.hi_score > prev_saved_hi {
             prev_saved_hi = game.prefs.hi_score;
             game.prefs.save(ctx);
         }
 
-        draw_game_frame(ctx, &game, &track_badge, music_playing);
+        draw_game_frame(ctx, &game, &lose_popup, &track_badge, music_playing);
 
         let spent_ms = ctx.ticks_ms().saturating_sub(now_ms);
         if spent_ms < 16 {

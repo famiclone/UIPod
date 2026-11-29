@@ -10,7 +10,11 @@ pub mod solver;
 use std::path::Path;
 
 use uipod_plugin_sdk::puzzle_kit::{
-     fmt_clock_sec, HudAudioState, KeyRepeat, NativeMenuDesc, NativeMenuRow, PluginCanvas,
+    fmt_clock_sec, HudAudioState, KeyRepeat, NativeMenuDesc, NativeMenuRow, PluginCanvas,
+};
+use uipod_plugin_sdk::ui::{
+    begin_screen, label_continue, label_exit, label_help, label_new_game, run_help_modal,
+    HelpControl, NativeConfirmPopup, PluginHelpContent, PluginHelpModal, PopupAction,
 };
 use uipod_plugin_sdk::{btn, HostContext, MenuDirOutcome, MenuItem, PluginTheme};
 
@@ -23,12 +27,32 @@ const SAVE_MAGIC: &[u8; 4] = b"USD1";
 const MAX_UNDO: usize = 128;
 const QUICK_DIAL_HOLD_MS: u32 = 155;
 
+pub const SUDOKU_HELP: PluginHelpContent = PluginHelpContent {
+    title_en: "Sudoku",
+    title_uk: "Судоку",
+    controls: &[
+        HelpControl::new("D-Pad", "Хрестовина", "Move cell cursor", "Перемістити курсор"),
+        HelpControl::new("L1 / R1", "L1 / R1", "Select brush digit 1–9", "Вибрати цифру 1–9"),
+        HelpControl::new("A / Hold A", "A / Тримати A", "Stamp digit or 3x3 Quick-Dial", "Ввід цифри або 3x3 набір"),
+        HelpControl::same_key("X", "Toggle Ink / Pencil Notes", "Режим Ввід / Нотатки"),
+        HelpControl::same_key("Y", "Clear cell or Undo move", "Очистити клітинку / Скасувати"),
+        HelpControl::same_key("SELECT", "Smart Hint", "Розумна підказка"),
+    ],
+    rules_en: &[
+        "Fill every row, column, and 3x3 box with digits 1–9 without repeats.",
+        "Every generated puzzle has an exact unique solution.",
+    ],
+    rules_uk: &[
+        "Заповніть кожен рядок, стовпчик і блок 3x3 цифрами 1–9 без повторів.",
+        "Кожна згенерована головоломка має єдиний правильний розв'язок.",
+    ],
+};
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SudokuModal {
     None,
     Pause { sel: usize },
     NewGame { sel: usize },
-    Solved { sel: usize },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -88,6 +112,9 @@ pub struct SudokuApp {
     pub solved: bool,
     pub best_times_sec: [u32; 4],
     pub modal: SudokuModal,
+    pub help_modal: PluginHelpModal,
+    pub result_popup: NativeConfirmPopup,
+    pub uk_locale: bool,
     undo_stack: Vec<UndoEntry>,
     dial: Option<HoldDialState>,
     sec_accum_ms: u32,
@@ -114,6 +141,9 @@ impl SudokuApp {
             solved: false,
             best_times_sec: [0; 4],
             modal: SudokuModal::None,
+            help_modal: PluginHelpModal::new(),
+            result_popup: NativeConfirmPopup::new(),
+            uk_locale: false,
             undo_stack: Vec::with_capacity(MAX_UNDO),
             dial: None,
             sec_accum_ms: 0,
@@ -121,6 +151,53 @@ impl SudokuApp {
         };
         app.snap_cursor_to_open_cell();
         app
+    }
+
+    pub fn set_uk(&mut self, uk: bool) {
+        if self.uk_locale != uk {
+            self.uk_locale = uk;
+            if self.result_popup.open {
+                let sel = self.result_popup.selected;
+                self.open_solved_popup();
+                self.result_popup.selected = sel;
+            }
+        }
+    }
+
+    fn open_solved_popup(&mut self) {
+        let uk = self.uk_locale;
+        let clock = fmt_clock_sec(self.elapsed_sec);
+        let best_sec = self.best_times_sec[self.difficulty as usize];
+        let best = if best_sec > 0 {
+            fmt_clock_sec(best_sec)
+        } else {
+            "—".to_string()
+        };
+        let stats = if uk {
+            format!(
+                "{}  •  Час: {clock}  •  Рекорд: {best}",
+                self.difficulty.title(true)
+            )
+        } else {
+            format!(
+                "{}  •  Time: {clock}  •  Best: {best}",
+                self.difficulty.title(false)
+            )
+        };
+        let buttons = vec![
+            label_new_game(uk).to_string(),
+            (if uk { "Складність" } else { "Difficulty" }).to_string(),
+            label_exit(uk).to_string(),
+        ];
+        self.result_popup.open_result(
+            if uk {
+                "Судоку розв'язано!"
+            } else {
+                "Puzzle Solved!"
+            },
+            stats,
+            buttons,
+        );
     }
 
     pub fn start_new_puzzle(&mut self, difficulty: Difficulty, salt: u64) {
@@ -140,6 +217,8 @@ impl SudokuApp {
         self.elapsed_sec = 0;
         self.solved = false;
         self.modal = SudokuModal::None;
+        self.help_modal.close();
+        self.result_popup.close();
         self.undo_stack.clear();
         self.dial = None;
         self.sec_accum_ms = 0;
@@ -212,6 +291,7 @@ impl SudokuApp {
             if *slot == 0 || self.elapsed_sec < *slot {
                 *slot = self.elapsed_sec.max(1);
             }
+            self.open_solved_popup();
         }
     }
 
@@ -258,6 +338,7 @@ impl SudokuApp {
         self.cursor_row = entry.cell_idx / 9;
         self.cursor_col = entry.cell_idx % 9;
         self.solved = false;
+        self.result_popup.close();
         self.conflicts = compute_conflicts(&self.grid);
         true
     }
@@ -340,9 +421,48 @@ impl SudokuApp {
         menu_requested: bool,
         salt: u64,
     ) -> StepOutcome {
+        if self.help_modal.open {
+            self.dial = None;
+            if menu_requested {
+                self.help_modal.close();
+            } else {
+                self.help_modal
+                    .handle_input(pressed, &SUDOKU_HELP, self.uk_locale);
+            }
+            return StepOutcome::Continue;
+        }
+
         if self.modal != SudokuModal::None {
             self.dial = None;
             return self.step_modal(pressed, menu_requested, salt);
+        }
+
+        if self.result_popup.open {
+            self.dial = None;
+            if menu_requested || (pressed & (btn::START | btn::MENU)) != 0 {
+                self.result_popup.close();
+                self.modal = SudokuModal::Pause { sel: 0 };
+                return StepOutcome::Continue;
+            }
+            match self.result_popup.handle_input(pressed) {
+                PopupAction::Selected(0) => {
+                    self.start_new_puzzle(self.difficulty, salt);
+                    return StepOutcome::StateMutated;
+                }
+                PopupAction::Selected(1) => {
+                    self.result_popup.close();
+                    self.modal = SudokuModal::NewGame {
+                        sel: self.difficulty as usize,
+                    };
+                    return StepOutcome::Continue;
+                }
+                PopupAction::Selected(_) => return StepOutcome::Exit,
+                PopupAction::Cancelled => {
+                    self.result_popup.close();
+                    return StepOutcome::Continue;
+                }
+                PopupAction::Moved | PopupAction::None => return StepOutcome::Continue,
+            }
         }
 
         if !self.solved {
@@ -400,8 +520,8 @@ impl SudokuApp {
 
         if (pressed & btn::A) != 0 {
             if self.solved {
-                self.start_new_puzzle(self.difficulty, salt);
-                return StepOutcome::StateMutated;
+                self.open_solved_popup();
+                return StepOutcome::Continue;
             }
             let cur = self.cursor_row * 9 + self.cursor_col;
             if self.given[cur] == 0 {
@@ -483,8 +603,8 @@ impl SudokuApp {
     fn step_modal(&mut self, pressed: u32, menu_requested: bool, salt: u64) -> StepOutcome {
         let count = match self.modal {
             SudokuModal::None => return StepOutcome::Continue,
-            SudokuModal::Pause { .. } | SudokuModal::NewGame { .. } => 4,
-            SudokuModal::Solved { .. } => 3,
+            SudokuModal::Pause { .. } => 5,
+            SudokuModal::NewGame { .. } => 4,
         };
 
         if menu_requested || (pressed & (btn::B | btn::START | btn::MENU)) != 0 {
@@ -502,9 +622,7 @@ impl SudokuApp {
                 1
             };
             match &mut self.modal {
-                SudokuModal::Pause { sel }
-                | SudokuModal::NewGame { sel }
-                | SudokuModal::Solved { sel } => {
+                SudokuModal::Pause { sel } | SudokuModal::NewGame { sel } => {
                     *sel = (*sel + delta) % count;
                 }
                 SudokuModal::None => {}
@@ -537,6 +655,11 @@ impl SudokuApp {
                         StepOutcome::Continue
                     }
                 }
+                3 => {
+                    self.modal = SudokuModal::None;
+                    self.help_modal.open();
+                    StepOutcome::Continue
+                }
                 _ => StepOutcome::Exit,
             },
             SudokuModal::NewGame { sel } => {
@@ -544,37 +667,27 @@ impl SudokuApp {
                 self.start_new_puzzle(diff, salt);
                 StepOutcome::StateMutated
             }
-            SudokuModal::Solved { sel } => match sel {
-                0 => {
-                    self.start_new_puzzle(self.difficulty, salt);
-                    StepOutcome::StateMutated
-                }
-                1 => {
-                    self.modal = SudokuModal::NewGame {
-                        sel: self.difficulty as usize,
-                    };
-                    StepOutcome::Continue
-                }
-                _ => StepOutcome::Exit,
-            },
             SudokuModal::None => StepOutcome::Continue,
         }
     }
 
     #[inline]
     pub fn is_menu_open(&self) -> bool {
-        self.modal != SudokuModal::None
+        self.modal != SudokuModal::None && !self.help_modal.open
     }
 
     pub fn set_menu_sel(&mut self, sel: usize) {
         match &mut self.modal {
-            SudokuModal::Pause { sel: s } | SudokuModal::NewGame { sel: s } => *s = sel.min(3),
-            SudokuModal::Solved { sel: s } => *s = sel.min(2),
+            SudokuModal::Pause { sel: s } => *s = sel.min(4),
+            SudokuModal::NewGame { sel: s } => *s = sel.min(3),
             SudokuModal::None => {}
         }
     }
 
     pub fn native_menu(&self, uk: bool) -> Option<NativeMenuDesc> {
+        if self.help_modal.open {
+            return None;
+        }
         let fmt_best = |sec: u32| -> String {
             if sec > 0 {
                 fmt_clock_sec(sec)
@@ -587,12 +700,13 @@ impl SudokuApp {
             SudokuModal::Pause { sel } => Some(NativeMenuDesc {
                 title: (if uk { "Судоку" } else { "Sudoku" }).to_string(),
                 rows: vec![
-                    NativeMenuRow::action(if uk { "Продовжити" } else { "Continue" }),
-                    NativeMenuRow::submenu(if uk { "Нова гра" } else { "New Game" }),
+                    NativeMenuRow::action(label_continue(uk)),
+                    NativeMenuRow::submenu(label_new_game(uk)),
                     NativeMenuRow::action(if uk { "Скасувати" } else { "Undo" }),
-                    NativeMenuRow::action(if uk { "Вихід" } else { "Exit" }),
+                    NativeMenuRow::submenu(label_help(uk)),
+                    NativeMenuRow::action(label_exit(uk)),
                 ],
-                sel: sel.min(3),
+                sel: sel.min(4),
             }),
             SudokuModal::NewGame { sel } => Some(NativeMenuDesc {
                 title: (if uk {
@@ -608,19 +722,6 @@ impl SudokuApp {
                     NativeMenuRow::option(Difficulty::Expert.title(uk), fmt_best(self.best_times_sec[3])),
                 ],
                 sel: sel.min(3),
-            }),
-            SudokuModal::Solved { sel } => Some(NativeMenuDesc {
-                title: (if uk { "Судоку" } else { "Sudoku" }).to_string(),
-                rows: vec![
-                    NativeMenuRow::action(if uk { "Нова гра" } else { "New Puzzle" }),
-                    NativeMenuRow::submenu(if uk {
-                        "Змінити складність"
-                    } else {
-                        "Change Difficulty"
-                    }),
-                    NativeMenuRow::action(if uk { "Вихід" } else { "Exit" }),
-                ],
-                sel: sel.min(2),
             }),
         }
     }
@@ -726,6 +827,9 @@ impl SudokuApp {
             solved,
             best_times_sec,
             modal: SudokuModal::None,
+            help_modal: PluginHelpModal::new(),
+            result_popup: NativeConfirmPopup::new(),
+            uk_locale: false,
             undo_stack: Vec::new(),
             dial: None,
             sec_accum_ms: 0,
@@ -740,6 +844,7 @@ pub fn run_sudoku(ctx: &mut HostContext<'_>, _file: Option<&Path>) -> i32 {
         .load_plugin_data(PLUGIN_ID, SAVE_KEY)
         .and_then(|b| SudokuApp::deserialize(&b))
         .unwrap_or_else(|| SudokuApp::new(boot_ms ^ 0x5D0C_7788_1234_9ABC));
+    app.set_uk(ctx.is_ukrainian());
 
     let mut cache = SudokuRenderCache::default();
     let mut audio = HudAudioState::default();
@@ -747,6 +852,7 @@ pub fn run_sudoku(ctx: &mut HostContext<'_>, _file: Option<&Path>) -> i32 {
     let mut prev_ms = boot_ms;
 
     loop {
+        app.set_uk(ctx.is_ukrainian());
         while let Some(menu) = app.native_menu(ctx.is_ukrainian()) {
             let sdk_items: Vec<MenuItem<'_>> = menu
                 .rows
@@ -763,6 +869,16 @@ pub fn run_sudoku(ctx: &mut HostContext<'_>, _file: Option<&Path>) -> i32 {
                 .collect();
             match ctx.show_menu_dir(&menu.title, &sdk_items, menu.sel) {
                 MenuDirOutcome::Activated { index, dir } => {
+                    if matches!(app.modal, SudokuModal::Pause { .. }) && index == 3 && dir >= 0 {
+                        app.set_menu_sel(3);
+                        if run_help_modal(ctx, &SUDOKU_HELP) {
+                            let _ = ctx.save_plugin_data(PLUGIN_ID, SAVE_KEY, &app.serialize());
+                            return 0;
+                        }
+                        prev_ms = ctx.ticks_ms();
+                        repeater.reset();
+                        continue;
+                    }
                     app.set_menu_sel(index);
                     let mask = if dir < 0 {
                         btn::LEFT
@@ -802,10 +918,14 @@ pub fn run_sudoku(ctx: &mut HostContext<'_>, _file: Option<&Path>) -> i32 {
         prev_ms = now_ms;
 
         audio.sync_from_host(ctx, now_ms);
-        let t = ctx.theme();
         let uk = ctx.is_ukrainian();
-
-        ctx.begin_frame(t.bg, false, ctx.tr("Sudoku", "Судоку"));
+        app.set_uk(uk);
+        let hdr_title = if app.help_modal.open {
+            SUDOKU_HELP.header_title(uk)
+        } else {
+            ctx.tr("Sudoku", "Судоку").to_string()
+        };
+        let t = begin_screen(ctx, &hdr_title);
         app.render(ctx, t, &audio, &mut cache, now_ms, uk);
         ctx.present();
 
@@ -925,5 +1045,70 @@ mod tests {
         assert_eq!(restored.notes, app.notes);
         assert_eq!(restored.best_times_sec, [120, 245, 0, 610]);
         assert!(restored.conflicts[open_idx]);
+    }
+
+    #[test]
+    fn centered_playfield_system_header_and_help_menu_contract() {
+        use crate::render::{SudokuRenderCache, LAYOUT};
+        let board_left = LAYOUT.grid_x;
+        let board_right = LAYOUT.grid_x + LAYOUT.grid_px;
+        assert!(
+            (board_left - (1024.0 - board_right)).abs() <= 4.0,
+            "Sudoku playfield not centered: left={board_left}, right_margin={}",
+            1024.0 - board_right
+        );
+
+        let mut app = SudokuApp::new(2026);
+        app.step(16, btn::START, 0, true, 1);
+        let desc = app.native_menu(false).expect("pause menu open");
+        assert!(desc.rows.iter().any(|r| r.label == "Help"));
+
+        struct CheckCanvas {
+            header_title: Option<String>,
+            min_fsz: f32,
+        }
+        impl PluginCanvas for CheckCanvas {
+            fn fill_rect(&mut self, _: f32, _: f32, _: f32, _: f32, _: f32, _: u32) {}
+            fn stroke_rect(&mut self, _: f32, _: f32, _: f32, _: f32, _: f32, _: f32, _: u32) {}
+            fn fill_circle(&mut self, _: f32, _: f32, _: f32, _: u32) {}
+            fn draw_line(&mut self, _: f32, _: f32, _: f32, _: f32, _: f32, _: u32) {}
+            fn draw_text(
+                &mut self,
+                _: f32,
+                y: f32,
+                text: &str,
+                font_size: f32,
+                _: uipod_plugin_sdk::FontWeight,
+                _: uipod_plugin_sdk::TextAlign,
+                _: u32,
+            ) -> f32 {
+                if y < 100.0 && font_size == 48.0 {
+                    self.header_title = Some(text.to_string());
+                }
+                self.min_fsz = self.min_fsz.min(font_size);
+                (text.len() as f32) * font_size * 0.5
+            }
+            fn measure_text(&mut self, text: &str, font_size: f32, _: uipod_plugin_sdk::FontWeight) -> f32 {
+                (text.len() as f32) * font_size * 0.5
+            }
+            fn draw_rgba_image(&mut self, _: u64, _: u32, _: u32, _: &[u8], _: f32, _: f32, _: f32, _: f32, _: f32) {}
+        }
+
+        let app_live = SudokuApp::new(2026);
+        let mut canvas = CheckCanvas {
+            header_title: None,
+            min_fsz: 999.0,
+        };
+        let mut cache = SudokuRenderCache::default();
+        app_live.render(
+            &mut canvas,
+            PluginTheme { bg: 0xD8E2CE, fg: 0x162014, fg1: 0xA6B59B, fg2: 0x4E6147 },
+            &HudAudioState::default(),
+            &mut cache,
+            0,
+            false,
+        );
+        assert_eq!(canvas.header_title.as_deref(), Some("Sudoku"));
+        assert!(canvas.min_fsz >= 18.0, "unexpected micro-font {}", canvas.min_fsz);
     }
 }

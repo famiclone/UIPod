@@ -1,79 +1,8 @@
-//! Shared 4-shade `1024x768` canvas abstraction, HUD ticker + 4-bar audio meter,
-//! 2x2 Bayer ordered dither helpers, DAS/ARR D-pad repeater, and modal menu renderer
-//! for UIPod puzzle & board game plugins (`Solitaire`, `Chess`, `Sudoku`).
+//! Shared 4-shade `1024x768` canvas abstraction, live audio meter state,
+//! 2x2 Bayer ordered dither helpers, DAS/ARR D-pad repeater, and native menu descriptors
+//! for UIPod puzzle & board game plugins.
 
 use crate::{btn, FontWeight, HostContext, PluginTheme, TextAlign};
-
-/// Declarative layout specification for shared puzzle HUD, footer, and modal overlays.
-pub struct PuzzleHudLayoutSpec {
-    pub screen_w: f32,
-    pub screen_h: f32,
-    pub header_h: f32,
-    pub divider_w: f32,
-    pub playfield_top: f32,
-    pub playfield_bottom: f32,
-    pub footer_y: f32,
-    pub footer_h: f32,
-    pub pad_x: f32,
-    pub title_fsz: f32,
-    pub badge_fsz: f32,
-    pub badge_h: f32,
-    pub badge_pad_x: f32,
-    pub badge_radius: f32,
-    pub ticker_x: f32,
-    pub ticker_w: f32,
-    pub ticker_fsz: f32,
-    pub meter_bar_w: f32,
-    pub meter_bar_gap: f32,
-    pub meter_max_h: f32,
-    pub stats_fsz: f32,
-    pub footer_fsz: f32,
-    pub modal_w: f32,
-    pub modal_row_h: f32,
-    pub modal_hdr_h: f32,
-    pub modal_ftr_h: f32,
-    pub modal_pad_x: f32,
-    pub modal_radius: f32,
-    pub modal_shadow_off: f32,
-    pub modal_title_fsz: f32,
-    pub modal_item_fsz: f32,
-    pub modal_hint_fsz: f32,
-}
-
-pub const HUD_LAYOUT: PuzzleHudLayoutSpec = PuzzleHudLayoutSpec {
-    screen_w: 1024.0,
-    screen_h: 768.0,
-    header_h: 62.0,
-    divider_w: 2.0,
-    playfield_top: 64.0,
-    playfield_bottom: 726.0,
-    footer_y: 726.0,
-    footer_h: 42.0,
-    pad_x: 24.0,
-    title_fsz: 24.0,
-    badge_fsz: 18.0,
-    badge_h: 30.0,
-    badge_pad_x: 12.0,
-    badge_radius: 6.0,
-    ticker_x: 344.0,
-    ticker_w: 336.0,
-    ticker_fsz: 18.0,
-    meter_bar_w: 4.0,
-    meter_bar_gap: 3.0,
-    meter_max_h: 22.0,
-    stats_fsz: 20.0,
-    footer_fsz: 18.0,
-    modal_w: 500.0,
-    modal_row_h: 52.0,
-    modal_hdr_h: 58.0,
-    modal_ftr_h: 42.0,
-    modal_pad_x: 22.0,
-    modal_radius: 10.0,
-    modal_shadow_off: 8.0,
-    modal_title_fsz: 24.0,
-    modal_item_fsz: 22.0,
-    modal_hint_fsz: 17.0,
-};
 
 /// Cross-target 2D canvas interface implemented by `HostContext` (native `.uipod`)
 /// and the WebAssembly `UiEngine` adapter (`uipod-wasm`).
@@ -117,6 +46,25 @@ pub trait PluginCanvas {
         dst_h: f32,
         radius: f32,
     );
+
+    /// Returns `true` when the underlying GPU host (`HostContext` or `uipod-wasm` `UiEngine`)
+    /// has already rendered UIPod's live hardware `Header` above the `y = 120` scissor.
+    fn has_host_header(&self) -> bool {
+        false
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_scrollbar(
+        &mut self,
+        _x: f32,
+        _y: f32,
+        _w: f32,
+        _h: f32,
+        _total: usize,
+        _start: usize,
+        _visible: usize,
+    ) {
+    }
 }
 
 impl PluginCanvas for HostContext<'_> {
@@ -184,6 +132,25 @@ impl PluginCanvas for HostContext<'_> {
         HostContext::draw_rgba_image(
             self, tex_key, src_w, src_h, rgba, dst_x, dst_y, dst_w, dst_h, radius,
         );
+    }
+
+    #[inline]
+    fn has_host_header(&self) -> bool {
+        true
+    }
+
+    #[inline]
+    fn draw_scrollbar(
+        &mut self,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        total: usize,
+        start: usize,
+        visible: usize,
+    ) {
+        HostContext::draw_scrollbar(self, x, y, w, h, total, start, visible);
     }
 }
 
@@ -417,144 +384,6 @@ pub fn fmt_clock_sec(total_sec: u32) -> String {
     } else {
         format!("{m:02}:{s:02}")
     }
-}
-
-/// Truncates or smoothly scrolls a string by character window so it fits within `max_chars`.
-fn ticker_window(text: &str, max_chars: usize, now_ms: u64) -> String {
-    let chars: Vec<char> = text.chars().collect();
-    if chars.len() <= max_chars {
-        return text.to_string();
-    }
-    let sep: Vec<char> = "   •   ".chars().collect();
-    let cycle_len = chars.len() + sep.len();
-    let step = ((now_ms / 190) as usize) % cycle_len;
-    let mut out = String::with_capacity(max_chars * 2);
-    for i in 0..max_chars {
-        let idx = (step + i) % cycle_len;
-        let ch = if idx < chars.len() {
-            chars[idx]
-        } else {
-            sep[idx - chars.len()]
-        };
-        out.push(ch);
-    }
-    out
-}
-
-/// Renders the shared crisp 4-shade top HUD bar (`y = 0..64`):
-/// `Game Title + Mode Badge` | `4-bar Audio Meter + Live Now-Playing Ticker` | `Stats`.
-#[allow(clippy::too_many_arguments)]
-pub fn draw_hud_header(
-    c: &mut dyn PluginCanvas,
-    t: PluginTheme,
-    game_title: &str,
-    mode_label: &str,
-    audio: &HudAudioState,
-    stats_right: &str,
-    now_ms: u64,
-    uk: bool,
-) {
-    let l = &HUD_LAYOUT;
-    let cy = l.header_h * 0.5;
-
-    c.fill_rect(0.0, 0.0, l.screen_w, l.header_h, 0.0, t.bg);
-    c.fill_rect(0.0, l.header_h, l.screen_w, l.divider_w, 0.0, t.fg);
-
-    // 1. Left: Game Title + Mode Pill
-    let title_w = c.draw_text(
-        l.pad_x,
-        cy,
-        game_title,
-        l.title_fsz,
-        FontWeight::Bold,
-        TextAlign::Left,
-        t.fg,
-    );
-    if !mode_label.is_empty() {
-        let mw = c.measure_text(mode_label, l.badge_fsz, FontWeight::SemiBold);
-        let bx = l.pad_x + title_w + 12.0;
-        let bw = mw + l.badge_pad_x * 2.0;
-        let by = cy - l.badge_h * 0.5;
-        c.fill_rect(bx, by, bw, l.badge_h, l.badge_radius, t.fg2);
-        c.draw_text(
-            bx + bw * 0.5,
-            cy,
-            mode_label,
-            l.badge_fsz,
-            FontWeight::SemiBold,
-            TextAlign::Center,
-            t.bg,
-        );
-    }
-
-    // 2. Center: 4-Bar Audio Level Meter + Live Now Playing Ticker
-    let meter_total_w = 4.0 * l.meter_bar_w + 3.0 * l.meter_bar_gap;
-    let mx0 = l.ticker_x;
-    let my_bottom = cy + l.meter_max_h * 0.5;
-    for i in 0..4 {
-        let lvl = if audio.status == 1 {
-            audio.bars_4[i].clamp(0.12, 1.0)
-        } else {
-            0.16
-        };
-        let bh = (lvl * l.meter_max_h).round().max(3.0);
-        let bx = mx0 + (i as f32) * (l.meter_bar_w + l.meter_bar_gap);
-        let col = if audio.status == 1 && i % 2 == 0 {
-            t.fg
-        } else if audio.status == 1 {
-            t.fg2
-        } else {
-            t.fg1
-        };
-        c.fill_rect(bx, my_bottom - bh, l.meter_bar_w, bh, 1.0, col);
-    }
-
-    let tx = mx0 + meter_total_w + 10.0;
-    let raw_lbl = if !audio.track_label.is_empty() {
-        audio.track_label.as_str()
-    } else if uk {
-        "Музика: пауза"
-    } else {
-        "No music playing"
-    };
-    let shown = ticker_window(raw_lbl, 26, now_ms);
-    let txt_col = if audio.status == 1 { t.fg2 } else { t.fg1 };
-    c.draw_text(
-        tx,
-        cy,
-        &shown,
-        l.ticker_fsz,
-        FontWeight::Medium,
-        TextAlign::Left,
-        txt_col,
-    );
-
-    // 3. Right: Timer / Score / Moves
-    c.draw_text(
-        l.screen_w - l.pad_x,
-        cy,
-        stats_right,
-        l.stats_fsz,
-        FontWeight::Bold,
-        TextAlign::Right,
-        t.fg,
-    );
-}
-
-/// Renders the localized footer button legend bar (`y = 726..768`).
-pub fn draw_hud_footer(c: &mut dyn PluginCanvas, t: PluginTheme, legend: &str) {
-    let l = &HUD_LAYOUT;
-    c.fill_rect(0.0, l.footer_y, l.screen_w, l.footer_h, 0.0, t.bg);
-    c.fill_rect(0.0, l.footer_y, l.screen_w, l.divider_w, 0.0, t.fg1);
-    c.draw_text(
-        l.screen_w * 0.5,
-        l.footer_y + l.footer_h * 0.5 + 1.0,
-        legend,
-        l.footer_fsz,
-        FontWeight::Medium,
-        TextAlign::Center,
-        t.fg2,
-    );
 }
 
 /// Row descriptor for the shared native full-screen plugin list menu (`Tetris` / `Snake` style).

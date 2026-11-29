@@ -5,9 +5,49 @@
 
 use std::path::Path;
 
+use uipod_plugin_sdk::ui::{
+    begin_screen, draw_status_strip, label_continue, label_exit, label_help, label_new_game,
+    show_context_menu_step, HelpControl, NativeConfirmPopup, PluginHelpContent, PopupAction,
+    UI_SPEC,
+};
 use uipod_plugin_sdk::{
-    btn, uipod_declare_plugin, FontWeight, HostContext, MenuItem, MenuOutcome, PluginCategory,
-    PluginKind, TextAlign, CONTENT_TOP_Y, SCREEN_WIDTH,
+    btn, uipod_declare_plugin, FontWeight, HostContext, MenuDirOutcome, MenuItem, MenuOutcome,
+    PluginCategory, PluginKind, TextAlign,
+};
+
+struct LayoutSpec {
+    board_size: f32,
+    board_x: f32,
+    board_y: f32,
+    board_radius: f32,
+    gap: f32,
+    cell_radius: f32,
+}
+
+const LAYOUT: LayoutSpec = LayoutSpec {
+    board_size: 560.0,
+    board_x: (UI_SPEC.screen_w - 560.0) * 0.5, // 232.0 (left=232, right=232 -> centered 0px delta)
+    board_y: 180.0,
+    board_radius: 12.0,
+    gap: 16.0,
+    cell_radius: 8.0,
+};
+
+const HELP_2048: PluginHelpContent = PluginHelpContent {
+    title_en: "2048",
+    title_uk: "2048",
+    controls: &[
+        HelpControl::new("D-Pad", "Хрестовина", "Slide all tiles", "Зсунути всі плитки"),
+        HelpControl::same_key("B", "Undo last move", "Скасувати останній хід"),
+    ],
+    rules_en: &[
+        "Matching tiles merge into double their value when slid together.",
+        "Build the 2048 tile and push for the highest score before the grid fills.",
+    ],
+    rules_uk: &[
+        "Однакові плитки зливаються з подвоєнням номіналу під час зсуву.",
+        "Зберіть плитку 2048 і встановіть рекорд, поки поле не заповниться.",
+    ],
 };
 
 struct Game2048 {
@@ -287,71 +327,109 @@ fn open_options_menu(ctx: &HostContext, game: &mut Game2048) -> bool {
     }
 }
 
-fn open_system_menu(ctx: &HostContext, game: &mut Game2048) -> bool {
+fn open_system_menu(ctx: &mut HostContext, game: &mut Game2048, popup: &mut NativeConfirmPopup) -> bool {
     let mut sel = 0usize;
     loop {
+        let uk = ctx.is_ukrainian();
         let items = [
-            MenuItem::action(ctx.tr("Continue", "Продовжити")),
-            MenuItem::action(ctx.tr("New Game", "Нова гра")),
+            MenuItem::action(label_continue(uk)),
+            MenuItem::action(label_new_game(uk)),
             MenuItem::action(ctx.tr("Save Game", "Зберегти гру")),
             MenuItem::submenu(ctx.tr("Options", "Налаштування")),
-            MenuItem::action(ctx.tr("Exit", "Вихід")),
+            MenuItem::submenu(label_help(uk)),
+            MenuItem::action(label_exit(uk)),
         ];
-        match ctx.show_menu("2048", &items, sel) {
-            MenuOutcome::Selected(0) | MenuOutcome::Cancelled => return false,
-            MenuOutcome::Selected(1) => {
+        let Some(outcome) = show_context_menu_step(ctx, "2048", &items, &mut sel, 4, &HELP_2048)
+        else {
+            continue;
+        };
+        match outcome {
+            MenuDirOutcome::Activated { index: 0, .. } | MenuDirOutcome::Cancelled => return false,
+            MenuDirOutcome::Activated { index: 1, .. } => {
                 *game = Game2048::new(ctx.ticks_ms() ^ game.rng, game.best, game.allow_undo);
+                popup.close();
                 save_board(ctx, game);
                 return false;
             }
-            MenuOutcome::Selected(2) => {
-                sel = 2;
+            MenuDirOutcome::Activated { index: 2, .. } => {
                 save_board(ctx, game);
                 ctx.show_splash(ctx.tr("Game saved", "Гру збережено"), 700);
             }
-            MenuOutcome::Selected(3) => {
-                sel = 3;
+            MenuDirOutcome::Activated { index: 3, .. } => {
                 if open_options_menu(ctx, game) {
                     save_board(ctx, game);
                     return true;
                 }
             }
-            MenuOutcome::Selected(_) | MenuOutcome::ForceExit => {
+            MenuDirOutcome::Activated { index: 5, .. } | MenuDirOutcome::ForceExit => {
                 save_board(ctx, game);
                 return true;
             }
+            MenuDirOutcome::Activated { .. } => {}
         }
     }
 }
 
-fn draw_2048(ctx: &HostContext, game: &Game2048) {
-    let t = ctx.theme();
-    ctx.begin_frame(t.bg, true, "2048");
+fn sync_2048_popup(ctx: &HostContext, game: &Game2048, popup: &mut NativeConfirmPopup) {
+    if !game.game_over {
+        popup.close();
+        return;
+    }
+    let uk = ctx.is_ukrainian();
+    let stats = if uk {
+        format!("Рахунок: {}  •  Рекорд: {}", game.score, game.best)
+    } else {
+        format!("Score: {}  •  Best: {}", game.score, game.best)
+    };
+    let mut buttons = vec![label_new_game(uk).to_string()];
+    if game.allow_undo && game.prev_grid.is_some() {
+        buttons.push(ctx.tr("Undo", "Скасувати").to_string());
+    }
+    buttons.push(label_exit(uk).to_string());
+    let sel = popup.selected.min(buttons.len() - 1);
+    popup.open_result(
+        ctx.tr("Game Over", "Гру закінчено"),
+        stats,
+        buttons,
+    );
+    popup.selected = sel;
+}
 
-    let board_size = 556.0_f32;
-    let board_x = 40.0_f32;
-    let board_y = CONTENT_TOP_Y + 20.0;
+fn draw_2048(ctx: &mut HostContext, game: &Game2048, popup: &NativeConfirmPopup) {
+    let t = begin_screen(ctx, "2048");
+    let l = &LAYOUT;
 
-    ctx.stroke_rect(board_x, board_y, board_size, board_size, 12.0, 4.0, t.fg1);
+    let left_status = format!("{}: {}", ctx.tr("Score", "Рахунок"), game.score);
+    let right_status = format!("{}: {}", ctx.tr("Best", "Рекорд"), game.best);
+    draw_status_strip(ctx, t, &left_status, &right_status);
 
-    let gap = 14.0_f32;
-    let cell = (board_size - gap * 5.0) / 4.0;
+    ctx.stroke_rect(
+        l.board_x,
+        l.board_y,
+        l.board_size,
+        l.board_size,
+        l.board_radius,
+        4.0,
+        t.fg1,
+    );
+
+    let cell = (l.board_size - l.gap * 5.0) / 4.0;
 
     for r in 0..4 {
         for c in 0..4 {
-            let x = board_x + gap + (c as f32) * (cell + gap);
-            let y = board_y + gap + (r as f32) * (cell + gap);
+            let x = l.board_x + l.gap + (c as f32) * (cell + l.gap);
+            let y = l.board_y + l.gap + (r as f32) * (cell + l.gap);
             let val = game.grid[r][c];
 
             if val == 0 {
-                ctx.stroke_rect(x, y, cell, cell, 8.0, 3.0, t.fg1);
+                ctx.stroke_rect(x, y, cell, cell, l.cell_radius, 3.0, t.fg1);
             } else {
                 let (fill_c, txt_c) = match val {
                     2 | 4 => (t.fg1, t.fg),
                     8 | 16 | 32 => (t.fg2, t.bg),
                     _ => (t.fg, t.bg),
                 };
-                ctx.fill_rect(x, y, cell, cell, 8.0, fill_c);
+                ctx.fill_rect(x, y, cell, cell, l.cell_radius, fill_c);
                 if val >= 512 {
                     ctx.stroke_rect(x + 6.0, y + 6.0, cell - 12.0, cell - 12.0, 5.0, 3.0, t.fg1);
                 }
@@ -376,95 +454,7 @@ fn draw_2048(ctx: &HostContext, game: &Game2048) {
         }
     }
 
-    let side_x = board_x + board_size + 32.0;
-    let side_w = (SCREEN_WIDTH as f32) - side_x - 32.0;
-
-    ctx.stroke_rect(side_x, board_y, side_w, 124.0, 10.0, 4.0, t.fg1);
-    ctx.draw_text(
-        side_x + side_w * 0.5,
-        board_y + 34.0,
-        ctx.tr("SCORE", "РАХУНОК"),
-        26.0,
-        FontWeight::SemiBold,
-        TextAlign::Center,
-        t.fg2,
-    );
-    ctx.draw_text(
-        side_x + side_w * 0.5,
-        board_y + 84.0,
-        &game.score.to_string(),
-        46.0,
-        FontWeight::Bold,
-        TextAlign::Center,
-        t.fg,
-    );
-
-    let best_y = board_y + 144.0;
-    ctx.stroke_rect(side_x, best_y, side_w, 124.0, 10.0, 4.0, t.fg1);
-    ctx.draw_text(
-        side_x + side_w * 0.5,
-        best_y + 34.0,
-        ctx.tr("BEST", "РЕКОРД"),
-        26.0,
-        FontWeight::SemiBold,
-        TextAlign::Center,
-        t.fg2,
-    );
-    ctx.draw_text(
-        side_x + side_w * 0.5,
-        best_y + 84.0,
-        &game.best.to_string(),
-        46.0,
-        FontWeight::Bold,
-        TextAlign::Center,
-        t.fg,
-    );
-
-    let hint_y = best_y + 156.0;
-    ctx.draw_text(
-        side_x + 8.0,
-        hint_y,
-        ctx.tr("D-Pad: Slide tiles", "Хрестовина: Рух"),
-        25.0,
-        FontWeight::Medium,
-        TextAlign::Left,
-        t.fg2,
-    );
-    if game.allow_undo {
-        ctx.draw_text(
-            side_x + 8.0,
-            hint_y + 42.0,
-            ctx.tr("B: Undo last move", "B: Скасувати хід"),
-            25.0,
-            FontWeight::Medium,
-            TextAlign::Left,
-            t.fg2,
-        );
-    }
-    ctx.draw_text(
-        side_x + 8.0,
-        hint_y + if game.allow_undo { 84.0 } else { 42.0 },
-        ctx.tr("Menu / Start: Menu", "Menu / Start: Меню"),
-        25.0,
-        FontWeight::Medium,
-        TextAlign::Left,
-        t.fg2,
-    );
-
-    if game.game_over {
-        let banner_y = hint_y + 138.0;
-        ctx.fill_rect(side_x, banner_y, side_w, 72.0, 8.0, t.fg);
-        ctx.draw_text(
-            side_x + side_w * 0.5,
-            banner_y + 36.0,
-            ctx.tr("No moves! Press Menu", "Кінець! Натисни Menu"),
-            26.0,
-            FontWeight::Bold,
-            TextAlign::Center,
-            t.bg,
-        );
-    }
-
+    popup.draw(ctx, t);
     ctx.present();
 }
 
@@ -475,8 +465,12 @@ fn run_2048(ctx: &mut HostContext, _file: Option<&Path>) -> i32 {
         .and_then(|b| String::from_utf8(b).ok())
         .and_then(|s| Game2048::deserialize(&s, seed))
         .unwrap_or_else(|| Game2048::new(seed, 0, true));
+    let mut popup = NativeConfirmPopup::new();
+    if game.game_over {
+        sync_2048_popup(ctx, &game, &mut popup);
+    }
 
-    draw_2048(ctx, &game);
+    draw_2048(ctx, &game, &popup);
 
     loop {
         let inp = ctx.poll_input(250);
@@ -485,10 +479,45 @@ fn run_2048(ctx: &mut HostContext, _file: Option<&Path>) -> i32 {
             return 0;
         }
         if inp.menu_requested {
-            if open_system_menu(ctx, &mut game) {
+            if open_system_menu(ctx, &mut game, &mut popup) {
                 return 0;
             }
-            draw_2048(ctx, &game);
+            if game.game_over && popup.open {
+                sync_2048_popup(ctx, &game, &mut popup);
+            }
+            draw_2048(ctx, &game, &popup);
+            continue;
+        }
+
+        if popup.open {
+            let has_undo = game.allow_undo && game.prev_grid.is_some();
+            match popup.handle_input(inp.pressed) {
+                PopupAction::Selected(0) => {
+                    game = Game2048::new(ctx.ticks_ms() ^ game.rng, game.best, game.allow_undo);
+                    popup.close();
+                    save_board(ctx, &game);
+                }
+                PopupAction::Selected(1) if has_undo => {
+                    if game.undo() {
+                        popup.close();
+                        save_board(ctx, &game);
+                    }
+                }
+                PopupAction::Selected(_) => {
+                    save_board(ctx, &game);
+                    return 0;
+                }
+                PopupAction::Cancelled => {
+                    if has_undo && game.undo() {
+                        popup.close();
+                        save_board(ctx, &game);
+                    } else {
+                        popup.close();
+                    }
+                }
+                PopupAction::Moved | PopupAction::None => {}
+            }
+            draw_2048(ctx, &game, &popup);
             continue;
         }
 
@@ -496,8 +525,7 @@ fn run_2048(ctx: &mut HostContext, _file: Option<&Path>) -> i32 {
         if inp.pressed(btn::B) {
             changed = game.undo();
         } else if game.game_over && inp.pressed(btn::A) {
-            game = Game2048::new(ctx.ticks_ms() ^ game.rng, game.best, game.allow_undo);
-            changed = true;
+            sync_2048_popup(ctx, &game, &mut popup);
         } else if inp.pressed(btn::LEFT) {
             changed = game.apply_move(0);
         } else if inp.pressed(btn::RIGHT) {
@@ -509,9 +537,12 @@ fn run_2048(ctx: &mut HostContext, _file: Option<&Path>) -> i32 {
         }
 
         if changed {
+            if game.game_over {
+                sync_2048_popup(ctx, &game, &mut popup);
+            }
             save_board(ctx, &game);
         }
-        draw_2048(ctx, &game);
+        draw_2048(ctx, &game, &popup);
     }
 }
 

@@ -6,17 +6,40 @@
 
 use std::path::Path;
 
+use uipod_plugin_sdk::ui::{
+    begin_screen, draw_status_strip, draw_toast_popup, label_continue, label_exit, label_help,
+    label_new_game, show_context_menu_step, HelpControl, NativeConfirmPopup, PluginHelpContent,
+    PopupAction, ToastPosition, UI_SPEC,
+};
 use uipod_plugin_sdk::{
-    btn, uipod_declare_plugin, FontWeight, HostContext, MenuItem, MenuOutcome, PluginCategory,
-    PluginKind, TextAlign, CONTENT_TOP_Y, SCREEN_HEIGHT, SCREEN_WIDTH,
+    btn, uipod_declare_plugin, HostContext, MenuDirOutcome, MenuItem, MenuOutcome, PluginCategory,
+    PluginKind, SCREEN_HEIGHT, SCREEN_WIDTH,
 };
 
 const COLS: usize = 10;
 const ROWS: usize = 6;
 const ARENA_X: f32 = 32.0;
-const ARENA_Y: f32 = CONTENT_TOP_Y + 48.0;
-const ARENA_W: f32 = (SCREEN_WIDTH as f32) - 64.0; // 960.0
-const ARENA_H: f32 = (SCREEN_HEIGHT as f32) - ARENA_Y - 32.0;
+const ARENA_Y: f32 = 176.0;
+const ARENA_W: f32 = (SCREEN_WIDTH as f32) - 64.0; // 960.0 (left=32, right=32 -> centered 0px delta)
+const ARENA_H: f32 = (SCREEN_HEIGHT as f32) - ARENA_Y - 24.0;
+
+const BRICK_HELP: PluginHelpContent = PluginHelpContent {
+    title_en: "Brick Breaker",
+    title_uk: "Цеглинки",
+    controls: &[
+        HelpControl::new("Left / Right", "Ліво / Право", "Move paddle", "Рухати платформу"),
+        HelpControl::new("Hold L1 / R1", "Утримувати L1 / R1", "Paddle speed boost", "Прискорення платформи"),
+        HelpControl::same_key("A", "Launch ball", "Запустити м'яч"),
+    ],
+    rules_en: &[
+        "Bounce the ball off your paddle to shatter every brick in the arena.",
+        "Darker bricks require up to 3 hits to break; clear all rows to advance.",
+    ],
+    rules_uk: &[
+        "Відбивайте м'яч платформою, щоб розбити всі цеглинки на арені.",
+        "Темніші цеглинки витримують до 3 ударів; очистіть поле для переходу далі.",
+    ],
+};
 
 #[derive(Clone, Copy)]
 struct BrickOptions {
@@ -424,46 +447,76 @@ fn open_options_menu(ctx: &HostContext, game: &mut BrickGame) -> bool {
 }
 
 /// Returns `true` if the user chose `Exit` (or triggered `ForceExit`).
-fn open_system_menu(ctx: &HostContext, game: &mut BrickGame) -> bool {
+fn open_system_menu(ctx: &mut HostContext, game: &mut BrickGame, popup: &mut NativeConfirmPopup) -> bool {
     let mut sel = 0usize;
     loop {
+        let uk = ctx.is_ukrainian();
         let title = ctx.tr("Brick Breaker", "Цеглинки");
         let items = [
-            MenuItem::action(ctx.tr("Continue", "Продовжити")),
-            MenuItem::action(ctx.tr("New Game", "Нова гра")),
+            MenuItem::action(label_continue(uk)),
+            MenuItem::action(label_new_game(uk)),
             MenuItem::action(ctx.tr("Save Game", "Зберегти гру")),
             MenuItem::submenu(ctx.tr("Options", "Налаштування")),
-            MenuItem::action(ctx.tr("Exit", "Вихід")),
+            MenuItem::submenu(label_help(uk)),
+            MenuItem::action(label_exit(uk)),
         ];
-        match ctx.show_menu(title, &items, sel) {
-            MenuOutcome::Selected(0) | MenuOutcome::Cancelled => return false,
-            MenuOutcome::Selected(1) => {
+        let Some(outcome) = show_context_menu_step(ctx, title, &items, &mut sel, 4, &BRICK_HELP)
+        else {
+            continue;
+        };
+        match outcome {
+            MenuDirOutcome::Activated { index: 0, .. } | MenuDirOutcome::Cancelled => return false,
+            MenuDirOutcome::Activated { index: 1, .. } => {
                 *game = BrickGame::new(game.high_score, game.opts);
+                popup.close();
                 save_game(ctx, game);
                 return false;
             }
-            MenuOutcome::Selected(2) => {
-                sel = 2;
+            MenuDirOutcome::Activated { index: 2, .. } => {
                 save_game(ctx, game);
                 ctx.show_splash(ctx.tr("Game saved", "Гру збережено"), 700);
             }
-            MenuOutcome::Selected(3) => {
-                sel = 3;
+            MenuDirOutcome::Activated { index: 3, .. } => {
                 if open_options_menu(ctx, game) {
                     save_game(ctx, game);
                     return true;
                 }
             }
-            MenuOutcome::Selected(_) | MenuOutcome::ForceExit => {
+            MenuDirOutcome::Activated { index: 5, .. } | MenuDirOutcome::ForceExit => {
                 save_game(ctx, game);
                 return true;
             }
+            MenuDirOutcome::Activated { .. } => {}
         }
     }
 }
 
+fn sync_brick_popup(ctx: &HostContext, game: &BrickGame, popup: &mut NativeConfirmPopup) {
+    if !game.game_over {
+        popup.close();
+        return;
+    }
+    let uk = ctx.is_ukrainian();
+    let stats = if uk {
+        format!(
+            "Рахунок: {}  •  Рекорд: {}  •  Рів {}",
+            game.score, game.high_score, game.level
+        )
+    } else {
+        format!(
+            "Score: {}  •  Best: {}  •  Lv {}",
+            game.score, game.high_score, game.level
+        )
+    };
+    let buttons = vec![label_new_game(uk).to_string(), label_exit(uk).to_string()];
+    let sel = popup.selected.min(1);
+    popup.open_result(ctx.tr("Game Over", "Гру закінчено"), stats, buttons);
+    popup.selected = sel;
+}
+
 fn run_brick_breaker(ctx: &mut HostContext, _file: Option<&Path>) -> i32 {
     let mut game = load_game(ctx);
+    let mut popup = NativeConfirmPopup::new();
     let mut dirty = false;
 
     loop {
@@ -474,33 +527,51 @@ fn run_brick_breaker(ctx: &mut HostContext, _file: Option<&Path>) -> i32 {
             return 0;
         }
         if inp.menu_requested {
-            if open_system_menu(ctx, &mut game) {
+            if open_system_menu(ctx, &mut game, &mut popup) {
                 return 0;
             }
             dirty = false;
             continue;
         }
 
-        if inp.pressed(btn::A) {
-            if game.game_over {
-                game = BrickGame::new(game.high_score, game.opts);
+        if popup.open {
+            match popup.handle_input(inp.pressed) {
+                PopupAction::Selected(0) => {
+                    game = BrickGame::new(game.high_score, game.opts);
+                    popup.close();
+                    dirty = true;
+                }
+                PopupAction::Selected(_) => {
+                    save_game(ctx, &game);
+                    return 0;
+                }
+                PopupAction::Cancelled => {
+                    popup.close();
+                }
+                PopupAction::Moved | PopupAction::None => {}
+            }
+        } else {
+            if inp.pressed(btn::A) {
+                if game.game_over {
+                    sync_brick_popup(ctx, &game, &mut popup);
+                } else if game.ball_stuck {
+                    game.ball_stuck = false;
+                }
+            }
+
+            if game.step(inp.held) {
                 dirty = true;
-            } else if game.ball_stuck {
-                game.ball_stuck = false;
+            }
+            if game.game_over && !popup.open {
+                sync_brick_popup(ctx, &game, &mut popup);
             }
         }
 
-        if game.step(inp.held) {
-            dirty = true;
-        }
-
-        let t = ctx.theme();
         let title = ctx.tr("Brick Breaker", "Цеглинки");
-        ctx.begin_frame(t.bg, true, title);
+        let t = begin_screen(ctx, title);
 
-        let hud_y = CONTENT_TOP_Y + 16.0;
         let score_lbl = format!(
-            "{}: {}   {}: {}   {}: {}",
+            "{}: {}  •  {}: {}  •  {}: {}",
             ctx.tr("Score", "Рахунок"),
             game.score,
             ctx.tr("Best", "Рекорд"),
@@ -508,17 +579,10 @@ fn run_brick_breaker(ctx: &mut HostContext, _file: Option<&Path>) -> i32 {
             ctx.tr("Lv", "Рів"),
             game.level
         );
-        ctx.draw_text(
-            ARENA_X,
-            hud_y,
-            &score_lbl,
-            28.0,
-            FontWeight::SemiBold,
-            TextAlign::Left,
-            t.fg,
-        );
+        draw_status_strip(ctx, t, &score_lbl, "");
 
-        // Lives dots on right of HUD
+        // Lives dots on right of status strip
+        let hud_y = UI_SPEC.status_center_y;
         for i in 0..3u8 {
             let cx = ARENA_X + ARENA_W - 12.0 - (i as f32) * 28.0;
             if i < game.lives {
@@ -556,32 +620,11 @@ fn run_brick_breaker(ctx: &mut HostContext, _file: Option<&Path>) -> i32 {
         ctx.fill_rect(game.paddle_x, paddle_y, game.paddle_w, 16.0, 8.0, t.fg);
         ctx.fill_circle(game.ball_x, game.ball_y, 9.0, t.fg2);
 
-        if game.game_over || game.ball_stuck {
-            let msg = if game.game_over {
-                ctx.tr(
-                    "GAME OVER  —  A: Retry  •  Menu: Options",
-                    "ГРУ ЗАКІНЧЕНО  —  A: Ще раз  •  Menu: Меню",
-                )
-            } else {
-                ctx.tr(
-                    "A: Launch Ball  •  Menu: Game Menu",
-                    "A: Запуск м'яча  •  Menu: Меню гри",
-                )
-            };
-            let box_w = (ctx.measure_text(msg, 30.0, FontWeight::SemiBold) + 56.0).min(900.0);
-            let bx = ARENA_X + (ARENA_W - box_w) * 0.5;
-            let by = ARENA_Y + ARENA_H * 0.52;
-            ctx.fill_rect(bx, by, box_w, 64.0, 8.0, t.bg);
-            ctx.stroke_rect(bx, by, box_w, 64.0, 8.0, 4.0, t.fg1);
-            ctx.draw_text(
-                ARENA_X + ARENA_W * 0.5,
-                by + 32.0,
-                msg,
-                30.0,
-                FontWeight::SemiBold,
-                TextAlign::Center,
-                t.fg,
-            );
+        if popup.open {
+            popup.draw(ctx, t);
+        } else if game.ball_stuck && !game.game_over {
+            let msg = ctx.tr("Press A to Launch", "Натисніть A для запуску");
+            draw_toast_popup(ctx, t, msg, "", ToastPosition::CenterPlayfield);
         }
 
         ctx.present();

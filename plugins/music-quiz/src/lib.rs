@@ -7,9 +7,52 @@
 use std::fs;
 use std::path::Path;
 
+use uipod_plugin_sdk::ui::{
+    show_context_menu_step, HelpControl, MenuDirOutcome, NativeConfirmPopup, PluginHelpContent,
+    PopupAction,
+};
 use uipod_plugin_sdk::{
-    btn, uipod_declare_plugin, FontWeight, HostContext, LibraryTrack, MenuItem, MenuOutcome,
+    btn, uipod_declare_plugin, FontWeight, HostContext, LibraryTrack, MenuItem,
     PluginCategory, PluginKind, TextAlign, CONTENT_TOP_Y, SCREEN_HEIGHT, SCREEN_WIDTH,
+};
+
+const MUSIC_QUIZ_HELP: PluginHelpContent = PluginHelpContent {
+    title_en: "Music Quiz — Help",
+    title_uk: "Вгадай мелодію — Довідка",
+    controls: &[
+        HelpControl {
+            key_en: "Up / Down",
+            key_uk: "Вгору / Вниз",
+            action_en: "Select answer card",
+            action_uk: "Обрати варіант відповіді",
+        },
+        HelpControl {
+            key_en: "A",
+            key_uk: "A",
+            action_en: "Confirm answer / Next round",
+            action_uk: "Підтвердити / Далі",
+        },
+        HelpControl {
+            key_en: "X",
+            key_uk: "X",
+            action_en: "Play another snippet",
+            action_uk: "Інший уривок треку",
+        },
+        HelpControl {
+            key_en: "Start / Menu",
+            key_uk: "Start / Menu",
+            action_en: "Quiz options & timer",
+            action_uk: "Меню вікторини і таймер",
+        },
+    ],
+    rules_en: &[
+        "Listen to a random mid-song snippet from your queue or music library.",
+        "Pick the matching Artist — Title card before the round timer expires.",
+    ],
+    rules_uk: &[
+        "Прослухайте випадковий уривок треку з черги або медіатеки.",
+        "Оберіть правильного Виконавця й Назву до завершення таймера раунду.",
+    ],
 };
 
 #[derive(Debug, Clone)]
@@ -425,49 +468,30 @@ fn truncate_to_width(
 }
 
 fn draw_empty_library_notice(ctx: &mut HostContext) {
+    let mut popup = NativeConfirmPopup::default();
+    popup.open_result(
+        ctx.tr("Need 4+ Songs", "Потрібно 4+ треків"),
+        ctx.tr(
+            "Add music in Settings -> Library",
+            "Додайте музику в Налаштування -> Медіатека",
+        ),
+        [ctx.tr("Exit", "Вихід")],
+    );
     loop {
         let theme = ctx.theme();
         let title = ctx.tr("Music Quiz", "Вгадай мелодію");
         ctx.begin_frame(theme.bg, true, title);
-
-        ctx.stroke_rect(64.0, 210.0, 896.0, 340.0, 22.0, 4.0, theme.fg1);
-        ctx.draw_text(
-            512.0,
-            325.0,
-            ctx.tr("Need at least 4 local songs", "Потрібно мінімум 4 локальні треки"),
-            34.0,
-            FontWeight::Bold,
-            TextAlign::Center,
-            theme.fg,
-        );
-        ctx.draw_text(
-            512.0,
-            395.0,
-            ctx.tr(
-                "Add local music folders on SD card in Settings -> Library.",
-                "Додайте локальні теки з музикою на SD-карті в Налаштування -> Бібліотека.",
-            ),
-            24.0,
-            FontWeight::Regular,
-            TextAlign::Center,
-            theme.fg2,
-        );
-        ctx.draw_text(
-            512.0,
-            475.0,
-            ctx.tr("[A / B / START] Exit", "[A / B / START] Вихід"),
-            24.0,
-            FontWeight::SemiBold,
-            TextAlign::Center,
-            theme.fg,
-        );
+        popup.draw(ctx, theme);
         ctx.present();
 
         let inp = ctx.poll_input(25);
-        if inp.should_exit
-            || inp.menu_requested
-            || inp.pressed(btn::A | btn::B | btn::START | btn::MENU)
-        {
+        if inp.should_exit || inp.menu_requested {
+            break;
+        }
+        if matches!(
+            popup.handle_input(inp.pressed),
+            PopupAction::Selected(_) | PopupAction::Cancelled
+        ) {
             break;
         }
     }
@@ -487,6 +511,7 @@ fn run_startup_source_selector(
     library_count: usize,
 ) -> Option<QuizSourceMode> {
     let mut sel = default_source_selector_index(queue_count);
+    let mut menu_sel = 0usize;
     loop {
         let theme = ctx.theme();
         let title = ctx.tr("Music Quiz", "Вгадай мелодію");
@@ -495,9 +520,9 @@ fn run_startup_source_selector(
         let inner_w = 960.0f32;
         ctx.draw_text(
             512.0,
-            212.0,
+            224.0,
             ctx.tr("Choose Quiz Source", "Оберіть джерело вікторини"),
-            32.0,
+            34.0,
             FontWeight::Bold,
             TextAlign::Center,
             theme.fg,
@@ -515,9 +540,9 @@ fn run_startup_source_selector(
         );
         let options = [&opt0, &opt1];
 
-        let card_h = 112.0f32;
-        let gap = 22.0f32;
-        let top_y = 278.0f32;
+        let card_h = 116.0f32;
+        let gap = 24.0f32;
+        let top_y = 296.0f32;
         for (idx, lbl) in options.iter().enumerate() {
             let cy = top_y + (idx as f32) * (card_h + gap);
             let selected = idx == sel;
@@ -542,15 +567,6 @@ fn run_startup_source_selector(
             );
         }
 
-        ctx.draw_text(
-            512.0,
-            610.0,
-            ctx.tr("[A] Start   [B] Exit", "[A] Почати   [B] Вихід"),
-            24.0,
-            FontWeight::Medium,
-            TextAlign::Center,
-            theme.fg2,
-        );
         ctx.present();
 
         let inp = ctx.poll_input(20);
@@ -558,14 +574,28 @@ fn run_startup_source_selector(
             return None;
         }
         if inp.menu_requested {
-            let items = [
-                MenuItem::action(ctx.tr("Continue", "Продовжити")),
-                MenuItem::action(ctx.tr("Exit", "Вихід")),
-            ];
-            match ctx.show_menu(title, &items, 0) {
-                MenuOutcome::Selected(0) | MenuOutcome::Cancelled => continue,
-                _ => return None,
+            loop {
+                let items = [
+                    MenuItem::action(ctx.tr("Continue", "Продовжити")),
+                    MenuItem::submenu(ctx.tr("Help", "Довідка")),
+                    MenuItem::action(ctx.tr("Exit", "Вихід")),
+                ];
+                let Some(outcome) = show_context_menu_step(
+                    ctx,
+                    title,
+                    &items,
+                    &mut menu_sel,
+                    1,
+                    &MUSIC_QUIZ_HELP,
+                ) else {
+                    continue;
+                };
+                match outcome {
+                    MenuDirOutcome::Activated { index: 0, .. } | MenuDirOutcome::Cancelled => break,
+                    _ => return None,
+                }
             }
+            continue;
         }
         if inp.pressed(btn::UP | btn::DOWN) {
             sel = 1 - sel;
@@ -628,7 +658,7 @@ fn start_next_round(
 }
 
 fn run_pause_menu(
-    ctx: &HostContext,
+    ctx: &mut HostContext,
     save: &mut QuizSave,
     round_started_ms: &mut u64,
 ) -> Option<bool> {
@@ -650,27 +680,35 @@ fn run_pause_menu(
             GameLength::Rounds10 => "10",
             GameLength::Rounds20 => "20",
         };
+        let title = ctx.tr("Music Quiz", "Вгадай мелодію");
         let items = [
             MenuItem::action(ctx.tr("Continue", "Продовжити")),
             MenuItem::action(ctx.tr("New Game", "Нова гра")),
             MenuItem::option(ctx.tr("Round Timer", "Таймер раунду"), timer_lbl),
             MenuItem::option(ctx.tr("Game Length", "Кількість раундів"), len_lbl),
+            MenuItem::submenu(ctx.tr("Help", "Довідка")),
             MenuItem::action(ctx.tr("Exit", "Вихід")),
         ];
-        match ctx.show_menu(ctx.tr("Music Quiz", "Вгадай мелодію"), &items, sel) {
-            MenuOutcome::Selected(0) | MenuOutcome::Cancelled => break Some(false),
-            MenuOutcome::Selected(1) => break Some(true),
-            MenuOutcome::Selected(2) => {
-                sel = 2;
+        let Some(outcome) =
+            show_context_menu_step(ctx, title, &items, &mut sel, 4, &MUSIC_QUIZ_HELP)
+        else {
+            continue;
+        };
+        match outcome {
+            MenuDirOutcome::Activated { index: 0, .. } | MenuDirOutcome::Cancelled => {
+                break Some(false);
+            }
+            MenuDirOutcome::Activated { index: 1, dir } if dir >= 0 => break Some(true),
+            MenuDirOutcome::Activated { index: 1, .. } => {}
+            MenuDirOutcome::Activated { index: 2, .. } => {
                 save.timer = save.timer.next();
                 save_state(ctx, *save);
             }
-            MenuOutcome::Selected(3) => {
-                sel = 3;
+            MenuDirOutcome::Activated { index: 3, .. } => {
                 save.length = save.length.next();
                 save_state(ctx, *save);
             }
-            MenuOutcome::Selected(_) | MenuOutcome::ForceExit => break None,
+            _ => break None,
         }
     };
 
@@ -771,6 +809,7 @@ fn run_music_quiz(ctx: &mut HostContext, _file: Option<&Path>) -> i32 {
 
     let mut eq_bars = [0.12f32; 12];
     let mut pcm_buf = [0i16; 256 * 2];
+    let mut summary_popup = NativeConfirmPopup::default();
 
     loop {
         let now = ctx.ticks_ms();
@@ -828,6 +867,20 @@ fn run_music_quiz(ctx: &mut HostContext, _file: Option<&Path>) -> i32 {
                 if let Some(max_rounds) = save.length.limit() {
                     if round_num >= max_rounds {
                         phase = RoundPhase::Summary;
+                        let max_r = save.length.limit().unwrap_or(round_num);
+                        let stats = format!(
+                            "{}: {}/{}  •  {}: {}",
+                            ctx.tr("Score", "Рахунок"),
+                            score,
+                            max_r,
+                            ctx.tr("Best", "Рекорд"),
+                            save.best_score
+                        );
+                        summary_popup.open_result(
+                            ctx.tr("Quiz Complete!", "Гру завершено!"),
+                            &stats,
+                            &[ctx.tr("Play Again", "Ще раз"), ctx.tr("Exit", "Вихід")],
+                        );
                     }
                 }
                 if !matches!(phase, RoundPhase::Summary) {
@@ -849,66 +902,10 @@ fn run_music_quiz(ctx: &mut HostContext, _file: Option<&Path>) -> i32 {
         // ---- Render Responsive 4-Shade GPU Canvas ----
         let theme = ctx.theme();
         let hdr_title = ctx.tr("Music Quiz", "Вгадай мелодію");
-        let (sw, _sh) = ctx.begin_responsive_frame(theme.bg, true, hdr_title);
-        let cx = sw * 0.5;
+        let (sw, sh) = ctx.begin_responsive_frame(theme.bg, true, hdr_title);
         let inner_w = (sw - 64.0).max(320.0);
 
-        if matches!(phase, RoundPhase::Summary) {
-            // Final Score Summary Card (for 10 / 20 round games)
-            let max_r = save.length.limit().unwrap_or(round_num);
-            let sum_w = (sw - 192.0).clamp(480.0, 960.0);
-            let sum_x = cx - sum_w * 0.5;
-            ctx.fill_rect(sum_x, 184.0, sum_w, 460.0, 24.0, theme.bg);
-            ctx.stroke_rect(sum_x, 184.0, sum_w, 460.0, 24.0, 4.0, theme.fg);
-
-            ctx.draw_text(
-                cx,
-                256.0,
-                ctx.tr("Quiz Complete!", "Гру завершено!"),
-                42.0,
-                FontWeight::Bold,
-                TextAlign::Center,
-                theme.fg,
-            );
-
-            let res_str = format!(
-                "{}: {} / {}",
-                ctx.tr("Score", "Рахунок"),
-                score,
-                max_r
-            );
-            ctx.draw_text(
-                cx,
-                355.0,
-                &res_str,
-                52.0,
-                FontWeight::Bold,
-                TextAlign::Center,
-                theme.fg,
-            );
-
-            let best_str = format!("{}: {}", ctx.tr("Best Score", "Рекорд"), save.best_score);
-            ctx.draw_text(
-                cx,
-                435.0,
-                &best_str,
-                28.0,
-                FontWeight::SemiBold,
-                TextAlign::Center,
-                theme.fg2,
-            );
-
-            ctx.fill_rect(cx - 250.0, 515.0, 500.0, 74.0, 16.0, theme.fg);
-            ctx.draw_text(
-                cx,
-                552.0,
-                ctx.tr("[A] Play Again    [START] Menu", "[A] Ще раз    [START] Меню"),
-                26.0,
-                FontWeight::SemiBold,
-                TextAlign::Center,
-                theme.bg,
-            );
-        } else {
+        {
             // Top HUD Card (Round + Live Mystery Equalizer + Score / Best)
             let hud_x = 32.0;
             let hud_y = CONTENT_TOP_Y;
@@ -931,9 +928,7 @@ fn run_music_quiz(ctx: &mut HostContext, _file: Option<&Path>) -> i32 {
             );
 
             let status_txt = match phase {
-                RoundPhase::Guessing => {
-                    ctx.tr("[X] Another snippet", "[X] Інший уривок")
-                }
+                RoundPhase::Guessing => ctx.tr("Guess the Track", "Вгадайте трек"),
                 RoundPhase::Reveal { won: true, .. } => {
                     ctx.tr("Correct! +1 point", "Правильно! +1 очко")
                 }
@@ -943,7 +938,7 @@ fn run_music_quiz(ctx: &mut HostContext, _file: Option<&Path>) -> i32 {
                 RoundPhase::Reveal { won: false, .. } => {
                     ctx.tr("Wrong answer!", "Неправильно!")
                 }
-                RoundPhase::Summary => "",
+                RoundPhase::Summary => ctx.tr("Quiz Complete!", "Гру завершено!"),
             };
             let status_col = match phase {
                 RoundPhase::Guessing => theme.fg2,
@@ -953,7 +948,7 @@ fn run_music_quiz(ctx: &mut HostContext, _file: Option<&Path>) -> i32 {
                 hud_x + 26.0,
                 hud_y + 78.0,
                 status_txt,
-                22.0,
+                26.0,
                 if matches!(phase, RoundPhase::Guessing) {
                     FontWeight::Medium
                 } else {
@@ -997,7 +992,7 @@ fn run_music_quiz(ctx: &mut HostContext, _file: Option<&Path>) -> i32 {
                 hud_x + hud_w - 26.0,
                 hud_y + 78.0,
                 &best_lbl,
-                22.0,
+                26.0,
                 FontWeight::Medium,
                 TextAlign::Right,
                 theme.fg2,
@@ -1115,6 +1110,10 @@ fn run_music_quiz(ctx: &mut HostContext, _file: Option<&Path>) -> i32 {
                 }
             }
 
+            if summary_popup.open {
+                summary_popup.draw_w(ctx, theme, sw, sh);
+            }
+
             let _ = (SCREEN_WIDTH, SCREEN_HEIGHT);
         }
 
@@ -1130,6 +1129,7 @@ fn run_music_quiz(ctx: &mut HostContext, _file: Option<&Path>) -> i32 {
             match run_pause_menu(ctx, &mut save, &mut round.started_ms) {
                 Some(false) => continue,
                 Some(true) => {
+                    summary_popup.close();
                     score = 0;
                     round_num = 1;
                     cursor = 0;
@@ -1185,6 +1185,19 @@ fn run_music_quiz(ctx: &mut HostContext, _file: Option<&Path>) -> i32 {
                     if let Some(max_rounds) = save.length.limit() {
                         if round_num >= max_rounds {
                             phase = RoundPhase::Summary;
+                            let stats = format!(
+                                "{}: {}/{}  •  {}: {}",
+                                ctx.tr("Score", "Рахунок"),
+                                score,
+                                max_rounds,
+                                ctx.tr("Best", "Рекорд"),
+                                save.best_score
+                            );
+                            summary_popup.open_result(
+                                ctx.tr("Quiz Complete!", "Гру завершено!"),
+                                &stats,
+                                &[ctx.tr("Play Again", "Ще раз"), ctx.tr("Exit", "Вихід")],
+                            );
                             continue;
                         }
                     }
@@ -1202,23 +1215,26 @@ fn run_music_quiz(ctx: &mut HostContext, _file: Option<&Path>) -> i32 {
                 }
             }
             RoundPhase::Summary => {
-                if inp.pressed(btn::A) {
-                    score = 0;
-                    round_num = 1;
-                    cursor = 0;
-                    rng.shuffle(&mut deck);
-                    deck_pos = 0;
-                    phase = RoundPhase::Guessing;
-                    round = start_next_round(
-                        ctx,
-                        &pool,
-                        &library_pool,
-                        &mut deck,
-                        &mut deck_pos,
-                        &mut rng,
-                    );
-                } else if inp.pressed(btn::B) {
-                    break;
+                match summary_popup.handle_input(inp.pressed) {
+                    PopupAction::Selected(0) => {
+                        summary_popup.close();
+                        score = 0;
+                        round_num = 1;
+                        cursor = 0;
+                        rng.shuffle(&mut deck);
+                        deck_pos = 0;
+                        phase = RoundPhase::Guessing;
+                        round = start_next_round(
+                            ctx,
+                            &pool,
+                            &library_pool,
+                            &mut deck,
+                            &mut deck_pos,
+                            &mut rng,
+                        );
+                    }
+                    PopupAction::Selected(_) => break,
+                    PopupAction::None | PopupAction::Moved | PopupAction::Cancelled => {}
                 }
             }
         }

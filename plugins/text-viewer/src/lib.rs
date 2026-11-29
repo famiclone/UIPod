@@ -22,9 +22,69 @@ use uipod_ebook::{
     ProgressDisplay, ReaderFont, ReaderPrefs, ReadingMode, VisualItemKind, READER_FONT_SIZES,
     READER_LINE_SPACINGS, READER_SPEC,
 };
+use uipod_plugin_sdk::ui::{
+    draw_popup_card_frame, show_context_menu_step, HelpControl, MenuDirOutcome, PluginHelpContent,
+};
 use uipod_plugin_sdk::{
     btn, uipod_declare_plugin, FontWeight, HostContext, MenuItem, MenuOutcome, PluginCategory,
     PluginKind, PluginTheme, TextAlign,
+};
+
+const TEXT_VIEWER_HELP: PluginHelpContent = PluginHelpContent {
+    title_en: "Reader — Help",
+    title_uk: "Читалка — Довідка",
+    controls: &[
+        HelpControl {
+            key_en: "Left / Right",
+            key_uk: "Вліво / Вправо",
+            action_en: "Previous / Next page",
+            action_uk: "Попередня / Наступна стор.",
+        },
+        HelpControl {
+            key_en: "Up / Down",
+            key_uk: "Вгору / Вниз",
+            action_en: "Scroll text or footnote",
+            action_uk: "Прокрутка тексту або виноски",
+        },
+        HelpControl {
+            key_en: "Select",
+            key_uk: "Select",
+            action_en: "Toggle Pages / Scroll mode",
+            action_uk: "Режим Сторінки / Прокрутка",
+        },
+        HelpControl {
+            key_en: "A / X",
+            key_uk: "A / X",
+            action_en: "Open Footnote · Font Size",
+            action_uk: "Відкрити виноску · Розмір",
+        },
+        HelpControl {
+            key_en: "Menu / Hold A",
+            key_uk: "Menu / Утрим. A",
+            action_en: "Reader Options & Chapters",
+            action_uk: "Опції читалки та Розділи",
+        },
+        HelpControl {
+            key_en: "Start · L2 / R2",
+            key_uk: "Start · L2 / R2",
+            action_en: "Music Play/Pause · Track",
+            action_uk: "Музика Грати/Пауза · Трек",
+        },
+        HelpControl {
+            key_en: "B",
+            key_uk: "B",
+            action_en: "Save bookmark & Exit",
+            action_uk: "Зберегти закладку і вийти",
+        },
+    ],
+    rules_en: &[
+        "Reads .epub, .fb2, .fb2.zip, DRM-free .mobi, .md, .txt, and .lrc documents.",
+        "Bookmarks and chapter progress save automatically whenever you exit.",
+    ],
+    rules_uk: &[
+        "Підтримує книги .epub, .fb2, .fb2.zip, .mobi (без DRM), .md, .txt та .lrc.",
+        "Закладка й місце читання зберігаються автоматично під час виходу.",
+    ],
 };
 
 const MAX_BOOK_BYTES: u64 = 64 * 1024 * 1024; // 64 MiB safety cap
@@ -52,11 +112,11 @@ fn default_guide_markdown(uk: bool) -> &'static str {
          Open **.epub**, **.fb2**, **.fb2.zip**, DRM-free **.mobi**, **.md**, **.txt**, **.lrc**, and **.log** files directly from **Main -> Browse** by pressing **A**[^fn1].\n\
          \n\
          ## Reader Controls\n\
-         - **D-Pad Left / Right** — Previous / Next page (or screen jump in Scroll mode)\n\
-         - **D-Pad Up / Down** — Smooth vertical scroll or footnote focus\n\
+         - **Left / Right** — Previous / Next page (or screen jump in Scroll mode)\n\
+         - **Up / Down** — Smooth vertical scroll or footnote focus\n\
          - **SELECT** — Toggle **Paginated (↔)** vs **Infinite Scroll (↕)** at the exact same spot\n\
          - **A** — Open visible **Footnote** popup card (**B** closes the card)\n\
-         - **MENU / Hold A** — **Reader Options** (**Chapters / TOC**, Reading Mode, **Font (Geologica / Noto Serif)**, Font Size, Hide UI, Progress Label)\n\
+         - **MENU / Hold A** — **Reader Options** (**Chapters / TOC**, Reading Mode, **Font (Geologica / Noto Serif)**, Font Size, Hide UI, Progress Label, Help)\n\
          - **START** — Toggle background music Play / Pause\n\
          - **L2 / R2** — Previous / Next background music track\n\
          - **B** — Save reading progress & exit (**Hold B** -> Main Menu)\n\
@@ -204,9 +264,9 @@ fn open_chapters_menu(
     }
 }
 
-/// Opens `Reader Options` (`MENU`), with `Chapters` at the top row.
+/// Opens `Reader Options` (`MENU`), with `Chapters` at the top row and `Help` before `Exit`.
 fn open_reader_options_menu(
-    ctx: &HostContext,
+    ctx: &mut HostContext,
     session: &mut BookSession,
     prefs: &mut ReaderPrefs,
     bmark_key: &Option<String>,
@@ -261,6 +321,7 @@ fn open_reader_options_menu(
             }
         };
 
+        let title = ctx.tr("Reader Options", "Опції читалки");
         let items = [
             chap_item,
             MenuItem::option(ctx.tr("Reading Mode", "Режим читання"), mode_lbl),
@@ -271,94 +332,107 @@ fn open_reader_options_menu(
             MenuItem::option(ctx.tr("Progress Label", "Індикатор прогресу"), prog_lbl),
             MenuItem::action(ctx.tr("Go to Beginning", "На початок")),
             MenuItem::action(ctx.tr("Go to End", "У кінець")),
+            MenuItem::submenu(ctx.tr("Help", "Довідка")),
             MenuItem::action(ctx.tr("Exit", "Вихід")),
         ];
 
-        match ctx.show_menu(ctx.tr("Reader Options", "Опції читалки"), &items, sel) {
-            MenuOutcome::Cancelled => return false,
-            MenuOutcome::ForceExit => return true,
-            MenuOutcome::Selected(0) => {
-                sel = 0;
-                if toc_empty {
-                    ctx.show_splash(ctx.tr("No chapters", "Немає розділів"), 1100);
-                } else {
-                    match open_chapters_menu(
-                        ctx,
-                        session,
-                        prefs,
-                        bmark_key,
-                        worker,
-                        sw,
-                        sh,
-                        ctx.ticks_ms(),
-                    ) {
-                        OptionsOutcome::JumpedToChapter => return false,
-                        OptionsOutcome::BackToReading => {}
-                        OptionsOutcome::ExitReader => return true,
+        let Some(outcome) =
+            show_context_menu_step(ctx, title, &items, &mut sel, 9, &TEXT_VIEWER_HELP)
+        else {
+            continue;
+        };
+        match outcome {
+            MenuDirOutcome::Cancelled => return false,
+            MenuDirOutcome::ForceExit => return true,
+            MenuDirOutcome::Activated { index, dir } => match index {
+                0 if dir >= 0 => {
+                    if toc_empty {
+                        ctx.show_splash(ctx.tr("No chapters", "Немає розділів"), 1100);
+                    } else {
+                        match open_chapters_menu(
+                            ctx,
+                            session,
+                            prefs,
+                            bmark_key,
+                            worker,
+                            sw,
+                            sh,
+                            ctx.ticks_ms(),
+                        ) {
+                            OptionsOutcome::JumpedToChapter => return false,
+                            OptionsOutcome::BackToReading => {}
+                            OptionsOutcome::ExitReader => return true,
+                        }
                     }
                 }
-            }
-            MenuOutcome::Selected(1) => {
-                sel = 1;
-                session.view.refresh_anchor_from_mode(prefs.mode);
-                let spot = session.view.anchor_offset;
-                prefs.mode = prefs.mode.toggle();
-                save_prefs(ctx, prefs);
-                session.view.sync_to_anchor(spot);
-                save_session_bookmark(ctx, bmark_key, session, prefs);
-            }
-            MenuOutcome::Selected(2) => {
-                sel = 2;
-                session.view.refresh_anchor_from_mode(prefs.mode);
-                prefs.font = prefs.font.toggle();
-                save_prefs(ctx, prefs);
-                session.view.invalidate_layout();
-            }
-            MenuOutcome::Selected(3) => {
-                sel = 3;
-                session.view.refresh_anchor_from_mode(prefs.mode);
-                prefs.size_idx = (prefs.size_idx + 1) % READER_FONT_SIZES.len();
-                save_prefs(ctx, prefs);
-                session.view.invalidate_layout();
-            }
-            MenuOutcome::Selected(4) => {
-                sel = 4;
-                session.view.refresh_anchor_from_mode(prefs.mode);
-                prefs.spacing_idx = (prefs.spacing_idx + 1) % READER_LINE_SPACINGS.len();
-                save_prefs(ctx, prefs);
-                session.view.invalidate_layout();
-            }
-            MenuOutcome::Selected(5) => {
-                sel = 5;
-                session.view.refresh_anchor_from_mode(prefs.mode);
-                prefs.hide_ui = !prefs.hide_ui;
-                session.view.ui_hidden = prefs.hide_ui;
-                session.view.ui_reveal_until_ms = 0;
-                save_prefs(ctx, prefs);
-                session.view.invalidate_layout();
-            }
-            MenuOutcome::Selected(6) => {
-                sel = 6;
-                prefs.progress_display = prefs.progress_display.toggle();
-                save_prefs(ctx, prefs);
-            }
-            MenuOutcome::Selected(7) => {
-                session.jump_to_beginning(prefs, sw, sh);
-                if let Some(ref w) = worker {
-                    w.notify_focus_chapter(0, ctx.theme().bg);
+                0 => {}
+                1 => {
+                    session.view.refresh_anchor_from_mode(prefs.mode);
+                    let spot = session.view.anchor_offset;
+                    prefs.mode = prefs.mode.toggle();
+                    save_prefs(ctx, prefs);
+                    session.view.sync_to_anchor(spot);
+                    save_session_bookmark(ctx, bmark_key, session, prefs);
                 }
-                save_session_bookmark(ctx, bmark_key, session, prefs);
-                return false;
-            }
-            MenuOutcome::Selected(8) => {
-                session.jump_to_end(prefs, sw, sh);
-                if let Some(ref w) = worker {
-                    w.notify_focus_chapter(session.active_chapter, ctx.theme().bg);
+                2 => {
+                    session.view.refresh_anchor_from_mode(prefs.mode);
+                    prefs.font = prefs.font.toggle();
+                    save_prefs(ctx, prefs);
+                    session.view.invalidate_layout();
                 }
-                save_session_bookmark(ctx, bmark_key, session, prefs);
-                return false;
-            }
-            MenuOutcome::Selected(_) => return true,
+                3 => {
+                    session.view.refresh_anchor_from_mode(prefs.mode);
+                    let n = READER_FONT_SIZES.len();
+                    prefs.size_idx = if dir < 0 {
+                        (prefs.size_idx + n - 1) % n
+                    } else {
+                        (prefs.size_idx + 1) % n
+                    };
+                    save_prefs(ctx, prefs);
+                    session.view.invalidate_layout();
+                }
+                4 => {
+                    session.view.refresh_anchor_from_mode(prefs.mode);
+                    let n = READER_LINE_SPACINGS.len();
+                    prefs.spacing_idx = if dir < 0 {
+                        (prefs.spacing_idx + n - 1) % n
+                    } else {
+                        (prefs.spacing_idx + 1) % n
+                    };
+                    save_prefs(ctx, prefs);
+                    session.view.invalidate_layout();
+                }
+                5 => {
+                    session.view.refresh_anchor_from_mode(prefs.mode);
+                    prefs.hide_ui = !prefs.hide_ui;
+                    session.view.ui_hidden = prefs.hide_ui;
+                    session.view.ui_reveal_until_ms = 0;
+                    save_prefs(ctx, prefs);
+                    session.view.invalidate_layout();
+                }
+                6 => {
+                    prefs.progress_display = prefs.progress_display.toggle();
+                    save_prefs(ctx, prefs);
+                }
+                7 if dir >= 0 => {
+                    session.jump_to_beginning(prefs, sw, sh);
+                    if let Some(ref w) = worker {
+                        w.notify_focus_chapter(0, ctx.theme().bg);
+                    }
+                    save_session_bookmark(ctx, bmark_key, session, prefs);
+                    return false;
+                }
+                8 if dir >= 0 => {
+                    session.jump_to_end(prefs, sw, sh);
+                    if let Some(ref w) = worker {
+                        w.notify_focus_chapter(session.active_chapter, ctx.theme().bg);
+                    }
+                    save_session_bookmark(ctx, bmark_key, session, prefs);
+                    return false;
+                }
+                7 | 8 => {}
+                _ => return true,
+            },
         }
     }
 }
@@ -588,10 +662,10 @@ fn draw_bottom_progress_strip(
 }
 
 /// Renders the floating interactive Footnote popup card (`Up/Down` scrollable, `B` closes)
-/// using `session.metrics` (`zero` UI renderer mutex locks).
+/// using `session.metrics` (`zero` UI renderer mutex locks) and native popup chrome.
 #[allow(clippy::too_many_arguments)]
 fn draw_footnote_popup_card(
-    ctx: &HostContext,
+    ctx: &mut HostContext,
     session: &mut BookSession,
     font: ReaderFont,
     t: PluginTheme,
@@ -605,8 +679,9 @@ fn draw_footnote_popup_card(
     };
 
     let card_w = (sw - READER_SPEC.fn_card_margin_x * 2.0).min(READER_SPEC.fn_card_max_w);
-    let inner_w = (card_w - READER_SPEC.fn_card_pad_x * 2.0).max(160.0);
-    let body_fsz = READER_SPEC.fn_body_font;
+    let scrollbar_reserve = 28.0;
+    let inner_w = (card_w - READER_SPEC.fn_card_pad_x * 2.0 - scrollbar_reserve).max(160.0);
+    let body_fsz = READER_SPEC.fn_body_font.max(26.0);
     let line_h = (body_fsz * 1.36).round();
     let body_style = font.style_flag();
 
@@ -615,67 +690,44 @@ fn draw_footnote_popup_card(
     });
 
     let max_card_h = (sh * READER_SPEC.fn_card_max_h_ratio).clamp(220.0, 520.0);
-    let header_band_h = 50.0;
-    let footer_band_h = 40.0;
+    let header_band_h = 56.0;
+    let bottom_pad_h = 22.0;
     let max_body_lines =
-        (((max_card_h - header_band_h - footer_band_h) / line_h).floor() as usize).max(2);
+        (((max_card_h - header_band_h - bottom_pad_h) / line_h).floor() as usize).max(2);
     let vis_lines = wrapped.len().min(max_body_lines);
     let max_scroll = wrapped.len().saturating_sub(vis_lines);
     if session.view.footnote_scroll_line > max_scroll {
         session.view.footnote_scroll_line = max_scroll;
     }
 
-    let card_h = header_band_h + (vis_lines as f32) * line_h + footer_band_h;
+    let body_h = (vis_lines as f32) * line_h;
+    let card_h = header_band_h + body_h + bottom_pad_h;
     let card_x = ((sw - card_w) * 0.5).round();
     let card_y = ((sh - card_h) * 0.5).round();
 
-    ctx.fill_rect(
-        card_x + 6.0,
-        card_y + 6.0,
-        card_w,
-        card_h,
-        READER_SPEC.fn_card_radius,
-        t.fg1,
-    );
-    ctx.fill_rect(
-        card_x,
-        card_y,
-        card_w,
-        card_h,
-        READER_SPEC.fn_card_radius,
-        t.bg,
-    );
-    ctx.stroke_rect(
-        card_x,
-        card_y,
-        card_w,
-        card_h,
-        READER_SPEC.fn_card_radius,
-        READER_SPEC.fn_card_stroke,
-        t.fg,
-    );
+    draw_popup_card_frame(ctx, t, card_x, card_y, card_w, card_h);
 
     let title_str = format!("{} {}", ctx.tr("Footnote", "Виноска"), note.title);
     ctx.draw_text(
         card_x + READER_SPEC.fn_card_pad_x,
-        card_y + 26.0,
+        card_y + 28.0,
         &title_str,
-        READER_SPEC.fn_title_font,
+        READER_SPEC.fn_title_font.max(28.0),
         FontWeight::Bold,
         TextAlign::Left,
         t.fg,
     );
-    if max_scroll > 0 {
-        let sc_lbl = format!(
+    if total_vis_fns > 1 {
+        let idx_lbl = format!(
             "{}/{}",
-            session.view.footnote_scroll_line + vis_lines,
-            wrapped.len()
+            session.view.focused_fn_slot.min(total_vis_fns - 1) + 1,
+            total_vis_fns
         );
         ctx.draw_text(
             card_x + card_w - READER_SPEC.fn_card_pad_x,
-            card_y + 26.0,
-            &sc_lbl,
-            READER_SPEC.fn_hint_font,
+            card_y + 28.0,
+            &idx_lbl,
+            24.0,
             FontWeight::SemiBold,
             TextAlign::Right,
             t.fg2,
@@ -711,30 +763,17 @@ fn draw_footnote_popup_card(
         );
     }
 
-    let hint = if total_vis_fns > 1 && max_scroll > 0 {
-        ctx.tr(
-            "Up/Down: Scroll  ·  A: Next Note  ·  B: Close",
-            "Вгору/Вниз: Прокрутка  ·  A: Наст. виноска  ·  B: Закрити",
-        )
-    } else if total_vis_fns > 1 {
-        ctx.tr("A: Next Note  ·  B: Close", "A: Наст. виноска  ·  B: Закрити")
-    } else if max_scroll > 0 {
-        ctx.tr(
-            "Up/Down: Scroll  ·  B: Close",
-            "Вгору/Вниз: Прокрутка  ·  B: Закрити",
-        )
-    } else {
-        ctx.tr("B: Close", "B: Закрити")
-    };
-    ctx.draw_text(
-        card_x + card_w * 0.5,
-        card_y + card_h - 20.0,
-        hint,
-        READER_SPEC.fn_hint_font,
-        FontWeight::SemiBold,
-        TextAlign::Center,
-        t.fg2,
-    );
+    if max_scroll > 0 {
+        ctx.draw_scrollbar(
+            card_x + card_w - READER_SPEC.fn_card_pad_x - 12.0,
+            body_top,
+            12.0,
+            body_h,
+            wrapped.len(),
+            session.view.footnote_scroll_line,
+            vis_lines,
+        );
+    }
 }
 
 /// Opens a file-backed `BookSession` without ever blocking the Rockbox cooperative audio thread

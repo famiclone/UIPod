@@ -3,9 +3,96 @@
 
 use std::path::Path;
 
-use uipod_plugin_sdk::{
-    btn, uipod_declare_plugin, HostContext, PluginCategory, PluginKind, SCREEN_HEIGHT, SCREEN_WIDTH,
+use uipod_plugin_sdk::ui::{
+    show_context_menu_step, HelpControl, MenuDirOutcome, PluginHelpContent,
 };
+use uipod_plugin_sdk::{
+    btn, uipod_declare_plugin, HostContext, MenuItem, PluginCategory, PluginKind, SCREEN_HEIGHT,
+    SCREEN_WIDTH,
+};
+
+const PLASMA_HELP: PluginHelpContent = PluginHelpContent {
+    title_en: "LCD Plasma — Help",
+    title_uk: "LCD Плазма — Довідка",
+    controls: &[
+        HelpControl {
+            key_en: "Left / Right",
+            key_uk: "Вліво / Вправо",
+            action_en: "Switch plasma shader preset",
+            action_uk: "Змінити пресет плазми",
+        },
+        HelpControl {
+            key_en: "A",
+            key_uk: "A",
+            action_en: "Pause / Resume animation",
+            action_uk: "Пауза / Продовжити анімацію",
+        },
+        HelpControl {
+            key_en: "Start / Menu",
+            key_uk: "Start / Menu",
+            action_en: "Open Plasma menu",
+            action_uk: "Відкрити меню плазми",
+        },
+        HelpControl {
+            key_en: "B",
+            key_uk: "B",
+            action_en: "Exit",
+            action_uk: "Вихід",
+        },
+    ],
+    rules_en: &[
+        "Full-screen 60 FPS 4-shade Bayer-dithered demoscene visualizer.",
+        "Adapts automatically to your active UIPod 4-shade color palette.",
+    ],
+    rules_uk: &[
+        "Повноекранний 60 FPS 4-відтінковий демосцен-візуалізатор із дизерингом Баєра.",
+        "Автоматично адаптується до поточної 4-кольорової теми UIPod.",
+    ],
+};
+
+fn open_plasma_menu(ctx: &mut HostContext, preset: &mut usize, paused: &mut bool) -> bool {
+    let mut sel = 0usize;
+    loop {
+        let preset_lbl = match *preset {
+            0 => ctx.tr("Classic Sine", "Класична хвиля"),
+            1 => ctx.tr("Radial Ripple", "Радіальні кола"),
+            _ => ctx.tr("Interference", "Інтерференція"),
+        };
+        let anim_lbl = if *paused {
+            ctx.tr("Paused", "Пауза")
+        } else {
+            ctx.tr("Running", "Активна")
+        };
+        let title = ctx.tr("LCD Plasma", "LCD Плазма");
+        let items = [
+            MenuItem::action(ctx.tr("Continue", "Продовжити")),
+            MenuItem::option(ctx.tr("Preset", "Пресет"), preset_lbl),
+            MenuItem::option(ctx.tr("Animation", "Анімація"), anim_lbl),
+            MenuItem::submenu(ctx.tr("Help", "Довідка")),
+            MenuItem::action(ctx.tr("Exit", "Вихід")),
+        ];
+        let Some(outcome) = show_context_menu_step(ctx, title, &items, &mut sel, 3, &PLASMA_HELP)
+        else {
+            continue;
+        };
+        match outcome {
+            MenuDirOutcome::Activated { index: 0, .. } | MenuDirOutcome::Cancelled => {
+                return false;
+            }
+            MenuDirOutcome::Activated { index: 1, dir } => {
+                *preset = if dir < 0 {
+                    (*preset + 2) % 3
+                } else {
+                    (*preset + 1) % 3
+                };
+            }
+            MenuDirOutcome::Activated { index: 2, .. } => {
+                *paused = !*paused;
+            }
+            _ => return true,
+        }
+    }
+}
 
 const BAYER4: [[i32; 4]; 4] = [
     [0, 8, 2, 10],
@@ -41,7 +128,13 @@ fn run_lcd_plasma(ctx: &mut HostContext, _file: Option<&Path>) -> i32 {
         if inp.should_exit || inp.pressed(btn::B) {
             return 0;
         }
-        if inp.pressed(btn::A | btn::START) {
+        if inp.menu_requested || inp.pressed(btn::START | btn::MENU) {
+            if open_plasma_menu(ctx, &mut preset, &mut paused) {
+                return 0;
+            }
+            continue;
+        }
+        if inp.pressed(btn::A) {
             paused = !paused;
         }
         if inp.pressed(btn::LEFT) {

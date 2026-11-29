@@ -10,6 +10,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 pub mod puzzle_kit;
+pub mod ui;
 
 /// Magic identifier `"UIPP"` (`0x5549_5050`) stored in [`UIPodPluginDescriptor::magic`].
 pub const UIPOD_PLUGIN_MAGIC: u32 = 0x5549_5050;

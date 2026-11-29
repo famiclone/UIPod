@@ -1,19 +1,22 @@
-//! Declarative `LayoutSpec` and 4-shade vector + custom pixel-pip card renderer
-//! for `Solitaire` (`Klondike Draw 1/3` & `TriPeaks`).
+//! Declarative `SolitaireLayoutSpec` and centered 4-shade vector + custom pixel-pip card renderer
+//! for `Solitaire` (`Klondike Draw 1/3` & `TriPeaks`), using `sdk::ui` system header, status strip,
+//! `NativeToastPopup`, `NativeConfirmPopup`, and `PluginHelpModal`.
 
 use uipod_plugin_sdk::puzzle_kit::{
-    draw_hud_footer, draw_hud_header, fmt_clock_sec, rgb_to_rgba, theme_hash, HudAudioState,
-    PluginCanvas, HUD_LAYOUT,
+    fmt_clock_sec, rgb_to_rgba, theme_hash, HudAudioState, PluginCanvas,
+};
+use uipod_plugin_sdk::ui::{
+    draw_header, draw_status_strip, draw_toast_popup, ToastPosition, UI_SPEC,
 };
 use uipod_plugin_sdk::{FontWeight, PluginTheme, TextAlign};
 
 use crate::cards::{Card, Suit};
 use crate::klondike::{GrabSource, KlondikeCursor, KlondikeGame};
 use crate::tripeaks::{TriPeaksCursor, TriPeaksGame, PYRAMID_COUNT, PYRAMID_SLOTS};
-use crate::{SolitaireMode, SolitaireSuite};
+use crate::{SolitaireMode, SolitaireSuite, SOLITAIRE_HELP};
 
 pub struct SolitaireLayoutSpec {
-    // Klondike geometry (`1024x768`)
+    // Klondike geometry (`1024x768`, centered: 7 * 108 + 6 * 26 = 912 -> left = 56, right = 56)
     pub kl_card_w: f32,
     pub kl_card_h: f32,
     pub kl_card_r: f32,
@@ -24,7 +27,7 @@ pub struct SolitaireLayoutSpec {
     pub kl_waste_fan_dx: f32,
     pub kl_down_step_y: f32,
     pub kl_up_step_y: f32,
-    // TriPeaks geometry (`1024x768`)
+    // TriPeaks geometry (`1024x768`, centered: 18 * 48 + 88 = 952 -> left = 36, right = 36)
     pub tp_card_w: f32,
     pub tp_card_h: f32,
     pub tp_card_r: f32,
@@ -43,27 +46,27 @@ pub struct SolitaireLayoutSpec {
 
 pub const LAYOUT: SolitaireLayoutSpec = SolitaireLayoutSpec {
     kl_card_w: 108.0,
-    kl_card_h: 146.0,
+    kl_card_h: 142.0,
     kl_card_r: 8.0,
     kl_col_gap: 26.0,
     kl_left_x: 56.0, // 7 * 108 + 6 * 26 = 912 -> (1024 - 912)/2 = 56
-    kl_top_y: HUD_LAYOUT.playfield_top + 14.0,
-    kl_tableau_y: HUD_LAYOUT.playfield_top + 178.0,
+    kl_top_y: 174.0,
+    kl_tableau_y: 332.0,
     kl_waste_fan_dx: 26.0,
-    kl_down_step_y: 16.0,
-    kl_up_step_y: 28.0,
+    kl_down_step_y: 14.0,
+    kl_up_step_y: 26.0,
 
     tp_card_w: 88.0,
-    tp_card_h: 124.0,
+    tp_card_h: 120.0,
     tp_card_r: 7.0,
     tp_half_step_x: 48.0, // 18 * 48 + 88 = 952 -> (1024 - 952)/2 = 36
     tp_left_x: 36.0,
-    tp_top_y: HUD_LAYOUT.playfield_top + 18.0,
-    tp_row_step_y: 72.0,
-    tp_bottom_y: HUD_LAYOUT.playfield_top + 486.0,
+    tp_top_y: 176.0,
+    tp_row_step_y: 66.0,
+    tp_bottom_y: 616.0,
 
-    rank_fsz_kl: 22.0,
-    rank_fsz_tp: 20.0,
+    rank_fsz_kl: 24.0,
+    rank_fsz_tp: 22.0,
     small_pip_sz: 15.0,
     center_pip_kl: 45.0,
     center_pip_tp: 38.0,
@@ -294,15 +297,15 @@ impl SolitaireRenderCache {
 
         // Top-left rank: red cards get a crisp light-interior outlined pill so Red vs Black is unmistakable even in cascades!
         if red {
-            let pill_w = if card.rank() == 10 { 32.0 } else { 24.0 };
-            let pill_h = 22.0;
+            let pill_w = if card.rank() == 10 { 38.0 } else { 28.0 };
+            let pill_h = 27.0;
             c.fill_rect(x + 5.0, y + 4.0, pill_w, pill_h, 4.0, t.fg1);
             c.stroke_rect(x + 5.0, y + 4.0, pill_w, pill_h, 4.0, 1.5, t.fg);
             c.draw_text(
                 x + 5.0 + pill_w * 0.5,
                 y + 4.0 + pill_h * 0.5,
                 r_str,
-                fsz - 2.0,
+                (fsz - 1.0).max(22.0),
                 FontWeight::Bold,
                 TextAlign::Center,
                 t.fg,
@@ -310,7 +313,7 @@ impl SolitaireRenderCache {
         } else {
             c.draw_text(
                 x + 8.0,
-                y + 15.0,
+                y + 16.0,
                 r_str,
                 fsz,
                 FontWeight::Bold,
@@ -353,9 +356,9 @@ impl SolitaireRenderCache {
         // Bottom-right rank echo
         c.draw_text(
             x + w - 8.0,
-            y + h - 14.0,
+            y + h - 15.0,
             r_str,
-            fsz - 3.0,
+            (fsz - 2.0).max(22.0),
             FontWeight::SemiBold,
             TextAlign::Right,
             if red { t.fg2 } else { t.fg },
@@ -422,7 +425,6 @@ fn render_klondike(
     t: PluginTheme,
     g: &KlondikeGame,
     cache: &SolitaireRenderCache,
-    uk: bool,
 ) {
     let l = &LAYOUT;
     let cw = l.kl_card_w;
@@ -450,13 +452,13 @@ fn render_klondike(
         cache.draw_card_back(c, t, sx, sy, cw, ch, cr);
         // Stock count pill
         let cnt = g.stock.len().to_string();
-        c.fill_rect(sx + cw - 36.0, sy + ch - 26.0, 30.0, 20.0, 5.0, t.bg);
-        c.stroke_rect(sx + cw - 36.0, sy + ch - 26.0, 30.0, 20.0, 5.0, 1.5, t.fg);
+        c.fill_rect(sx + cw - 46.0, sy + ch - 34.0, 40.0, 28.0, 6.0, t.bg);
+        c.stroke_rect(sx + cw - 46.0, sy + ch - 34.0, 40.0, 28.0, 6.0, 2.0, t.fg);
         c.draw_text(
-            sx + cw - 21.0,
-            sy + ch - 16.0,
+            sx + cw - 26.0,
+            sy + ch - 20.0,
             &cnt,
-            15.0,
+            22.0,
             FontWeight::Bold,
             TextAlign::Center,
             t.fg,
@@ -494,32 +496,7 @@ fn render_klondike(
         }
     }
 
-    // 3. Auto-Complete hint badge in gap (`col 2`) when unlocked
-    if g.all_tableau_revealed() && !g.autocompleting {
-        let gx = col_x_klondike(2) + 8.0;
-        let gy = l.kl_top_y + 46.0;
-        c.fill_rect(gx - 8.0, gy, cw, 54.0, 8.0, t.fg);
-        c.draw_text(
-            gx - 8.0 + cw * 0.5,
-            gy + 18.0,
-            "R1",
-            19.0,
-            FontWeight::Bold,
-            TextAlign::Center,
-            t.bg,
-        );
-        c.draw_text(
-            gx - 8.0 + cw * 0.5,
-            gy + 39.0,
-            if uk { "Автозбір" } else { "Auto-Win" },
-            15.0,
-            FontWeight::SemiBold,
-            TextAlign::Center,
-            t.fg1,
-        );
-    }
-
-    // 4. Foundations `0..4` (`cols 3..=6`)
+    // 3. Foundations `0..4` (`cols 3..=6`)
     for f in 0..4 {
         let fx = col_x_klondike(3 + f);
         let fy = l.kl_top_y;
@@ -544,8 +521,8 @@ fn render_klondike(
         }
     }
 
-    // 5. Seven Tableau Columns (`cols 0..7`)
-    let max_col_h = HUD_LAYOUT.playfield_bottom - l.kl_tableau_y - 10.0;
+    // 4. Seven Tableau Columns (`cols 0..7`)
+    let max_col_h = UI_SPEC.playfield_bottom_y - l.kl_tableau_y;
     for col in 0..7 {
         let cx = col_x_klondike(col);
         let cy0 = l.kl_tableau_y;
@@ -672,45 +649,9 @@ fn render_tripeaks(
         }
     }
 
-    // Bottom Tray: Deal Badge | Stock (`X` / `A`) | Active Waste Card | Streak Multiplier Panel
+    // Centered Bottom Stock + Active Waste Tray (`404..620` -> centered horizontally!)
     let by = l.tp_bottom_y;
-
-    // Left info card: Deal + Remaining Pyramid Cards
-    let info_x = 36.0;
-    let info_w = 248.0;
-    c.fill_rect(info_x, by + 12.0, info_w, ch - 24.0, 8.0, t.bg);
-    c.stroke_rect(info_x, by + 12.0, info_w, ch - 24.0, 8.0, 2.0, t.fg1);
-    let deal_lbl = if uk {
-        format!("РОЗДАЧА #{}", g.deal_number)
-    } else {
-        format!("DEAL #{}", g.deal_number)
-    };
-    let rem_lbl = if uk {
-        format!("У піраміді: {} карт", g.remaining_pyramid_cards())
-    } else {
-        format!("Cards left: {}", g.remaining_pyramid_cards())
-    };
-    c.draw_text(
-        info_x + info_w * 0.5,
-        by + 42.0,
-        &deal_lbl,
-        20.0,
-        FontWeight::Bold,
-        TextAlign::Center,
-        t.fg,
-    );
-    c.draw_text(
-        info_x + info_w * 0.5,
-        by + 78.0,
-        &rem_lbl,
-        18.0,
-        FontWeight::Medium,
-        TextAlign::Center,
-        t.fg2,
-    );
-
-    // Center-left: Stock Pile
-    let stock_x = 382.0;
+    let stock_x = 404.0;
     if g.stock.is_empty() {
         draw_empty_slot(c, t, stock_x, by, cw, ch, cr, Some("0"));
     } else {
@@ -719,12 +660,12 @@ fn render_tripeaks(
         }
         cache.draw_card_back(c, t, stock_x, by, cw, ch, cr);
         let cnt = format!("{}", g.stock.len());
-        c.fill_rect(stock_x + 14.0, by + ch * 0.5 - 15.0, cw - 28.0, 30.0, 6.0, t.bg);
+        c.fill_rect(stock_x + 14.0, by + ch * 0.5 - 17.0, cw - 28.0, 34.0, 6.0, t.bg);
         c.stroke_rect(
             stock_x + 14.0,
-            by + ch * 0.5 - 15.0,
+            by + ch * 0.5 - 17.0,
             cw - 28.0,
-            30.0,
+            34.0,
             6.0,
             2.0,
             t.fg,
@@ -733,7 +674,7 @@ fn render_tripeaks(
             stock_x + cw * 0.5,
             by + ch * 0.5,
             &cnt,
-            20.0,
+            24.0,
             FontWeight::Bold,
             TextAlign::Center,
             t.fg,
@@ -745,17 +686,17 @@ fn render_tripeaks(
 
     // Arrow between Stock and Active Waste
     c.draw_text(
-        494.0,
+        512.0,
         by + ch * 0.5,
         "→",
-        24.0,
+        28.0,
         FontWeight::Bold,
         TextAlign::Center,
         t.fg2,
     );
 
-    // Center-right: Active Waste Pile (`±1` target!)
-    let waste_x = 520.0;
+    // Active Waste Pile (`±1` target)
+    let waste_x = 532.0;
     if g.waste.len() > 1 {
         let prev = g.waste[g.waste.len() - 2];
         cache.draw_card_face(c, t, prev, waste_x - 10.0, by + 3.0, cw, ch, cr, true, false);
@@ -765,67 +706,14 @@ fn render_tripeaks(
         c.stroke_rect(waste_x - 2.0, by - 2.0, cw + 4.0, ch + 4.0, cr + 1.0, 2.5, t.fg);
     }
 
-    // Right: Combo Streak Multiplier Card
-    let str_x = 696.0;
-    let str_w = 292.0;
-    let active_combo = g.streak > 0;
-    c.fill_rect(
-        str_x,
-        by + 12.0,
-        str_w,
-        ch - 24.0,
-        8.0,
-        if active_combo { t.fg } else { t.bg },
-    );
-    c.stroke_rect(str_x, by + 12.0, str_w, ch - 24.0, 8.0, 2.0, t.fg);
-    let st_hdr = if uk { "СЕРІЯ (КОМБО)" } else { "STREAK MULTIPLIER" };
-    let st_val = if g.streak > 0 {
-        format!("x{}  (+{})", g.streak, g.streak * 100)
-    } else if uk {
-        "x0  •  ±1 або K↔A".to_string()
-    } else {
-        "x0  •  Play ±1 (K↔A)".to_string()
-    };
-    c.draw_text(
-        str_x + str_w * 0.5,
-        by + 40.0,
-        st_hdr,
-        16.0,
-        FontWeight::SemiBold,
-        TextAlign::Center,
-        if active_combo { t.fg1 } else { t.fg2 },
-    );
-    c.draw_text(
-        str_x + str_w * 0.5,
-        by + 76.0,
-        &st_val,
-        24.0,
-        FontWeight::Bold,
-        TextAlign::Center,
-        if active_combo { t.bg } else { t.fg },
-    );
-
-    // Peak bonus toast banner
+    // Peak bonus toast via shared NativeToastPopup
     if g.banner_ms > 0 {
         let msg = if uk {
             &g.banner_text_uk
         } else {
             &g.banner_text_en
         };
-        let bw = 420.0;
-        let bh = 40.0;
-        let bx = (HUD_LAYOUT.screen_w - bw) * 0.5;
-        let b_y = l.tp_bottom_y - 48.0;
-        c.fill_rect(bx, b_y, bw, bh, 8.0, t.fg);
-        c.draw_text(
-            bx + bw * 0.5,
-            b_y + bh * 0.5,
-            msg,
-            19.0,
-            FontWeight::Bold,
-            TextAlign::Center,
-            t.bg,
-        );
+        draw_toast_popup(c, t, msg, "", ToastPosition::TopPlayfield);
     }
 }
 
@@ -835,120 +723,75 @@ pub fn render_solitaire_suite(
     suite: &SolitaireSuite,
     audio: &HudAudioState,
     cache: &mut SolitaireRenderCache,
-    now_ms: u64,
+    _now_ms: u64,
     uk: bool,
 ) {
+    if suite.help_modal.open {
+        suite.help_modal.draw(c, t, &SOLITAIRE_HELP, uk, audio.status);
+        return;
+    }
+
     cache.ensure_theme(t);
 
-    c.fill_rect(0.0, 0.0, HUD_LAYOUT.screen_w, HUD_LAYOUT.screen_h, 0.0, t.bg);
+    c.fill_rect(
+        0.0,
+        UI_SPEC.header_band_h,
+        UI_SPEC.screen_w,
+        UI_SPEC.screen_h - UI_SPEC.header_band_h,
+        0.0,
+        t.bg,
+    );
 
-    let title = if uk { "ПАСЬЯНС" } else { "SOLITAIRE" };
+    let title = if uk { "Пасьянс" } else { "Solitaire" };
+    draw_header(c, t, title, audio.status);
+
     let mode_lbl = suite.mode.short_badge(uk);
+    let left_status = match suite.mode {
+        SolitaireMode::KlondikeDraw1 | SolitaireMode::KlondikeDraw3 => {
+            if suite.klondike.all_tableau_revealed() && !suite.klondike.won {
+                if uk {
+                    format!("{mode_lbl}  •  Автозбір готовий")
+                } else {
+                    format!("{mode_lbl}  •  Auto-Win Ready")
+                }
+            } else {
+                mode_lbl.to_string()
+            }
+        }
+        SolitaireMode::TriPeaks => {
+            if uk {
+                format!(
+                    "{mode_lbl}  •  Роздача #{}  •  x{}",
+                    suite.tripeaks.deal_number, suite.tripeaks.streak
+                )
+            } else {
+                format!(
+                    "{mode_lbl}  •  Deal #{}  •  x{}",
+                    suite.tripeaks.deal_number, suite.tripeaks.streak
+                )
+            }
+        }
+    };
+
     let score = suite.current_score();
     let moves = suite.current_moves();
     let clock = fmt_clock_sec(suite.elapsed_sec);
-    let stats = if uk {
-        format!("{clock}  •  {score} очк  •  {moves} хід")
+    let right_status = if uk {
+        format!("{score} очк  •  {moves} хід  •  {clock}")
     } else {
-        format!("{clock}  •  {score} pts  •  {moves} mv")
+        format!("{score} pts  •  {moves} mv  •  {clock}")
     };
-
-    draw_hud_header(c, t, title, mode_lbl, audio, &stats, now_ms, uk);
+    draw_status_strip(c, t, &left_status, &right_status);
 
     match suite.mode {
         SolitaireMode::KlondikeDraw1 | SolitaireMode::KlondikeDraw3 => {
-            render_klondike(c, t, &suite.klondike, cache, uk);
+            render_klondike(c, t, &suite.klondike, cache);
         }
         SolitaireMode::TriPeaks => {
             render_tripeaks(c, t, &suite.tripeaks, cache, uk);
         }
     }
 
-    let legend = match suite.mode {
-        SolitaireMode::KlondikeDraw1 | SolitaireMode::KlondikeDraw3 => {
-            if suite.klondike.grabbed.is_some() {
-                if uk {
-                    "A: Покласти  •  X: Авто-хід  •  B: Скасувати  •  Y/L1: Назад  •  START: Меню"
-                } else {
-                    "A: Place  •  X: Auto-Move  •  B: Cancel  •  Y/L1: Undo  •  START: Menu"
-                }
-            } else if uk {
-                "A: Взяти/Колода  •  X: Авто-хід  •  Y/L1: Назад  •  R1: Автозбір  •  START: Меню"
-            } else {
-                "A: Pick/Draw  •  X: Auto-Move  •  Y/L1: Undo  •  R1: Auto-Win  •  START: Menu"
-            }
-        }
-        SolitaireMode::TriPeaks => {
-            if uk {
-                "◀▶: Відкриті карти  •  A: Зіграти (±1)  •  X: З колоди  •  Y/L1: Назад  •  START: Меню"
-            } else {
-                "◀▶: Exposed Cards  •  A: Play (±1)  •  X: Draw Stock  •  Y/L1: Undo  •  START: Menu"
-            }
-        }
-    };
-    draw_hud_footer(c, t, legend);
-
-    // Non-intrusive end-of-deal banner (matching Tetris / Snake style, zero modal menu box!)
-    let status_banner: Option<(&str, String)> = match suite.mode {
-        SolitaireMode::KlondikeDraw1 | SolitaireMode::KlondikeDraw3 if suite.klondike.won => Some((
-            if uk { "ПЕРЕМОГА!" } else { "YOU WIN!" },
-            if uk {
-                "A: Нова роздача  •  START / B: Меню".to_string()
-            } else {
-                "A: Play Again  •  START / B: Menu".to_string()
-            },
-        )),
-        SolitaireMode::TriPeaks if suite.tripeaks.round_cleared => Some((
-            if uk {
-                "УСІ 3 ПІКИ ОЧИЩЕНО!"
-            } else {
-                "ALL 3 PEAKS CLEARED!"
-            },
-            if uk {
-                "A: Наступна роздача  •  START / B: Меню".to_string()
-            } else {
-                "A: Next Deal  •  START / B: Menu".to_string()
-            },
-        )),
-        SolitaireMode::TriPeaks if suite.tripeaks.no_more_moves => Some((
-            if uk {
-                "ХОДІВ БІЛЬШЕ НЕМАЄ"
-            } else {
-                "NO MORE MOVES"
-            },
-            if uk {
-                "Y/L1: Скасувати  •  A: Нова гра  •  START: Меню".to_string()
-            } else {
-                "Y/L1: Undo  •  A: New Game  •  START: Menu".to_string()
-            },
-        )),
-        _ => None,
-    };
-
-    if let Some((hdr_msg, sub_msg)) = status_banner {
-        let bw = 520.0;
-        let bh = 108.0;
-        let bx = (HUD_LAYOUT.screen_w - bw) * 0.5;
-        let by = (HUD_LAYOUT.screen_h - bh) * 0.5;
-        c.fill_rect(bx, by, bw, bh, 10.0, t.bg);
-        c.stroke_rect(bx, by, bw, bh, 10.0, 4.0, t.fg);
-        c.draw_text(
-            HUD_LAYOUT.screen_w * 0.5,
-            by + 36.0,
-            hdr_msg,
-            28.0,
-            FontWeight::Bold,
-            TextAlign::Center,
-            t.fg,
-        );
-        c.draw_text(
-            HUD_LAYOUT.screen_w * 0.5,
-            by + 76.0,
-            &sub_msg,
-            19.0,
-            FontWeight::SemiBold,
-            TextAlign::Center,
-            t.fg2,
-        );
-    }
+    // Native Victory / Round Cleared / Dead-End Confirm Popup
+    suite.result_popup.draw(c, t);
 }

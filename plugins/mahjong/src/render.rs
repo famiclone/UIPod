@@ -1,23 +1,20 @@
-//! Declarative `MahjongLayoutSpec` and high-contrast 4-shade `1024x768` 3D tile renderer:
+//! Declarative `MahjongLayoutSpec` and centered high-contrast 4-shade `1024x768` 3D tile renderer:
 //! - Crisp 3D stacked bevels + drop shadows (`z = 0..=4`)
 //! - Bright free tiles (`t.bg` + `t.fg`) vs Bayer-dithered blocked tiles so playable edges pop
-//! - Distinct vector suit art + top-left micro-badges (`1..9`+pip, `E/S/W/N`, `D1..D3`, `FL`, `SN`)
-//! - Pair-match pop animation, non-intrusive `No Moves Left` banner, and shared
-//!   `uipod_plugin_sdk::puzzle_kit::draw_modal_menu` overlay.
+//! - Distinct vector suit art + crisp top-left rank/suit badges
+//! - Shared `sdk::ui` system header, status strip, `NativeConfirmPopup`, and `PluginHelpModal`.
 
 use uipod_plugin_sdk::puzzle_kit::{
-    build_bayer_rgba, draw_hud_footer, draw_hud_header, fmt_clock_sec, theme_hash, HudAudioState,
-    PluginCanvas, HUD_LAYOUT,
+    build_bayer_rgba, fmt_clock_sec, theme_hash, HudAudioState, PluginCanvas,
 };
+use uipod_plugin_sdk::ui::{draw_header, draw_status_strip, UI_SPEC};
 use uipod_plugin_sdk::{FontWeight, PluginTheme, TextAlign};
 
 use crate::layouts::{TileCoord, TILE_COUNT};
 use crate::solver::{compute_free_mask, SuitVisual, TileKind};
-use crate::MahjongApp;
+use crate::{MahjongApp, MAHJONG_HELP};
 
 pub struct MahjongLayoutSpec {
-    pub board_origin_x: f32,
-    pub board_origin_y: f32,
     pub half_w: f32,
     pub half_h: f32,
     pub tile_w: f32,
@@ -30,16 +27,13 @@ pub struct MahjongLayoutSpec {
     pub shadow_dy: f32,
     pub tile_radius: f32,
     pub badge_fsz: f32,
-    pub banner_h: f32,
 }
 
 pub const LAYOUT: MahjongLayoutSpec = MahjongLayoutSpec {
-    board_origin_x: 54.0,
-    board_origin_y: HUD_LAYOUT.playfield_top + 34.0,
-    half_w: 30.0,
-    half_h: 37.0,
-    tile_w: 58.0,
-    tile_h: 72.0,
+    half_w: 31.0,
+    half_h: 35.0,
+    tile_w: 60.0,
+    tile_h: 68.0,
     layer_shift_x: -5.0,
     layer_shift_y: -5.0,
     bevel_dx: 5.0,
@@ -47,15 +41,36 @@ pub const LAYOUT: MahjongLayoutSpec = MahjongLayoutSpec {
     shadow_dx: 8.0,
     shadow_dy: 8.0,
     tile_radius: 6.0,
-    badge_fsz: 13.5,
-    banner_h: 36.0,
+    badge_fsz: 18.0,
 };
 
 impl MahjongLayoutSpec {
+    /// Computes exact `(origin_x, origin_y)` centering the 3D tile pyramid horizontally and vertically.
+    pub fn board_origin(&self, coords: &[TileCoord; TILE_COUNT]) -> (f32, f32) {
+        let mut min_x = f32::INFINITY;
+        let mut max_x = f32::NEG_INFINITY;
+        let mut min_y = f32::INFINITY;
+        let mut max_y = f32::NEG_INFINITY;
+        for tc in coords {
+            let rx = (tc.x as f32) * self.half_w + (tc.z as f32) * self.layer_shift_x;
+            let ry = (tc.y as f32) * self.half_h + (tc.z as f32) * self.layer_shift_y;
+            min_x = min_x.min(rx);
+            max_x = max_x.max(rx + self.tile_w + self.bevel_dx);
+            min_y = min_y.min(ry);
+            max_y = max_y.max(ry + self.tile_h + self.bevel_dy);
+        }
+        let bw = (max_x - min_x).max(1.0);
+        let bh = (max_y - min_y).max(1.0);
+        let ox = ((UI_SPEC.screen_w - bw) * 0.5 - min_x).round();
+        let avail_h = UI_SPEC.screen_h - UI_SPEC.playfield_top_y - 8.0;
+        let oy = (UI_SPEC.playfield_top_y + ((avail_h - bh) * 0.5).max(0.0) - min_y).round();
+        (ox, oy)
+    }
+
     #[inline]
-    pub fn tile_screen_xy(&self, c: TileCoord) -> (f32, f32) {
-        let x = self.board_origin_x + (c.x as f32) * self.half_w + (c.z as f32) * self.layer_shift_x;
-        let y = self.board_origin_y + (c.y as f32) * self.half_h + (c.z as f32) * self.layer_shift_y;
+    pub fn tile_screen_xy(&self, origin: (f32, f32), c: TileCoord) -> (f32, f32) {
+        let x = origin.0 + (c.x as f32) * self.half_w + (c.z as f32) * self.layer_shift_x;
+        let y = origin.1 + (c.y as f32) * self.half_h + (c.z as f32) * self.layer_shift_y;
         (x, y)
     }
 }
@@ -85,8 +100,8 @@ impl MahjongRenderCache {
             return;
         }
         self.theme_key = th;
-        build_bayer_rgba(&mut self.blocked_face_rgba, 28, 36, t.bg, t.fg1, 9, 255);
-        build_bayer_rgba(&mut self.shadow_tile_rgba, 28, 36, t.bg, t.fg, 10, 255);
+        build_bayer_rgba(&mut self.blocked_face_rgba, 30, 34, t.bg, t.fg1, 9, 255);
+        build_bayer_rgba(&mut self.shadow_tile_rgba, 30, 34, t.bg, t.fg, 10, 255);
     }
 }
 
@@ -96,26 +111,46 @@ pub fn render_mahjong_app(
     app: &MahjongApp,
     audio: &HudAudioState,
     cache: &mut MahjongRenderCache,
-    now_ms: u64,
+    _now_ms: u64,
     uk: bool,
 ) {
+    if app.help_modal.open {
+        app.help_modal.draw(c, t, &MAHJONG_HELP, uk, audio.status);
+        return;
+    }
+
     cache.ensure_theme(t);
     let l = &LAYOUT;
 
-    c.fill_rect(0.0, 0.0, HUD_LAYOUT.screen_w, HUD_LAYOUT.screen_h, 0.0, t.bg);
+    c.fill_rect(
+        0.0,
+        UI_SPEC.header_band_h,
+        UI_SPEC.screen_w,
+        UI_SPEC.screen_h - UI_SPEC.header_band_h,
+        0.0,
+        t.bg,
+    );
 
-    let title = if uk { "МАДЖОНГ" } else { "MAHJONG" };
+    let title = if uk { "Маджонг" } else { "Mahjong" };
+    draw_header(c, t, title, audio.status);
+
     let badge = app.layout.title(uk);
     let rem = app.remaining_count();
     let open_cnt = app.open_pairs.len();
     let clock = fmt_clock_sec(app.elapsed_sec);
-    let stats = if uk {
-        format!("Плитки: {rem} • Пари: {open_cnt} • {clock}")
+    let left_status = if uk {
+        format!("{badge}  •  Пари: {open_cnt}")
     } else {
-        format!("Tiles: {rem} • Open: {open_cnt} • {clock}")
+        format!("{badge}  •  Pairs: {open_cnt}")
     };
-    draw_hud_header(c, t, title, badge, audio, &stats, now_ms, uk);
+    let right_status = if uk {
+        format!("Плитки: {rem}  •  {clock}")
+    } else {
+        format!("Tiles: {rem}  •  {clock}")
+    };
+    draw_status_strip(c, t, &left_status, &right_status);
 
+    let origin = l.board_origin(&app.coords);
     let free_mask = compute_free_mask(&app.coords, &app.present);
     let blocked_key = 0x4D4A_424C_0000_0000 ^ cache.theme_key;
     let shadow_key = 0x4D4A_5348_0000_0000 ^ cache.theme_key;
@@ -128,7 +163,7 @@ pub fn render_mahjong_app(
             continue;
         }
         let tc = app.coords[idx];
-        let (tx, ty) = l.tile_screen_xy(tc);
+        let (tx, ty) = l.tile_screen_xy(origin, tc);
         let tw = l.tile_w;
         let th = l.tile_h;
         let is_free = free_mask[idx];
@@ -142,8 +177,8 @@ pub fn render_mahjong_app(
         if tc.z > 0 {
             c.draw_rgba_image(
                 shadow_key,
-                28,
-                36,
+                30,
+                34,
                 &cache.shadow_tile_rgba,
                 tx + l.shadow_dx,
                 ty + l.shadow_dy,
@@ -182,8 +217,8 @@ pub fn render_mahjong_app(
         } else {
             c.draw_rgba_image(
                 blocked_key,
-                28,
-                36,
+                30,
+                34,
                 &cache.blocked_face_rgba,
                 tx,
                 ty,
@@ -231,12 +266,12 @@ pub fn render_mahjong_app(
         // Cycle Pair Hint indicator
         if is_hint && !is_selected {
             c.stroke_rect(tx - 2.0, ty - 2.0, tw + 4.0, th + 4.0, l.tile_radius + 2.0, 3.5, t.fg);
-            c.fill_rect(tx + tw - 18.0, ty + 2.0, 16.0, 15.0, 4.0, t.fg);
+            c.fill_rect(tx + tw - 24.0, ty + 2.0, 22.0, 20.0, 4.0, t.fg);
             c.draw_text(
-                tx + tw - 10.0,
-                ty + 9.5,
+                tx + tw - 13.0,
+                ty + 12.0,
                 "★",
-                11.0,
+                l.badge_fsz,
                 FontWeight::Bold,
                 TextAlign::Center,
                 t.bg,
@@ -271,7 +306,7 @@ pub fn render_mahjong_app(
         let prog = (1.0 - (pop.rem_ms as f32 / 190.0)).clamp(0.0, 1.0);
         let expand = prog * 10.0;
         for tc in [pop.coord_a, pop.coord_b] {
-            let (px, py) = l.tile_screen_xy(tc);
+            let (px, py) = l.tile_screen_xy(origin, tc);
             c.stroke_rect(
                 px - expand,
                 py - expand,
@@ -284,63 +319,8 @@ pub fn render_mahjong_app(
         }
     }
 
-    // ---- 3. Non-Intrusive Status Banner (`No Moves Left` or `Board Cleared!`) ----
-    if app.active_game && !app.menu_open {
-        if app.solved {
-            let msg = if uk {
-                format!(
-                    "ДОШКУ ОЧИЩЕНО! Час: {}  •  A / START / B : Меню",
-                    fmt_clock_sec(app.elapsed_sec)
-                )
-            } else {
-                format!(
-                    "BOARD CLEARED! Time: {}  •  A / START / B : Menu",
-                    fmt_clock_sec(app.elapsed_sec)
-                )
-            };
-            let bw = 640.0;
-            let bx = (HUD_LAYOUT.screen_w - bw) * 0.5;
-            let by = (HUD_LAYOUT.screen_h - 68.0) * 0.5;
-            c.fill_rect(bx, by, bw, 68.0, 10.0, t.fg);
-            c.stroke_rect(bx, by, bw, 68.0, 10.0, 3.0, t.bg);
-            c.draw_text(
-                bx + bw * 0.5,
-                by + 34.0,
-                &msg,
-                21.0,
-                FontWeight::Bold,
-                TextAlign::Center,
-                t.bg,
-            );
-        } else if open_cnt == 0 && rem > 0 {
-            let banner = if uk {
-                "Немає доступних пар — Y: Скасувати · R1: Перемішати"
-            } else {
-                "No Moves Left — Y: Undo · R1: Shuffle"
-            };
-            let bw = 590.0;
-            let bx = (HUD_LAYOUT.screen_w - bw) * 0.5;
-            let by = HUD_LAYOUT.playfield_bottom - l.banner_h - 6.0;
-            c.fill_rect(bx, by, bw, l.banner_h, 8.0, t.fg);
-            c.draw_text(
-                bx + bw * 0.5,
-                by + l.banner_h * 0.5,
-                banner,
-                18.0,
-                FontWeight::Bold,
-                TextAlign::Center,
-                t.bg,
-            );
-        }
-    }
-
-    // Footer Legend
-    let footer = if uk {
-        "Хрестовина: Вільні плитки • A: Вибір/Пара • B: Скинути/Меню • X: Підказка • Y/L1: Undo • R1: Перемішати"
-    } else {
-        "D-Pad: Free Tiles • A: Select/Match • B: Deselect/Menu • X: Hint • Y/L1: Undo • R1: Shuffle"
-    };
-    draw_hud_footer(c, t, footer);
+    // ---- 3. Native `Victory!` / `No Moves Left` Confirm Popup ----
+    app.result_popup.draw(c, t);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -356,11 +336,11 @@ fn draw_tile_face_glyphs(
     face_bg: u32,
     crisp: bool,
 ) {
-    // 1. Top-Left Micro-Badge (`1..9`+suit, `E/S/W/N`, `D1/D2/D3`, `FL`, `SN`)
+    // 1. Top-Left Rank/Suit Badge (`1..9`+suit, `E/S/W/N`, `D1/D2/D3`, `FL`, `SN`)
     let badge = kind.micro_badge();
     c.draw_text(
         tx + 6.0,
-        ty + 11.5,
+        ty + 13.0,
         badge,
         LAYOUT.badge_fsz,
         if crisp {
@@ -372,11 +352,11 @@ fn draw_tile_face_glyphs(
         ink,
     );
 
-    // Artwork bounding box (`y = ty + 22 .. ty + th - 6`)
+    // Artwork bounding box (`y = ty + 23 .. ty + th - 6`)
     let ax = tx + 8.0;
     let ay = ty + 23.0;
     let aw = tw - 16.0;
-    let ah = th - 30.0;
+    let ah = th - 29.0;
     let acx = ax + aw * 0.5;
     let acy = ay + ah * 0.5;
 
@@ -385,35 +365,30 @@ fn draw_tile_face_glyphs(
         SuitVisual::Bamboo(rank) => draw_bamboo_art(c, rank, ax, ay, aw, ah, ink, accent),
         SuitVisual::Characters(rank) => draw_char_art(c, rank, acx, acy, aw, ah, ink, accent),
         SuitVisual::Wind(w) => {
-            let (ltr, arrow) = match w {
-                0 => ("E", "►"),
-                1 => ("S", "▼"),
-                2 => ("W", "◄"),
-                _ => ("N", "▲"),
+            let ltr = match w {
+                0 => "E",
+                1 => "S",
+                2 => "W",
+                _ => "N",
             };
-            c.stroke_rect(acx - 16.0, acy - 16.0, 32.0, 32.0, 6.0, 2.0, accent);
-            c.draw_text(acx, acy - 4.0, ltr, 20.0, FontWeight::Bold, TextAlign::Center, ink);
-            c.draw_text(acx, acy + 11.0, arrow, 11.0, FontWeight::Bold, TextAlign::Center, accent);
+            c.stroke_rect(acx - 16.0, acy - 16.0, 32.0, 32.0, 6.0, 2.2, accent);
+            c.draw_text(acx, acy, ltr, 22.0, FontWeight::Bold, TextAlign::Center, ink);
         }
         SuitVisual::Dragon(d) => match d {
             0 => {
-                // Red Dragon (`Chun` — central框 + vertical lance)
                 c.stroke_rect(acx - 14.0, acy - 8.0, 28.0, 16.0, 2.0, 2.4, ink);
                 c.draw_line(acx, acy - 17.0, acx, acy + 17.0, 2.8, ink);
             }
             1 => {
-                // Green Dragon (`Fa` — twin chevron crest)
                 c.fill_rect(acx - 15.0, acy - 14.0, 30.0, 28.0, 5.0, ink);
-                c.draw_text(acx, acy, "發", 19.0, FontWeight::Bold, TextAlign::Center, face_bg);
+                c.draw_text(acx, acy, "發", 20.0, FontWeight::Bold, TextAlign::Center, face_bg);
             }
             _ => {
-                // White Dragon (`Bai` — classic ornate double-framed hollow tablet)
                 c.stroke_rect(acx - 15.0, acy - 16.0, 30.0, 32.0, 4.0, 2.4, ink);
-                c.stroke_rect(acx - 10.0, acy - 11.0, 20.0, 22.0, 2.0, 1.5, accent);
+                c.stroke_rect(acx - 10.0, acy - 11.0, 20.0, 22.0, 2.0, 1.6, accent);
             }
         },
         SuitVisual::Flower(sub) => {
-            // 5-petal blossom + sub-index pip so wildcard Flower family is unmistakable
             let r_pet = 5.2;
             for &(ox, oy) in &[
                 (0.0, -7.5),
@@ -427,10 +402,17 @@ fn draw_tile_face_glyphs(
             c.fill_circle(acx, acy, 4.2, face_bg);
             c.fill_circle(acx, acy, 2.0, accent);
             let s = sub.to_string();
-            c.draw_text(tx + tw - 8.0, ty + 11.5, &s, 11.0, FontWeight::SemiBold, TextAlign::Right, accent);
+            c.draw_text(
+                tx + tw - 6.0,
+                ty + 13.0,
+                &s,
+                LAYOUT.badge_fsz,
+                FontWeight::Bold,
+                TextAlign::Right,
+                accent,
+            );
         }
         SuitVisual::Season(sub) => {
-            // 8-ray sun/season star emblem + sub-index
             c.draw_line(acx - 12.0, acy, acx + 12.0, acy, 2.2, ink);
             c.draw_line(acx, acy - 12.0, acx, acy + 12.0, 2.2, ink);
             c.draw_line(acx - 8.5, acy - 8.5, acx + 8.5, acy + 8.5, 2.0, accent);
@@ -438,7 +420,15 @@ fn draw_tile_face_glyphs(
             c.fill_circle(acx, acy, 5.5, ink);
             c.fill_circle(acx, acy, 2.5, face_bg);
             let s = sub.to_string();
-            c.draw_text(tx + tw - 8.0, ty + 11.5, &s, 11.0, FontWeight::SemiBold, TextAlign::Right, accent);
+            c.draw_text(
+                tx + tw - 6.0,
+                ty + 13.0,
+                &s,
+                LAYOUT.badge_fsz,
+                FontWeight::Bold,
+                TextAlign::Right,
+                accent,
+            );
         }
     }
 }

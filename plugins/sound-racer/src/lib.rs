@@ -21,9 +21,45 @@ use highway::{
     VIEW_Y,
 };
 use sprites::CarSpriteCache;
+use uipod_plugin_sdk::ui::{
+    draw_popup_card_frame, show_context_menu_step, HelpControl, MenuDirOutcome, PluginHelpContent,
+};
 use uipod_plugin_sdk::{
     btn, uipod_declare_plugin, AudioTrackInfo, FontWeight, HostContext, MenuItem, MenuOutcome,
     PluginCategory, PluginKind, TextAlign,
+};
+
+const SOUND_RACER_HELP: PluginHelpContent = PluginHelpContent {
+    title_en: "Sound Racer — Help",
+    title_uk: "Sound Racer — Довідка",
+    controls: &[
+        HelpControl {
+            key_en: "Left / Right",
+            key_uk: "Вліво / Вправо",
+            action_en: "Switch highway lane",
+            action_uk: "Змінити смугу траси",
+        },
+        HelpControl {
+            key_en: "A",
+            key_uk: "A",
+            action_en: "Jump / Start paused track",
+            action_uk: "Стрибок / Увімкнути трек",
+        },
+        HelpControl {
+            key_en: "Start / Menu",
+            key_uk: "Start / Menu",
+            action_en: "Pause, tracks & options",
+            action_uk: "Пауза, треки та опції",
+        },
+    ],
+    rules_en: &[
+        "Catch rhythm blocks on the 3-lane highway synced to your active track.",
+        "Match 3+ blocks in the Collector matrix for cluster bonuses; jump over X-spikes.",
+    ],
+    rules_uk: &[
+        "Ловіть ритм-блоки на 3-смуговій трасі під поточний музичний трек.",
+        "Збирайте 3+ блоки в Колекторі для бонусів і перестрибуйте шипи з хрестиком.",
+    ],
 };
 
 const SLOT_MS: u32 = 50;
@@ -1156,7 +1192,7 @@ fn to_render_kind(k: BlockKind) -> RenderBlockKind {
 }
 
 fn draw_sound_racer(
-    ctx: &HostContext,
+    ctx: &mut HostContext,
     sprites: &mut CarSpriteCache,
     state: &RacerState,
     hud: &HudCache,
@@ -1172,7 +1208,7 @@ fn draw_sound_racer(
             VIEW_X,
             148.0,
             &hud.track_display,
-            25.0,
+            26.0,
             FontWeight::SemiBold,
             TextAlign::Left,
             t.fg,
@@ -1181,7 +1217,7 @@ fn draw_sound_racer(
             992.0,
             142.0,
             &hud.time_display,
-            22.0,
+            24.0,
             FontWeight::Medium,
             TextAlign::Right,
             t.fg2,
@@ -1191,11 +1227,8 @@ fn draw_sound_racer(
         ctx.draw_text(
             VIEW_X,
             148.0,
-            ctx.tr(
-                "No track playing  —  Press A to start music",
-                "Музика на паузі  —  Натисни A, щоб увімкнути трек",
-            ),
-            25.0,
+            ctx.tr("Music Paused", "Музика на паузі"),
+            26.0,
             FontWeight::SemiBold,
             TextAlign::Left,
             t.fg2,
@@ -1259,9 +1292,14 @@ fn draw_sound_racer(
 
     if let Some((ref txt, until)) = state.callout {
         if now_ms < until {
+            let tw = ctx.measure_text(txt, 28.0, FontWeight::Bold);
+            let bw = (tw + 52.0).clamp(240.0, VIEW_W - 40.0);
+            let bx = (VIEW_X + (VIEW_W - bw) * 0.5).round();
+            let by = (VIEW_Y + 14.0).round();
+            draw_popup_card_frame(ctx, t, bx, by, bw, 58.0);
             ctx.draw_text(
-                VIEW_X + VIEW_W * 0.5,
-                VIEW_Y + 34.0,
+                bx + bw * 0.5,
+                by + 29.0,
                 txt,
                 28.0,
                 FontWeight::Bold,
@@ -1280,7 +1318,7 @@ fn draw_sound_racer(
         rx + rw * 0.5,
         VIEW_Y + 26.0,
         &hud.score_hdr,
-        22.0,
+        24.0,
         FontWeight::Bold,
         TextAlign::Center,
         t.fg2,
@@ -1294,7 +1332,7 @@ fn draw_sound_racer(
         rx + rw * 0.5,
         score_cy,
         &hud.score_str,
-        38.0,
+        40.0,
         FontWeight::Bold,
         TextAlign::Center,
         t.fg,
@@ -1307,7 +1345,7 @@ fn draw_sound_racer(
             rx + rw * 0.5,
             VIEW_Y + 110.0,
             &hud.hi_str,
-            20.0,
+            24.0,
             FontWeight::SemiBold,
             TextAlign::Center,
             if beating { t.fg } else { t.fg2 },
@@ -1320,18 +1358,18 @@ fn draw_sound_racer(
     ctx.stroke_rect(rx, tray_y, rw, tray_h, 10.0, 3.5, t.fg1);
     ctx.draw_text(
         rx + rw * 0.5,
-        tray_y + 22.0,
-        ctx.tr("COLLECTOR (3+)", "КОЛЕКТОР (3+)"),
-        20.0,
+        tray_y + 24.0,
+        ctx.tr("COLLECTOR", "КОЛЕКТОР"),
+        24.0,
         FontWeight::SemiBold,
         TextAlign::Center,
         t.fg2,
     );
 
     let gx = rx + 18.0;
-    let gy = tray_y + 42.0;
+    let gy = tray_y + 44.0;
     let gw = rw - 36.0;
-    let gh = tray_h - 58.0;
+    let gh = tray_h - 60.0;
     let cw = gw / (TRAY_COLS as f32);
     let ch = gh / (TRAY_ROWS as f32);
 
@@ -1395,7 +1433,7 @@ fn draw_sound_racer(
         }
     }
 
-    // Slope & Controls card (`y = 632..740`)
+    // Slope / Elevation status card (`y = 632..740`) — main-app font scale, zero control hints
     let bot_y = tray_y + tray_h + 14.0;
     let bot_h = VIEW_Y + VIEW_H - bot_y;
     ctx.stroke_rect(rx, bot_y, rw, bot_h, 10.0, 3.5, t.fg1);
@@ -1403,30 +1441,21 @@ fn draw_sound_racer(
     let slope_lbl = state.elevation.slope_label(state.intensity, ctx.is_ukrainian());
     ctx.draw_text(
         rx + rw * 0.5,
-        bot_y + 26.0,
+        bot_y + 30.0,
+        ctx.tr("ELEVATION", "РЕЛЬЄФ"),
+        24.0,
+        FontWeight::SemiBold,
+        TextAlign::Center,
+        t.fg2,
+    );
+    ctx.draw_text(
+        rx + rw * 0.5,
+        bot_y + 72.0,
         slope_lbl,
-        22.0,
+        28.0,
         FontWeight::Bold,
         TextAlign::Center,
         t.fg,
-    );
-    ctx.draw_text(
-        rx + rw * 0.5,
-        bot_y + 58.0,
-        ctx.tr("←/→: Lane  •  A: Jump", "←/→: Смуга  •  A: Стрибок"),
-        19.0,
-        FontWeight::Medium,
-        TextAlign::Center,
-        t.fg2,
-    );
-    ctx.draw_text(
-        rx + rw * 0.5,
-        bot_y + 84.0,
-        ctx.tr("Start / Menu: Pause", "Start / Menu: Пауза"),
-        19.0,
-        FontWeight::Medium,
-        TextAlign::Center,
-        t.fg2,
     );
 
     ctx.present();
@@ -1583,7 +1612,7 @@ fn open_options_menu(ctx: &HostContext, state: &mut RacerState) -> bool {
 
 /// Automatically pauses music while the in-game `START` / `MENU` pause menu is open.
 /// Returns `(should_exit, restarted_from_zero)`.
-fn open_system_menu(ctx: &HostContext, state: &mut RacerState) -> (bool, bool) {
+fn open_system_menu(ctx: &mut HostContext, state: &mut RacerState) -> (bool, bool) {
     let pause_started_ms = ctx.ticks_ms();
     let was_playing = ctx.audio_status() == 1;
     if was_playing {
@@ -1615,24 +1644,35 @@ fn open_system_menu(ctx: &HostContext, state: &mut RacerState) -> (bool, bool) {
             MenuItem::action(ctx.tr("Next Track", "Наступний трек")),
             MenuItem::action(ctx.tr("Previous Track", "Попередній трек")),
             MenuItem::submenu(ctx.tr("Options", "Налаштування")),
+            MenuItem::submenu(ctx.tr("Help", "Довідка")),
             MenuItem::action(ctx.tr("Exit", "Вихід")),
         ];
-        match ctx.show_menu("Sound Racer", &items, sel) {
-            MenuOutcome::Selected(0) => {
+        let Some(outcome) = show_context_menu_step(
+            ctx,
+            "Sound Racer",
+            &items,
+            &mut sel,
+            5,
+            &SOUND_RACER_HELP,
+        ) else {
+            continue;
+        };
+        match outcome {
+            MenuDirOutcome::Activated { index: 0, .. } => {
                 if (was_playing || ctx.audio_status() == 2) && ctx.audio_status() != 1 {
                     ctx.audio_toggle_play_pause();
                 }
                 shift_timers(state, ctx.ticks_ms());
                 return (false, false);
             }
-            MenuOutcome::Cancelled => {
+            MenuDirOutcome::Cancelled => {
                 if was_playing && ctx.audio_status() == 2 {
                     ctx.audio_toggle_play_pause();
                 }
                 shift_timers(state, ctx.ticks_ms());
                 return (false, false);
             }
-            MenuOutcome::Selected(1) => {
+            MenuDirOutcome::Activated { index: 1, dir } if dir >= 0 => {
                 let restart_seek_ms = if state.subtune_mode {
                     ((state.last_reported_pos_ms + 500) / 1000) * 1000
                 } else {
@@ -1655,7 +1695,7 @@ fn open_system_menu(ctx: &HostContext, state: &mut RacerState) -> (bool, bool) {
                 state.start_on_track(ctx, reloaded, 0, restart_seek_ms, free, subtune, true);
                 return (false, true);
             }
-            MenuOutcome::Selected(2) => {
+            MenuDirOutcome::Activated { index: 2, dir } if dir >= 0 => {
                 state.finalize_track_if_completed(ctx);
                 if ctx.audio_status() == 2 {
                     ctx.audio_toggle_play_pause();
@@ -1664,7 +1704,7 @@ fn open_system_menu(ctx: &HostContext, state: &mut RacerState) -> (bool, bool) {
                 ctx.sleep_ms(40);
                 return (false, false);
             }
-            MenuOutcome::Selected(3) => {
+            MenuDirOutcome::Activated { index: 3, dir } if dir >= 0 => {
                 state.finalize_track_if_completed(ctx);
                 if ctx.audio_status() == 2 {
                     ctx.audio_toggle_play_pause();
@@ -1673,8 +1713,7 @@ fn open_system_menu(ctx: &HostContext, state: &mut RacerState) -> (bool, bool) {
                 ctx.sleep_ms(40);
                 return (false, false);
             }
-            MenuOutcome::Selected(4) => {
-                sel = 4;
+            MenuDirOutcome::Activated { index: 4, dir } if dir >= 0 => {
                 if open_options_menu(ctx, state) {
                     state.finalize_track_if_completed(ctx);
                     if was_playing && ctx.audio_status() == 2 {
@@ -1683,7 +1722,11 @@ fn open_system_menu(ctx: &HostContext, state: &mut RacerState) -> (bool, bool) {
                     return (true, false);
                 }
             }
-            MenuOutcome::Selected(_) | MenuOutcome::ForceExit => {
+            MenuDirOutcome::Activated {
+                index: 1..=4,
+                dir: _,
+            } => {}
+            _ => {
                 state.finalize_track_if_completed(ctx);
                 if was_playing && ctx.audio_status() == 2 {
                     ctx.audio_toggle_play_pause();

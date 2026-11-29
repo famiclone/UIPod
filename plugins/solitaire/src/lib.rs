@@ -9,7 +9,11 @@ pub mod tripeaks;
 use std::path::Path;
 
 use uipod_plugin_sdk::puzzle_kit::{
-    HudAudioState, KeyRepeat, NativeMenuDesc, NativeMenuRow, PluginCanvas,
+    fmt_clock_sec, HudAudioState, KeyRepeat, NativeMenuDesc, NativeMenuRow, PluginCanvas,
+};
+use uipod_plugin_sdk::ui::{
+    begin_screen, label_continue, label_exit, label_help, label_new_game, run_help_modal,
+    HelpControl, NativeConfirmPopup, PluginHelpContent, PluginHelpModal, PopupAction,
 };
 use uipod_plugin_sdk::{btn, HostContext, MenuDirOutcome, MenuItem, PluginTheme};
 
@@ -21,6 +25,26 @@ use crate::tripeaks::TriPeaksGame;
 pub const PLUGIN_ID: &str = "solitaire";
 pub const SAVE_KEY: &str = "solitaire_state.bin";
 const SAVE_MAGIC: &[u8; 4] = b"USL1";
+
+pub const SOLITAIRE_HELP: PluginHelpContent = PluginHelpContent {
+    title_en: "Solitaire",
+    title_uk: "Пасьянс",
+    controls: &[
+        HelpControl::new("D-Pad", "Хрестовина", "Navigate piles & cards", "Навігація між картами"),
+        HelpControl::same_key("A", "Pick / Place / Draw card", "Взяти / Покласти / З колоди"),
+        HelpControl::same_key("X", "Smart Auto-Move / Draw stock", "Авто-хід / Карта з колоди"),
+        HelpControl::new("Y / L1", "Y / L1", "Undo last move", "Скасувати останній хід"),
+        HelpControl::same_key("R1", "Auto-Complete (Klondike)", "Автозбір (Косинка)"),
+    ],
+    rules_en: &[
+        "Klondike: Build descending alternating-color stacks and ascending suit foundations.",
+        "TriPeaks: Clear cards ±1 from the active waste card (King wraps to Ace).",
+    ],
+    rules_uk: &[
+        "Косинка: Складайте карти за спаданням з чергуванням кольорів та в будинки за мастю.",
+        "Три піки: Знімайте відкриті карти на ±1 від поточної карти (Король переходить у Туз).",
+    ],
+};
 
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -68,9 +92,14 @@ pub enum SolitaireModal {
     None,
     Pause { sel: usize },
     NewGame { sel: usize },
-    KlondikeWon { sel: usize },
-    TriPeaksCleared { sel: usize },
-    TriPeaksDeadEnd { sel: usize },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SolitairePopupKind {
+    None,
+    KlondikeWon,
+    TriPeaksCleared,
+    TriPeaksDeadEnd,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -87,6 +116,11 @@ pub struct SolitaireSuite {
     pub high_scores: [u32; 3],
     pub elapsed_sec: u32,
     pub modal: SolitaireModal,
+    pub help_modal: PluginHelpModal,
+    pub result_popup: NativeConfirmPopup,
+    pub uk_locale: bool,
+    popup_kind: SolitairePopupKind,
+    popup_dismissed: bool,
     seed_counter: u64,
     sec_accum_ms: u32,
     autocomp_accum_ms: u32,
@@ -102,9 +136,127 @@ impl SolitaireSuite {
             high_scores: [0; 3],
             elapsed_sec: 0,
             modal: SolitaireModal::None,
+            help_modal: PluginHelpModal::new(),
+            result_popup: NativeConfirmPopup::new(),
+            uk_locale: false,
+            popup_kind: SolitairePopupKind::None,
+            popup_dismissed: false,
             seed_counter: s,
             sec_accum_ms: 0,
             autocomp_accum_ms: 0,
+        }
+    }
+
+    pub fn set_uk(&mut self, uk: bool) {
+        if self.uk_locale != uk {
+            self.uk_locale = uk;
+            if self.result_popup.open {
+                let sel = self.result_popup.selected;
+                self.open_popup_for_kind(self.popup_kind);
+                self.result_popup.selected = sel;
+            }
+        }
+    }
+
+    fn desired_popup_kind(&self) -> SolitairePopupKind {
+        match self.mode {
+            SolitaireMode::KlondikeDraw1 | SolitaireMode::KlondikeDraw3 if self.klondike.won => {
+                SolitairePopupKind::KlondikeWon
+            }
+            SolitaireMode::TriPeaks if self.tripeaks.round_cleared => {
+                SolitairePopupKind::TriPeaksCleared
+            }
+            SolitaireMode::TriPeaks if self.tripeaks.no_more_moves => {
+                SolitairePopupKind::TriPeaksDeadEnd
+            }
+            _ => SolitairePopupKind::None,
+        }
+    }
+
+    fn sync_end_popup(&mut self) {
+        let want = self.desired_popup_kind();
+        if want == SolitairePopupKind::None {
+            self.result_popup.close();
+            self.popup_kind = SolitairePopupKind::None;
+            self.popup_dismissed = false;
+        } else if self.popup_kind != want && !self.popup_dismissed {
+            self.open_popup_for_kind(want);
+        }
+    }
+
+    fn open_popup_for_kind(&mut self, kind: SolitairePopupKind) {
+        let uk = self.uk_locale;
+        let score = self.current_score();
+        let best = self.best_for(self.mode);
+        let clock = fmt_clock_sec(self.elapsed_sec);
+        self.popup_kind = kind;
+        self.popup_dismissed = false;
+        match kind {
+            SolitairePopupKind::None => {
+                self.result_popup.close();
+            }
+            SolitairePopupKind::KlondikeWon => {
+                let stats = if uk {
+                    format!("Рахунок: {score}  •  Рекорд: {best}  •  {clock}")
+                } else {
+                    format!("Score: {score}  •  Best: {best}  •  {clock}")
+                };
+                self.result_popup.open_result(
+                    if uk { "Перемога!" } else { "Victory!" },
+                    stats,
+                    vec![
+                        label_new_game(uk).to_string(),
+                        (if uk { "Режим" } else { "Mode" }).to_string(),
+                        label_exit(uk).to_string(),
+                    ],
+                );
+            }
+            SolitairePopupKind::TriPeaksCleared => {
+                let stats = if uk {
+                    format!(
+                        "Рахунок: {score}  •  Серія x{}  •  {clock}",
+                        self.tripeaks.best_streak
+                    )
+                } else {
+                    format!(
+                        "Score: {score}  •  Best x{}  •  {clock}",
+                        self.tripeaks.best_streak
+                    )
+                };
+                self.result_popup.open_result(
+                    if uk {
+                        "Усі 3 піки очищено!"
+                    } else {
+                        "All 3 Peaks Cleared!"
+                    },
+                    stats,
+                    vec![
+                        (if uk { "Далі" } else { "Next Deal" }).to_string(),
+                        label_new_game(uk).to_string(),
+                        label_exit(uk).to_string(),
+                    ],
+                );
+            }
+            SolitairePopupKind::TriPeaksDeadEnd => {
+                let stats = if uk {
+                    format!("Рахунок: {score}  •  Рекорд: {best}")
+                } else {
+                    format!("Score: {score}  •  Best: {best}")
+                };
+                self.result_popup.open_result(
+                    if uk {
+                        "Ходів більше немає"
+                    } else {
+                        "No More Moves"
+                    },
+                    stats,
+                    vec![
+                        (if uk { "Скасувати" } else { "Undo" }).to_string(),
+                        label_new_game(uk).to_string(),
+                        label_exit(uk).to_string(),
+                    ],
+                );
+            }
         }
     }
 
@@ -123,6 +275,10 @@ impl SolitaireSuite {
         self.sec_accum_ms = 0;
         self.autocomp_accum_ms = 0;
         self.modal = SolitaireModal::None;
+        self.help_modal.close();
+        self.result_popup.close();
+        self.popup_kind = SolitairePopupKind::None;
+        self.popup_dismissed = false;
         match mode {
             SolitaireMode::KlondikeDraw1 => {
                 self.klondike = KlondikeGame::new(1, seed);
@@ -172,9 +328,88 @@ impl SolitaireSuite {
         self.tripeaks.shake_ms = self.tripeaks.shake_ms.saturating_sub(dt_ms);
         self.tripeaks.banner_ms = self.tripeaks.banner_ms.saturating_sub(dt_ms);
 
+        if self.help_modal.open {
+            if menu_requested {
+                self.help_modal.close();
+            } else {
+                self.help_modal
+                    .handle_input(pressed, &SOLITAIRE_HELP, self.uk_locale);
+            }
+            return StepOutcome::Continue;
+        }
+
         // Modal handling
         if self.modal != SolitaireModal::None {
             return self.step_modal(pressed, menu_requested, salt);
+        }
+
+        self.sync_end_popup();
+        if self.result_popup.open {
+            if menu_requested || (pressed & (btn::START | btn::MENU)) != 0 {
+                self.result_popup.close();
+                self.popup_dismissed = true;
+                self.modal = SolitaireModal::Pause { sel: 0 };
+                return StepOutcome::Continue;
+            }
+            match (self.popup_kind, self.result_popup.handle_input(pressed)) {
+                (SolitairePopupKind::KlondikeWon, PopupAction::Selected(0)) => {
+                    self.start_mode(self.mode, salt);
+                    return StepOutcome::StateMutated;
+                }
+                (SolitairePopupKind::KlondikeWon, PopupAction::Selected(1)) => {
+                    self.result_popup.close();
+                    self.popup_dismissed = true;
+                    self.modal = SolitaireModal::NewGame {
+                        sel: self.mode as usize,
+                    };
+                    return StepOutcome::Continue;
+                }
+                (SolitairePopupKind::KlondikeWon, PopupAction::Selected(_)) => {
+                    return StepOutcome::Exit;
+                }
+                (SolitairePopupKind::TriPeaksCleared, PopupAction::Selected(0)) => {
+                    let carry = self.tripeaks.score;
+                    let next_deal = self.tripeaks.deal_number.saturating_add(1);
+                    let best_s = self.tripeaks.best_streak;
+                    let seed = self.next_seed(salt);
+                    self.tripeaks = TriPeaksGame::new_deal(seed, carry, next_deal);
+                    self.tripeaks.best_streak = best_s;
+                    self.result_popup.close();
+                    self.popup_kind = SolitairePopupKind::None;
+                    self.popup_dismissed = false;
+                    return StepOutcome::StateMutated;
+                }
+                (SolitairePopupKind::TriPeaksCleared, PopupAction::Selected(1)) => {
+                    self.start_mode(SolitaireMode::TriPeaks, salt);
+                    return StepOutcome::StateMutated;
+                }
+                (SolitairePopupKind::TriPeaksCleared, PopupAction::Selected(_)) => {
+                    return StepOutcome::Exit;
+                }
+                (SolitairePopupKind::TriPeaksDeadEnd, PopupAction::Selected(0)) => {
+                    self.result_popup.close();
+                    self.popup_kind = SolitairePopupKind::None;
+                    self.popup_dismissed = false;
+                    if self.tripeaks.undo() {
+                        self.sync_high_score();
+                        return StepOutcome::StateMutated;
+                    }
+                    return StepOutcome::Continue;
+                }
+                (SolitairePopupKind::TriPeaksDeadEnd, PopupAction::Selected(1)) => {
+                    self.start_mode(SolitaireMode::TriPeaks, salt);
+                    return StepOutcome::StateMutated;
+                }
+                (SolitairePopupKind::TriPeaksDeadEnd, PopupAction::Selected(_)) => {
+                    return StepOutcome::Exit;
+                }
+                (_, PopupAction::Cancelled) => {
+                    self.result_popup.close();
+                    self.popup_dismissed = true;
+                    return StepOutcome::Continue;
+                }
+                _ => return StepOutcome::Continue,
+            }
         }
 
         // Advance active game clock
@@ -203,40 +438,32 @@ impl SolitaireSuite {
                 self.autocomp_accum_ms = 0;
                 if self.klondike.step_autocomplete() {
                     self.sync_high_score();
+                    self.sync_end_popup();
                     return StepOutcome::StateMutated;
                 }
             }
         }
 
         if menu_requested || (pressed & (btn::START | btn::MENU)) != 0 {
-            self.modal = self.default_menu_state();
+            self.modal = SolitaireModal::Pause { sel: 0 };
             return StepOutcome::Continue;
         }
 
-        match self.mode {
+        let res = match self.mode {
             SolitaireMode::KlondikeDraw1 | SolitaireMode::KlondikeDraw3 => {
                 self.step_klondike_input(pressed, salt)
             }
             SolitaireMode::TriPeaks => self.step_tripeaks_input(pressed, salt),
-        }
+        };
+        self.sync_end_popup();
+        res
     }
 
     fn default_menu_state(&self) -> SolitaireModal {
-        match self.mode {
-            SolitaireMode::KlondikeDraw1 | SolitaireMode::KlondikeDraw3 if self.klondike.won => {
-                SolitaireModal::KlondikeWon { sel: 0 }
-            }
-            SolitaireMode::TriPeaks if self.tripeaks.round_cleared => {
-                SolitaireModal::TriPeaksCleared { sel: 0 }
-            }
-            SolitaireMode::TriPeaks if self.tripeaks.no_more_moves => {
-                SolitaireModal::TriPeaksDeadEnd { sel: 0 }
-            }
-            _ => SolitaireModal::Pause { sel: 0 },
-        }
+        SolitaireModal::Pause { sel: 0 }
     }
 
-    fn step_klondike_input(&mut self, pressed: u32, salt: u64) -> StepOutcome {
+    fn step_klondike_input(&mut self, pressed: u32, _salt: u64) -> StepOutcome {
         if (pressed & btn::B) != 0 {
             if self.klondike.autocompleting {
                 self.klondike.autocompleting = false;
@@ -252,8 +479,8 @@ impl SolitaireSuite {
 
         if self.klondike.won {
             if (pressed & btn::A) != 0 {
-                self.start_mode(self.mode, salt);
-                return StepOutcome::StateMutated;
+                self.open_popup_for_kind(SolitairePopupKind::KlondikeWon);
+                return StepOutcome::Continue;
             }
             return StepOutcome::Continue;
         }
@@ -285,7 +512,7 @@ impl SolitaireSuite {
         }
     }
 
-    fn step_tripeaks_input(&mut self, pressed: u32, salt: u64) -> StepOutcome {
+    fn step_tripeaks_input(&mut self, pressed: u32, _salt: u64) -> StepOutcome {
         if (pressed & btn::B) != 0 {
             self.modal = self.default_menu_state();
             return StepOutcome::Continue;
@@ -293,13 +520,8 @@ impl SolitaireSuite {
 
         if self.tripeaks.round_cleared {
             if (pressed & btn::A) != 0 {
-                let carry = self.tripeaks.score;
-                let next_deal = self.tripeaks.deal_number.saturating_add(1);
-                let best_s = self.tripeaks.best_streak;
-                let seed = self.next_seed(salt);
-                self.tripeaks = TriPeaksGame::new_deal(seed, carry, next_deal);
-                self.tripeaks.best_streak = best_s;
-                return StepOutcome::StateMutated;
+                self.open_popup_for_kind(SolitairePopupKind::TriPeaksCleared);
+                return StepOutcome::Continue;
             }
             return StepOutcome::Continue;
         }
@@ -310,8 +532,8 @@ impl SolitaireSuite {
                 return StepOutcome::StateMutated;
             }
             if (pressed & btn::A) != 0 {
-                self.start_mode(SolitaireMode::TriPeaks, salt);
-                return StepOutcome::StateMutated;
+                self.open_popup_for_kind(SolitairePopupKind::TriPeaksDeadEnd);
+                return StepOutcome::Continue;
             }
             return StepOutcome::Continue;
         }
@@ -344,10 +566,8 @@ impl SolitaireSuite {
     fn step_modal(&mut self, pressed: u32, menu_requested: bool, salt: u64) -> StepOutcome {
         let count = match self.modal {
             SolitaireModal::None => return StepOutcome::Continue,
-            SolitaireModal::Pause { .. } | SolitaireModal::TriPeaksDeadEnd { .. } => 4,
-            SolitaireModal::NewGame { .. }
-            | SolitaireModal::KlondikeWon { .. }
-            | SolitaireModal::TriPeaksCleared { .. } => 3,
+            SolitaireModal::Pause { .. } => 5,
+            SolitaireModal::NewGame { .. } => 3,
         };
 
         if menu_requested || (pressed & (btn::B | btn::START | btn::MENU)) != 0 {
@@ -365,11 +585,7 @@ impl SolitaireSuite {
                 1
             };
             match &mut self.modal {
-                SolitaireModal::Pause { sel }
-                | SolitaireModal::NewGame { sel }
-                | SolitaireModal::KlondikeWon { sel }
-                | SolitaireModal::TriPeaksCleared { sel }
-                | SolitaireModal::TriPeaksDeadEnd { sel } => {
+                SolitaireModal::Pause { sel } | SolitaireModal::NewGame { sel } => {
                     *sel = (*sel + delta) % count;
                 }
                 SolitaireModal::None => {}
@@ -401,112 +617,59 @@ impl SolitaireSuite {
                         SolitaireMode::TriPeaks => self.tripeaks.undo(),
                     };
                     self.modal = SolitaireModal::None;
+                    self.sync_end_popup();
                     if ok {
                         StepOutcome::StateMutated
                     } else {
                         StepOutcome::Continue
                     }
+                }
+                3 => {
+                    self.modal = SolitaireModal::None;
+                    self.help_modal.open();
+                    StepOutcome::Continue
                 }
                 _ => StepOutcome::Exit,
             },
             SolitaireModal::NewGame { sel } => {
-                let target = SolitaireMode::from_u8(sel as u8).unwrap_or(SolitaireMode::KlondikeDraw1);
+                let target =
+                    SolitaireMode::from_u8(sel as u8).unwrap_or(SolitaireMode::KlondikeDraw1);
                 self.start_mode(target, salt);
                 StepOutcome::StateMutated
             }
-            SolitaireModal::KlondikeWon { sel } => match sel {
-                0 => {
-                    self.start_mode(self.mode, salt);
-                    StepOutcome::StateMutated
-                }
-                1 => {
-                    self.modal = SolitaireModal::NewGame {
-                        sel: self.mode as usize,
-                    };
-                    StepOutcome::Continue
-                }
-                _ => StepOutcome::Exit,
-            },
-            SolitaireModal::TriPeaksCleared { sel } => match sel {
-                0 => {
-                    // Cumulative arcade run continuation!
-                    let carry = self.tripeaks.score;
-                    let next_deal = self.tripeaks.deal_number.saturating_add(1);
-                    let best_s = self.tripeaks.best_streak;
-                    let seed = self.next_seed(salt);
-                    self.tripeaks = TriPeaksGame::new_deal(seed, carry, next_deal);
-                    self.tripeaks.best_streak = best_s;
-                    self.modal = SolitaireModal::None;
-                    StepOutcome::StateMutated
-                }
-                1 => {
-                    self.start_mode(SolitaireMode::TriPeaks, salt);
-                    StepOutcome::StateMutated
-                }
-                _ => {
-                    self.modal = SolitaireModal::NewGame {
-                        sel: self.mode as usize,
-                    };
-                    StepOutcome::Continue
-                }
-            },
-            SolitaireModal::TriPeaksDeadEnd { sel } => match sel {
-                0 => {
-                    let ok = self.tripeaks.undo();
-                    self.modal = SolitaireModal::None;
-                    if ok {
-                        StepOutcome::StateMutated
-                    } else {
-                        StepOutcome::Continue
-                    }
-                }
-                1 => {
-                    self.start_mode(SolitaireMode::TriPeaks, salt);
-                    StepOutcome::StateMutated
-                }
-                2 => {
-                    self.modal = SolitaireModal::NewGame {
-                        sel: self.mode as usize,
-                    };
-                    StepOutcome::Continue
-                }
-                _ => StepOutcome::Exit,
-            },
             SolitaireModal::None => StepOutcome::Continue,
         }
     }
 
     #[inline]
     pub fn is_menu_open(&self) -> bool {
-        self.modal != SolitaireModal::None
+        self.modal != SolitaireModal::None && !self.help_modal.open
     }
 
     pub fn set_menu_sel(&mut self, sel: usize) {
         match &mut self.modal {
-            SolitaireModal::Pause { sel: s } | SolitaireModal::TriPeaksDeadEnd { sel: s } => {
-                *s = sel.min(3);
-            }
-            SolitaireModal::NewGame { sel: s }
-            | SolitaireModal::KlondikeWon { sel: s }
-            | SolitaireModal::TriPeaksCleared { sel: s } => {
-                *s = sel.min(2);
-            }
+            SolitaireModal::Pause { sel: s } => *s = sel.min(4),
+            SolitaireModal::NewGame { sel: s } => *s = sel.min(2),
             SolitaireModal::None => {}
         }
     }
 
     pub fn native_menu(&self, uk: bool) -> Option<NativeMenuDesc> {
+        if self.help_modal.open {
+            return None;
+        }
         match self.modal {
             SolitaireModal::None => None,
             SolitaireModal::Pause { sel } => Some(NativeMenuDesc {
                 title: (if uk { "Пасьянс" } else { "Solitaire" }).to_string(),
                 rows: vec![
-                    NativeMenuRow::action(if uk { "Продовжити" } else { "Continue" }),
-                    NativeMenuRow::submenu(if uk { "Нова гра" } else { "New Game" }),
+                    NativeMenuRow::action(label_continue(uk)),
+                    NativeMenuRow::submenu(label_new_game(uk)),
                     NativeMenuRow::action(if uk { "Скасувати" } else { "Undo" }),
-                    NativeMenuRow::action(if uk { "Вихід" } else { "Exit" }),
+                    NativeMenuRow::submenu(label_help(uk)),
+                    NativeMenuRow::action(label_exit(uk)),
                 ],
-                sel: sel.min(3),
+                sel: sel.min(4),
             }),
             SolitaireModal::NewGame { sel } => Some(NativeMenuDesc {
                 title: (if uk {
@@ -530,42 +693,6 @@ impl SolitaireSuite {
                     ),
                 ],
                 sel: sel.min(2),
-            }),
-            SolitaireModal::KlondikeWon { sel } => Some(NativeMenuDesc {
-                title: (if uk { "Пасьянс" } else { "Solitaire" }).to_string(),
-                rows: vec![
-                    NativeMenuRow::action(if uk { "Нова роздача" } else { "Play Again" }),
-                    NativeMenuRow::submenu(if uk { "Змінити режим" } else { "Change Mode" }),
-                    NativeMenuRow::action(if uk { "Вихід" } else { "Exit" }),
-                ],
-                sel: sel.min(2),
-            }),
-            SolitaireModal::TriPeaksCleared { sel } => Some(NativeMenuDesc {
-                title: (if uk { "Три піки" } else { "TriPeaks" }).to_string(),
-                rows: vec![
-                    NativeMenuRow::action(if uk {
-                        "Наступна роздача"
-                    } else {
-                        "Next Deal (Keep Score)"
-                    }),
-                    NativeMenuRow::action(if uk {
-                        "Новий забіг (з 0)"
-                    } else {
-                        "New Run (Reset Score)"
-                    }),
-                    NativeMenuRow::submenu(if uk { "Змінити режим" } else { "Change Mode" }),
-                ],
-                sel: sel.min(2),
-            }),
-            SolitaireModal::TriPeaksDeadEnd { sel } => Some(NativeMenuDesc {
-                title: (if uk { "Три піки" } else { "TriPeaks" }).to_string(),
-                rows: vec![
-                    NativeMenuRow::action(if uk { "Скасувати хід" } else { "Undo Last Move" }),
-                    NativeMenuRow::action(if uk { "Нова гра" } else { "New Game" }),
-                    NativeMenuRow::submenu(if uk { "Змінити режим" } else { "Change Mode" }),
-                    NativeMenuRow::action(if uk { "Вихід" } else { "Exit" }),
-                ],
-                sel: sel.min(3),
             }),
         }
     }
@@ -617,6 +744,11 @@ impl SolitaireSuite {
             high_scores: [hs0, hs1, hs2],
             elapsed_sec,
             modal: SolitaireModal::None,
+            help_modal: PluginHelpModal::new(),
+            result_popup: NativeConfirmPopup::new(),
+            uk_locale: false,
+            popup_kind: SolitairePopupKind::None,
+            popup_dismissed: false,
             seed_counter: seed_counter | 1,
             sec_accum_ms: 0,
             autocomp_accum_ms: 0,
@@ -630,6 +762,7 @@ pub fn run_solitaire(ctx: &mut HostContext<'_>, _file: Option<&Path>) -> i32 {
         .load_plugin_data(PLUGIN_ID, SAVE_KEY)
         .and_then(|b| SolitaireSuite::deserialize(&b))
         .unwrap_or_else(|| SolitaireSuite::new(boot_ms ^ 0xA5A5_5A5A_F00D_CAFE));
+    suite.set_uk(ctx.is_ukrainian());
 
     let mut cache = SolitaireRenderCache::default();
     let mut audio = HudAudioState::default();
@@ -637,6 +770,7 @@ pub fn run_solitaire(ctx: &mut HostContext<'_>, _file: Option<&Path>) -> i32 {
     let mut prev_ms = boot_ms;
 
     loop {
+        suite.set_uk(ctx.is_ukrainian());
         while let Some(menu) = suite.native_menu(ctx.is_ukrainian()) {
             let sdk_items: Vec<MenuItem<'_>> = menu
                 .rows
@@ -653,6 +787,16 @@ pub fn run_solitaire(ctx: &mut HostContext<'_>, _file: Option<&Path>) -> i32 {
                 .collect();
             match ctx.show_menu_dir(&menu.title, &sdk_items, menu.sel) {
                 MenuDirOutcome::Activated { index, dir } => {
+                    if matches!(suite.modal, SolitaireModal::Pause { .. }) && index == 3 && dir >= 0 {
+                        suite.set_menu_sel(3);
+                        if run_help_modal(ctx, &SOLITAIRE_HELP) {
+                            let _ = ctx.save_plugin_data(PLUGIN_ID, SAVE_KEY, &suite.serialize());
+                            return 0;
+                        }
+                        prev_ms = ctx.ticks_ms();
+                        repeater.reset();
+                        continue;
+                    }
                     suite.set_menu_sel(index);
                     let mask = if dir < 0 {
                         btn::LEFT
@@ -692,10 +836,14 @@ pub fn run_solitaire(ctx: &mut HostContext<'_>, _file: Option<&Path>) -> i32 {
         prev_ms = now_ms;
 
         audio.sync_from_host(ctx, now_ms);
-        let t = ctx.theme();
         let uk = ctx.is_ukrainian();
-
-        ctx.begin_frame(t.bg, false, ctx.tr("Solitaire", "Пасьянс"));
+        suite.set_uk(uk);
+        let hdr_title = if suite.help_modal.open {
+            SOLITAIRE_HELP.header_title(uk)
+        } else {
+            ctx.tr("Solitaire", "Пасьянс").to_string()
+        };
+        let t = begin_screen(ctx, &hdr_title);
         suite.render(ctx, t, &audio, &mut cache, now_ms, uk);
         ctx.present();
 
@@ -938,5 +1086,79 @@ mod tests {
         assert_eq!(loaded.mode, SolitaireMode::TriPeaks);
         assert_eq!(loaded.tripeaks.stock.len(), 22);
         assert_eq!(loaded.tripeaks.waste.len(), 2);
+    }
+
+    #[test]
+    fn centered_playfield_system_header_and_help_menu_contract() {
+        use crate::render::{SolitaireRenderCache, LAYOUT};
+        // Klondike 7-column layout centering
+        let kl_left = LAYOUT.kl_left_x;
+        let kl_right = LAYOUT.kl_left_x + 7.0 * LAYOUT.kl_card_w + 6.0 * LAYOUT.kl_col_gap;
+        assert!(
+            (kl_left - (1024.0 - kl_right)).abs() <= 4.0,
+            "Klondike playfield not centered: left={kl_left}, right_margin={}",
+            1024.0 - kl_right
+        );
+        // TriPeaks 3-peak pyramid centering
+        let tp_left = LAYOUT.tp_left_x;
+        let tp_right = LAYOUT.tp_left_x + 18.0 * LAYOUT.tp_half_step_x + LAYOUT.tp_card_w;
+        assert!(
+            (tp_left - (1024.0 - tp_right)).abs() <= 4.0,
+            "TriPeaks playfield not centered: left={tp_left}, right_margin={}",
+            1024.0 - tp_right
+        );
+
+        let mut suite = SolitaireSuite::new(2026);
+        suite.step(16, btn::START, true, 1);
+        let desc = suite.native_menu(false).expect("pause menu open");
+        assert!(desc.rows.iter().any(|r| r.label == "Help"));
+
+        struct CheckCanvas {
+            header_title: Option<String>,
+            min_fsz: f32,
+        }
+        impl PluginCanvas for CheckCanvas {
+            fn fill_rect(&mut self, _: f32, _: f32, _: f32, _: f32, _: f32, _: u32) {}
+            fn stroke_rect(&mut self, _: f32, _: f32, _: f32, _: f32, _: f32, _: f32, _: u32) {}
+            fn fill_circle(&mut self, _: f32, _: f32, _: f32, _: u32) {}
+            fn draw_line(&mut self, _: f32, _: f32, _: f32, _: f32, _: f32, _: u32) {}
+            fn draw_text(
+                &mut self,
+                _: f32,
+                y: f32,
+                text: &str,
+                font_size: f32,
+                _: uipod_plugin_sdk::FontWeight,
+                _: uipod_plugin_sdk::TextAlign,
+                _: u32,
+            ) -> f32 {
+                if y < 100.0 && font_size == 48.0 {
+                    self.header_title = Some(text.to_string());
+                }
+                self.min_fsz = self.min_fsz.min(font_size);
+                (text.len() as f32) * font_size * 0.5
+            }
+            fn measure_text(&mut self, text: &str, font_size: f32, _: uipod_plugin_sdk::FontWeight) -> f32 {
+                (text.len() as f32) * font_size * 0.5
+            }
+            fn draw_rgba_image(&mut self, _: u64, _: u32, _: u32, _: &[u8], _: f32, _: f32, _: f32, _: f32, _: f32) {}
+        }
+
+        let live = SolitaireSuite::new(2026);
+        let mut canvas = CheckCanvas {
+            header_title: None,
+            min_fsz: 999.0,
+        };
+        let mut cache = SolitaireRenderCache::default();
+        live.render(
+            &mut canvas,
+            PluginTheme { bg: 0xD8E2CE, fg: 0x162014, fg1: 0xA6B59B, fg2: 0x4E6147 },
+            &HudAudioState::default(),
+            &mut cache,
+            0,
+            false,
+        );
+        assert_eq!(canvas.header_title.as_deref(), Some("Solitaire"));
+        assert!(canvas.min_fsz >= 22.0, "unexpected micro-font {}", canvas.min_fsz);
     }
 }

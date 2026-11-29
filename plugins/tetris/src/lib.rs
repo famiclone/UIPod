@@ -8,9 +8,13 @@
 
 use std::path::Path;
 
+use uipod_plugin_sdk::ui::{
+    begin_screen, label_continue, label_exit, label_help, label_new_game, show_context_menu_step,
+    HelpControl, NativeConfirmPopup, PluginHelpContent, PopupAction, UI_SPEC,
+};
 use uipod_plugin_sdk::{
-    btn, uipod_declare_plugin, FontWeight, HostContext, MenuItem, MenuOutcome, PluginCategory,
-    PluginKind, PluginTheme, TextAlign, CONTENT_TOP_Y,
+    btn, uipod_declare_plugin, FontWeight, HostContext, MenuDirOutcome, MenuItem, MenuOutcome,
+    PluginCategory, PluginKind, PluginTheme, TextAlign, CONTENT_TOP_Y,
 };
 
 const COLS: usize = 10;
@@ -22,8 +26,29 @@ const CELL: f32 = 29.0;
 const WELL_PAD: f32 = 6.0;
 const WELL_W: f32 = (COLS as f32) * CELL + WELL_PAD * 2.0; // 302
 const WELL_H: f32 = (VIS_ROWS as f32) * CELL + WELL_PAD * 2.0; // 592
-const WELL_X: f32 = (1024.0 - WELL_W) * 0.5; // 361
+const WELL_X: f32 = (1024.0 - WELL_W) * 0.5; // 361 (left=361, right=361 -> centered 0px delta)
 const WELL_Y: f32 = CONTENT_TOP_Y + 8.0; // 144
+
+const TETRIS_HELP: PluginHelpContent = PluginHelpContent {
+    title_en: "Tetris",
+    title_uk: "Тетріс",
+    controls: &[
+        HelpControl::new("Left / Right", "Ліво / Право", "Move piece horizontally", "Рух фігури вліво / вправо"),
+        HelpControl::same_key("A", "Rotate clockwise (CW)", "Повернути за годинниковою"),
+        HelpControl::new("B / X", "B / X", "Rotate counter-clockwise (CCW)", "Повернути проти годинникової"),
+        HelpControl::new("Up / Y / R1", "Вгору / Y / R1", "Hard drop", "Миттєве падіння"),
+        HelpControl::new("Down", "Вниз", "Soft drop", "Прискорене падіння"),
+        HelpControl::new("L1 / SELECT", "L1 / SELECT", "Hold piece", "Відкласти у запас"),
+    ],
+    rules_en: &[
+        "Complete horizontal lines of 10 blocks to clear them and score points.",
+        "Speed increases every 10 cleared lines; clearing 4 lines scores a Tetris.",
+    ],
+    rules_uk: &[
+        "Заповнюйте горизонтальні лінії з 10 блоків, щоб очищати їх і набирати очки.",
+        "Швидкість зростає кожні 10 ліній; 4 одночасні лінії дають Тетріс.",
+    ],
+};
 
 const DAS_DELAY_MS: u64 = 145;
 const ARR_STEP_MS: u64 = 36;
@@ -664,10 +689,9 @@ fn draw_mini_piece(ctx: &HostContext, t: PluginTheme, cx: f32, cy: f32, cell: f3
     }
 }
 
-fn draw_tetris(ctx: &HostContext, game: &TetrisGame) {
-    let t = ctx.theme();
+fn draw_tetris(ctx: &mut HostContext, game: &TetrisGame, popup: &NativeConfirmPopup) {
     let title = ctx.tr("Tetris", "Тетріс");
-    ctx.begin_frame(t.bg, true, title);
+    let t = begin_screen(ctx, title);
 
     ctx.stroke_rect(WELL_X, WELL_Y, WELL_W, WELL_H, 8.0, 4.5, t.fg);
     let mx0 = WELL_X + WELL_PAD;
@@ -746,172 +770,125 @@ fn draw_tetris(ctx: &HostContext, game: &TetrisGame) {
         }
     }
 
-    // Left column
+    // Left column (`HOLD`, `SCORE`, `BEST` — clean main-app scale, zero micro-hints)
     let lx = 32.0_f32;
     let lw = WELL_X - 24.0 - lx;
+    let lbl_fsz = UI_SPEC.card_label_fsz; // 26.0
+    let val_fsz = UI_SPEC.card_value_fsz; // 44.0
 
-    let hold_h = 154.0_f32;
+    let hold_h = 186.0_f32;
     ctx.stroke_rect(lx, WELL_Y, lw, hold_h, 10.0, 3.5, t.fg1);
     ctx.draw_text(
         lx + lw * 0.5,
-        WELL_Y + 26.0,
-        ctx.tr("HOLD (L / Select)", "ЗАПАС (L / Select)"),
-        22.0,
+        WELL_Y + 32.0,
+        ctx.tr("HOLD", "ЗАПАС"),
+        lbl_fsz,
         FontWeight::SemiBold,
         TextAlign::Center,
         t.fg2,
     );
     if let Some(hk) = game.hold {
-        draw_mini_piece(ctx, t, lx + lw * 0.5, WELL_Y + 98.0, 24.0, hk);
+        draw_mini_piece(ctx, t, lx + lw * 0.5, WELL_Y + 114.0, 26.0, hk);
     } else {
         ctx.draw_text(
             lx + lw * 0.5,
-            WELL_Y + 98.0,
+            WELL_Y + 114.0,
             "—",
-            32.0,
+            36.0,
             FontWeight::Medium,
             TextAlign::Center,
             t.fg1,
         );
     }
 
-    let sc_y = WELL_Y + hold_h + 18.0;
-    let card_h = 126.0_f32;
-    ctx.stroke_rect(lx, sc_y, lw, card_h, 10.0, 3.5, t.fg1);
+    let gap_y = 20.0_f32;
+    let stat_card_h = (WELL_H - hold_h - gap_y * 2.0) * 0.5;
+    let sc_y = WELL_Y + hold_h + gap_y;
+    ctx.stroke_rect(lx, sc_y, lw, stat_card_h, 10.0, 3.5, t.fg1);
     ctx.draw_text(
         lx + lw * 0.5,
-        sc_y + 30.0,
+        sc_y + 38.0,
         ctx.tr("SCORE", "РАХУНОК"),
-        23.0,
+        lbl_fsz,
         FontWeight::SemiBold,
         TextAlign::Center,
         t.fg2,
     );
     ctx.draw_text(
         lx + lw * 0.5,
-        sc_y + 82.0,
+        sc_y + 112.0,
         &game.score.to_string(),
-        42.0,
+        val_fsz,
         FontWeight::Bold,
         TextAlign::Center,
         t.fg,
     );
 
-    let best_y = sc_y + card_h + 18.0;
-    ctx.stroke_rect(lx, best_y, lw, card_h, 10.0, 3.5, t.fg1);
+    let best_y = sc_y + stat_card_h + gap_y;
+    ctx.stroke_rect(lx, best_y, lw, stat_card_h, 10.0, 3.5, t.fg1);
     ctx.draw_text(
         lx + lw * 0.5,
-        best_y + 30.0,
+        best_y + 38.0,
         ctx.tr("BEST", "РЕКОРД"),
-        23.0,
+        lbl_fsz,
         FontWeight::SemiBold,
         TextAlign::Center,
         t.fg2,
     );
     ctx.draw_text(
         lx + lw * 0.5,
-        best_y + 82.0,
+        best_y + 112.0,
         &game.best.to_string(),
-        42.0,
+        val_fsz,
         FontWeight::Bold,
         TextAlign::Center,
         t.fg,
     );
 
-    let lv_y = best_y + card_h + 18.0;
-    let lv_h = WELL_Y + WELL_H - lv_y;
-    ctx.stroke_rect(lx, lv_y, lw, lv_h, 10.0, 3.5, t.fg1);
-    let lv_txt = format!(
-        "{}: {}     {}: {}",
-        ctx.tr("Lv", "Рів"),
-        game.level,
-        ctx.tr("Lines", "Лінії"),
-        game.lines
-    );
-    ctx.draw_text(
-        lx + lw * 0.5,
-        lv_y + lv_h * 0.5,
-        &lv_txt,
-        26.0,
-        FontWeight::Bold,
-        TextAlign::Center,
-        t.fg,
-    );
-
-    // Right column
+    // Right column (`NEXT` 3-piece queue + `LEVEL / LINES` card — zero controls card!)
     let rx = WELL_X + WELL_W + 24.0;
     let rw = 1024.0 - 32.0 - rx;
 
-    let next_h = 330.0_f32;
+    let next_h = 392.0_f32;
     ctx.stroke_rect(rx, WELL_Y, rw, next_h, 10.0, 3.5, t.fg1);
     ctx.draw_text(
         rx + rw * 0.5,
-        WELL_Y + 26.0,
+        WELL_Y + 32.0,
         ctx.tr("NEXT", "ДАЛІ"),
-        23.0,
+        lbl_fsz,
         FontWeight::SemiBold,
         TextAlign::Center,
         t.fg2,
     );
     for (i, &nk) in game.queue.iter().take(3).enumerate() {
-        let py = WELL_Y + 92.0 + (i as f32) * 92.0;
-        draw_mini_piece(ctx, t, rx + rw * 0.5, py, 23.0, nk);
+        let py = WELL_Y + 108.0 + (i as f32) * 106.0;
+        draw_mini_piece(ctx, t, rx + rw * 0.5, py, 25.0, nk);
     }
 
-    let ctrl_y = WELL_Y + next_h + 18.0;
-    let ctrl_h = WELL_H - next_h - 18.0;
-    ctx.stroke_rect(rx, ctrl_y, rw, ctrl_h, 10.0, 3.5, t.fg1);
-    let hints = [
-        ctx.tr("A : Rotate CW ↻", "A : Поворот ↻"),
-        ctx.tr("B / X : Rotate CCW ↺", "B / X : Поворот ↺"),
-        ctx.tr("↑ / Y / R : Hard Drop", "↑ / Y / R : Миттєво вниз"),
-        ctx.tr("↓ : Soft Drop", "↓ : Прискорити"),
-        ctx.tr("L / Select : Hold", "L / Select : Запас"),
-        ctx.tr("Menu / Start : Menu", "Menu / Start : Меню"),
-    ];
-    for (i, line) in hints.iter().enumerate() {
-        ctx.draw_text(
-            rx + 18.0,
-            ctrl_y + 30.0 + (i as f32) * 36.0,
-            line,
-            21.0,
-            FontWeight::Medium,
-            TextAlign::Left,
-            t.fg2,
-        );
-    }
+    let lv_y = WELL_Y + next_h + gap_y;
+    let lv_h = WELL_Y + WELL_H - lv_y;
+    ctx.stroke_rect(rx, lv_y, rw, lv_h, 10.0, 3.5, t.fg1);
+    ctx.draw_text(
+        rx + rw * 0.5,
+        lv_y + 38.0,
+        ctx.tr("LEVEL / LINES", "РІВЕНЬ / ЛІНІЇ"),
+        lbl_fsz,
+        FontWeight::SemiBold,
+        TextAlign::Center,
+        t.fg2,
+    );
+    let lv_val = format!("{}  •  {}", game.level, game.lines);
+    ctx.draw_text(
+        rx + rw * 0.5,
+        lv_y + 112.0,
+        &lv_val,
+        val_fsz,
+        FontWeight::Bold,
+        TextAlign::Center,
+        t.fg,
+    );
 
-    if game.game_over {
-        let title_msg = ctx.tr("GAME OVER", "ГРУ ЗАКІНЧЕНО");
-        let sub_msg = ctx.tr(
-            "A: New Game  •  Menu: Options",
-            "A: Нова гра  •  Menu: Меню",
-        );
-        let bw = 460.0_f32;
-        let bh = 118.0_f32;
-        let bx = (1024.0 - bw) * 0.5;
-        let by = WELL_Y + (WELL_H - bh) * 0.5;
-        ctx.fill_rect(bx, by, bw, bh, 10.0, t.bg);
-        ctx.stroke_rect(bx, by, bw, bh, 10.0, 4.5, t.fg);
-        ctx.draw_text(
-            512.0,
-            by + 40.0,
-            title_msg,
-            34.0,
-            FontWeight::Bold,
-            TextAlign::Center,
-            t.fg,
-        );
-        ctx.draw_text(
-            512.0,
-            by + 84.0,
-            sub_msg,
-            24.0,
-            FontWeight::SemiBold,
-            TextAlign::Center,
-            t.fg2,
-        );
-    }
+    popup.draw(ctx, t);
 
     ctx.present();
 }
@@ -995,43 +972,76 @@ fn open_options_menu(ctx: &HostContext, game: &mut TetrisGame) -> bool {
     }
 }
 
-fn open_system_menu(ctx: &HostContext, game: &mut TetrisGame) -> bool {
+fn open_system_menu(
+    ctx: &mut HostContext,
+    game: &mut TetrisGame,
+    popup: &mut NativeConfirmPopup,
+) -> bool {
     let mut sel = 0usize;
     loop {
+        let uk = ctx.is_ukrainian();
         let title = ctx.tr("Tetris", "Тетріс");
         let items = [
-            MenuItem::action(ctx.tr("Continue", "Продовжити")),
-            MenuItem::action(ctx.tr("New Game", "Нова гра")),
+            MenuItem::action(label_continue(uk)),
+            MenuItem::action(label_new_game(uk)),
             MenuItem::action(ctx.tr("Save Game", "Зберегти гру")),
             MenuItem::submenu(ctx.tr("Options", "Налаштування")),
-            MenuItem::action(ctx.tr("Exit", "Вихід")),
+            MenuItem::submenu(label_help(uk)),
+            MenuItem::action(label_exit(uk)),
         ];
-        match ctx.show_menu(title, &items, sel) {
-            MenuOutcome::Selected(0) | MenuOutcome::Cancelled => return false,
-            MenuOutcome::Selected(1) => {
+        let Some(outcome) = show_context_menu_step(ctx, title, &items, &mut sel, 4, &TETRIS_HELP)
+        else {
+            continue;
+        };
+        match outcome {
+            MenuDirOutcome::Activated { index: 0, .. } | MenuDirOutcome::Cancelled => return false,
+            MenuDirOutcome::Activated { index: 1, .. } => {
                 let now = ctx.ticks_ms();
                 *game = TetrisGame::new(now ^ game.rng, game.best, game.opts, now);
+                popup.close();
                 save_tetris(ctx, game);
                 return false;
             }
-            MenuOutcome::Selected(2) => {
-                sel = 2;
+            MenuDirOutcome::Activated { index: 2, .. } => {
                 save_tetris(ctx, game);
                 ctx.show_splash(ctx.tr("Game saved", "Гру збережено"), 700);
             }
-            MenuOutcome::Selected(3) => {
-                sel = 3;
+            MenuDirOutcome::Activated { index: 3, .. } => {
                 if open_options_menu(ctx, game) {
                     save_tetris(ctx, game);
                     return true;
                 }
             }
-            MenuOutcome::Selected(_) | MenuOutcome::ForceExit => {
+            MenuDirOutcome::Activated { index: 5, .. } | MenuDirOutcome::ForceExit => {
                 save_tetris(ctx, game);
                 return true;
             }
+            MenuDirOutcome::Activated { .. } => {}
         }
     }
+}
+
+fn sync_tetris_popup(ctx: &HostContext, game: &TetrisGame, popup: &mut NativeConfirmPopup) {
+    if !game.game_over {
+        popup.close();
+        return;
+    }
+    let uk = ctx.is_ukrainian();
+    let stats = if uk {
+        format!(
+            "Рахунок: {}  •  Рекорд: {}  •  Лінії: {}",
+            game.score, game.best, game.lines
+        )
+    } else {
+        format!(
+            "Score: {}  •  Best: {}  •  Lines: {}",
+            game.score, game.best, game.lines
+        )
+    };
+    let buttons = vec![label_new_game(uk).to_string(), label_exit(uk).to_string()];
+    let sel = popup.selected.min(1);
+    popup.open_result(ctx.tr("Game Over", "Гру закінчено"), stats, buttons);
+    popup.selected = sel;
 }
 
 fn run_tetris(ctx: &mut HostContext, _file: Option<&Path>) -> i32 {
@@ -1043,6 +1053,7 @@ fn run_tetris(ctx: &mut HostContext, _file: Option<&Path>) -> i32 {
         .map(|s| TetrisGame::deserialize(&s, seed, init_now))
         .unwrap_or_else(|| TetrisGame::new(seed, 0, TetrisOptions::default(), init_now));
 
+    let mut popup = NativeConfirmPopup::new();
     let mut das = DasTracker::default();
     let mut last_soft_ms = init_now;
 
@@ -1055,7 +1066,7 @@ fn run_tetris(ctx: &mut HostContext, _file: Option<&Path>) -> i32 {
             return 0;
         }
         if inp.menu_requested {
-            if open_system_menu(ctx, &mut game) {
+            if open_system_menu(ctx, &mut game, &mut popup) {
                 return 0;
             }
             let resumed = ctx.ticks_ms();
@@ -1065,10 +1076,26 @@ fn run_tetris(ctx: &mut HostContext, _file: Option<&Path>) -> i32 {
             continue;
         }
 
-        if game.game_over {
+        if popup.open {
+            match popup.handle_input(inp.pressed) {
+                PopupAction::Selected(0) => {
+                    game =
+                        TetrisGame::new(frame_start ^ game.rng, game.best, game.opts, frame_start);
+                    popup.close();
+                    das = DasTracker::default();
+                }
+                PopupAction::Selected(_) => {
+                    save_tetris(ctx, &game);
+                    return 0;
+                }
+                PopupAction::Cancelled => {
+                    popup.close();
+                }
+                PopupAction::Moved | PopupAction::None => {}
+            }
+        } else if game.game_over {
             if inp.pressed(btn::A) {
-                game = TetrisGame::new(frame_start ^ game.rng, game.best, game.opts, frame_start);
-                das = DasTracker::default();
+                sync_tetris_popup(ctx, &game, &mut popup);
             }
         } else if game.clearing.is_none() {
             let dx = das.step(inp.held(btn::LEFT), inp.held(btn::RIGHT), frame_start);
@@ -1088,7 +1115,8 @@ fn run_tetris(ctx: &mut HostContext, _file: Option<&Path>) -> i32 {
 
             if inp.pressed(btn::UP | btn::Y | btn::R) {
                 game.hard_drop(frame_start);
-            } else if inp.held(btn::DOWN) && frame_start.saturating_sub(last_soft_ms) >= SOFT_DROP_MS
+            } else if inp.held(btn::DOWN)
+                && frame_start.saturating_sub(last_soft_ms) >= SOFT_DROP_MS
             {
                 last_soft_ms = frame_start;
                 if game.try_move(0, 1, frame_start) {
@@ -1098,8 +1126,12 @@ fn run_tetris(ctx: &mut HostContext, _file: Option<&Path>) -> i32 {
         }
 
         let now = ctx.ticks_ms();
+        let was_over = game.game_over;
         game.update(now);
-        draw_tetris(ctx, &game);
+        if game.game_over && !was_over {
+            sync_tetris_popup(ctx, &game, &mut popup);
+        }
+        draw_tetris(ctx, &game, &popup);
 
         let elapsed = ctx.ticks_ms().saturating_sub(frame_start);
         if elapsed < 16 {

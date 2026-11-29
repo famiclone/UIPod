@@ -11,7 +11,11 @@ pub mod solver;
 use std::path::Path;
 
 use uipod_plugin_sdk::puzzle_kit::{
-    HudAudioState, KeyRepeat, NativeMenuDesc, NativeMenuRow, PluginCanvas,
+    fmt_clock_sec, HudAudioState, KeyRepeat, NativeMenuDesc, NativeMenuRow, PluginCanvas,
+};
+use uipod_plugin_sdk::ui::{
+    begin_screen, label_exit, label_help, run_help_modal, HelpControl, NativeConfirmPopup,
+    PluginHelpContent, PluginHelpModal, PopupAction,
 };
 use uipod_plugin_sdk::{btn, HostContext, MenuDirOutcome, MenuItem, PluginTheme};
 
@@ -27,6 +31,27 @@ pub const SAVE_KEY: &str = "mahjong_state.bin";
 const SAVE_MAGIC: &[u8; 4] = b"UMJ1";
 const MAX_UNDO: usize = 72;
 
+pub const MAHJONG_HELP: PluginHelpContent = PluginHelpContent {
+    title_en: "Mahjong",
+    title_uk: "Маджонг",
+    controls: &[
+        HelpControl::new("D-Pad", "Хрестовина", "Move across free tiles", "Перехід між вільними плитками"),
+        HelpControl::same_key("A", "Select tile / Match pair", "Обрати плитку / Зняти пару"),
+        HelpControl::same_key("B", "Deselect tile / Menu", "Скинути вибір / Меню"),
+        HelpControl::same_key("X", "Cycle open pair hint", "Підказати доступну пару"),
+        HelpControl::new("Y / L1", "Y / L1", "Undo last pair", "Скасувати останню пару"),
+        HelpControl::same_key("R1", "Solvable shuffle", "Перемішати залишок плиток"),
+    ],
+    rules_en: &[
+        "Match identical free tiles with no tile above and an open left or right edge.",
+        "Any two Flower tiles or any two Season tiles match each other.",
+    ],
+    rules_uk: &[
+        "Знімайте однакові вільні плитки без перекриття зверху та з вільним боком.",
+        "Будь-які дві Квітки або будь-які два Сезони утворюють пару між собою.",
+    ],
+};
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MenuAction {
     Continue,
@@ -35,6 +60,7 @@ pub enum MenuAction {
     Hint,
     Shuffle,
     Undo,
+    Help,
     Exit,
 }
 
@@ -60,6 +86,13 @@ pub struct PopAnim {
     pub rem_ms: u32,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MahjongPopupKind {
+    None,
+    Victory,
+    DeadEnd,
+}
+
 pub struct MahjongApp {
     pub layout: LayoutKind,
     pub coords: [TileCoord; TILE_COUNT],
@@ -76,6 +109,10 @@ pub struct MahjongApp {
     pub menu_sel: usize,
     pub menu_layout: LayoutKind,
     pub pop_anim: Option<PopAnim>,
+    pub help_modal: PluginHelpModal,
+    pub result_popup: NativeConfirmPopup,
+    pub uk_locale: bool,
+    popup_kind: MahjongPopupKind,
     undo_stack: Vec<UndoPair>,
     sec_accum_ms: u32,
     seed_counter: u64,
@@ -107,10 +144,80 @@ impl MahjongApp {
             menu_sel: 0,
             menu_layout: layout,
             pop_anim: None,
+            help_modal: PluginHelpModal::new(),
+            result_popup: NativeConfirmPopup::new(),
+            uk_locale: false,
+            popup_kind: MahjongPopupKind::None,
             undo_stack: Vec::with_capacity(MAX_UNDO),
             sec_accum_ms: 0,
             seed_counter: s,
         }
+    }
+
+    pub fn set_uk(&mut self, uk: bool) {
+        if self.uk_locale != uk {
+            self.uk_locale = uk;
+            if self.result_popup.open {
+                let sel = self.result_popup.selected;
+                match self.popup_kind {
+                    MahjongPopupKind::Victory => self.open_victory_popup(),
+                    MahjongPopupKind::DeadEnd => self.open_dead_end_popup(),
+                    MahjongPopupKind::None => {}
+                }
+                self.result_popup.selected = sel;
+            }
+        }
+    }
+
+    fn open_victory_popup(&mut self) {
+        let uk = self.uk_locale;
+        let clock = fmt_clock_sec(self.elapsed_sec);
+        let stats = if uk {
+            format!("{}  •  Час: {clock}", self.layout.title(true))
+        } else {
+            format!("{}  •  Time: {clock}", self.layout.title(false))
+        };
+        let buttons = vec![
+            (if uk { "Нова гра" } else { "New Game" }).to_string(),
+            (if uk { "Меню" } else { "Menu" }).to_string(),
+            label_exit(uk).to_string(),
+        ];
+        self.popup_kind = MahjongPopupKind::Victory;
+        self.result_popup.open_result(
+            if uk { "Перемога!" } else { "Victory!" },
+            stats,
+            buttons,
+        );
+    }
+
+    fn open_dead_end_popup(&mut self) {
+        let uk = self.uk_locale;
+        let rem = self.remaining_count();
+        let stats = if uk {
+            format!("Залишилось плиток: {rem}")
+        } else {
+            format!("Tiles Left: {rem}")
+        };
+        let buttons = vec![
+            (if uk { "Скасувати" } else { "Undo" }).to_string(),
+            (if uk { "Перемішати" } else { "Shuffle" }).to_string(),
+            (if uk { "Нова гра" } else { "New Game" }).to_string(),
+        ];
+        self.popup_kind = MahjongPopupKind::DeadEnd;
+        self.result_popup.open_result(
+            if uk {
+                "Немає доступних пар"
+            } else {
+                "No Moves Left"
+            },
+            stats,
+            buttons,
+        );
+    }
+
+    fn close_popup(&mut self) {
+        self.result_popup.close();
+        self.popup_kind = MahjongPopupKind::None;
     }
 
     /// Cold-boot state showing the shared `uipod-plugin-sdk` menu (`Continue` hidden until started).
@@ -154,6 +261,7 @@ impl MahjongApp {
             out.push(MenuAction::Shuffle);
             out.push(MenuAction::Undo);
         }
+        out.push(MenuAction::Help);
         out.push(MenuAction::Exit);
         out
     }
@@ -175,7 +283,13 @@ impl MahjongApp {
             self.solved = true;
             self.selected_slot = None;
             self.hint_cycle_idx = None;
+            self.open_victory_popup();
             return;
+        }
+        if self.open_pairs.is_empty() && self.active_game {
+            self.open_dead_end_popup();
+        } else if self.popup_kind == MahjongPopupKind::DeadEnd {
+            self.close_popup();
         }
         if !is_tile_free(&self.coords, &self.present, self.cursor_slot) {
             // Snap cursor smoothly to the spatially closest free tile
@@ -211,6 +325,8 @@ impl MahjongApp {
         self.sec_accum_ms = 0;
         self.menu_open = false;
         self.pop_anim = None;
+        self.help_modal.close();
+        self.close_popup();
         self.undo_stack.clear();
         self.open_pairs = open_matching_pairs(&self.coords, &self.tiles, &self.present);
         let free = compute_free_mask(&self.coords, &self.present);
@@ -288,6 +404,7 @@ impl MahjongApp {
         self.present[a] = true;
         self.present[b] = true;
         self.solved = false;
+        self.close_popup();
         self.selected_slot = None;
         self.hint_cycle_idx = None;
         self.cursor_slot = a;
@@ -335,8 +452,61 @@ impl MahjongApp {
             }
         }
 
+        if self.help_modal.open {
+            if menu_requested {
+                self.help_modal.close();
+            } else {
+                self.help_modal
+                    .handle_input(pressed, &MAHJONG_HELP, self.uk_locale);
+            }
+            return StepOutcome::Continue;
+        }
+
         if self.menu_open {
             return self.step_menu(pressed, menu_requested, salt);
+        }
+
+        if self.result_popup.open {
+            if menu_requested || (pressed & (btn::START | btn::MENU)) != 0 {
+                self.close_popup();
+                self.open_menu();
+                return StepOutcome::Continue;
+            }
+            match (self.popup_kind, self.result_popup.handle_input(pressed)) {
+                (MahjongPopupKind::Victory, PopupAction::Selected(0)) => {
+                    self.start_new_game(self.layout, salt);
+                    return StepOutcome::StateMutated;
+                }
+                (MahjongPopupKind::Victory, PopupAction::Selected(1)) => {
+                    self.close_popup();
+                    self.open_menu();
+                    return StepOutcome::Continue;
+                }
+                (MahjongPopupKind::Victory, PopupAction::Selected(_)) => return StepOutcome::Exit,
+                (MahjongPopupKind::DeadEnd, PopupAction::Selected(0)) => {
+                    self.close_popup();
+                    if self.undo() {
+                        return StepOutcome::StateMutated;
+                    }
+                    return StepOutcome::Continue;
+                }
+                (MahjongPopupKind::DeadEnd, PopupAction::Selected(1)) => {
+                    self.close_popup();
+                    if self.shuffle(salt) {
+                        return StepOutcome::StateMutated;
+                    }
+                    return StepOutcome::Continue;
+                }
+                (MahjongPopupKind::DeadEnd, PopupAction::Selected(_)) => {
+                    self.start_new_game(self.layout, salt);
+                    return StepOutcome::StateMutated;
+                }
+                (_, PopupAction::Cancelled) => {
+                    self.close_popup();
+                    return StepOutcome::Continue;
+                }
+                _ => return StepOutcome::Continue,
+            }
         }
 
         if self.has_unfinished_game() {
@@ -354,8 +524,8 @@ impl MahjongApp {
 
         if self.solved {
             if (pressed & btn::A) != 0 {
-                self.start_new_game(self.layout, salt);
-                return StepOutcome::StateMutated;
+                self.open_victory_popup();
+                return StepOutcome::Continue;
             }
             if (pressed & btn::B) != 0 {
                 self.open_menu();
@@ -497,13 +667,18 @@ impl MahjongApp {
                     StepOutcome::Continue
                 }
             }
+            MenuAction::Help => {
+                self.menu_open = false;
+                self.help_modal.open();
+                StepOutcome::Continue
+            }
             MenuAction::Exit => StepOutcome::Exit,
         }
     }
 
     #[inline]
     pub fn is_menu_open(&self) -> bool {
-        self.menu_open
+        self.menu_open && !self.help_modal.open
     }
 
     pub fn set_menu_sel(&mut self, sel: usize) {
@@ -514,7 +689,7 @@ impl MahjongApp {
     }
 
     pub fn native_menu(&self, uk: bool) -> Option<NativeMenuDesc> {
-        if !self.menu_open {
+        if !self.menu_open || self.help_modal.open {
             return None;
         }
         let items = self.menu_items();
@@ -541,7 +716,8 @@ impl MahjongApp {
                 MenuAction::Undo => {
                     NativeMenuRow::action(if uk { "Скасувати" } else { "Undo" })
                 }
-                MenuAction::Exit => NativeMenuRow::action(if uk { "Вихід" } else { "Exit" }),
+                MenuAction::Help => NativeMenuRow::submenu(label_help(uk)),
+                MenuAction::Exit => NativeMenuRow::action(label_exit(uk)),
             });
         }
         Some(NativeMenuDesc {
@@ -659,6 +835,10 @@ impl MahjongApp {
             menu_sel: if has_unfinished { 0 } else { 1 },
             menu_layout: layout,
             pop_anim: None,
+            help_modal: PluginHelpModal::new(),
+            result_popup: NativeConfirmPopup::new(),
+            uk_locale: false,
+            popup_kind: MahjongPopupKind::None,
             undo_stack,
             sec_accum_ms: 0,
             seed_counter: (elapsed_sec as u64).wrapping_mul(0x9E37_79B9) | 1,
@@ -689,6 +869,7 @@ pub fn run_mahjong(ctx: &mut HostContext<'_>, _file: Option<&Path>) -> i32 {
         .load_plugin_data(PLUGIN_ID, SAVE_KEY)
         .and_then(|b| MahjongApp::deserialize(&b))
         .unwrap_or_else(|| MahjongApp::new(boot_ms ^ 0x4D41_484A_2026_1129));
+    app.set_uk(ctx.is_ukrainian());
 
     let mut cache = MahjongRenderCache::default();
     let mut audio = HudAudioState::default();
@@ -696,7 +877,9 @@ pub fn run_mahjong(ctx: &mut HostContext<'_>, _file: Option<&Path>) -> i32 {
     let mut prev_ms = boot_ms;
 
     loop {
+        app.set_uk(ctx.is_ukrainian());
         while let Some(menu) = app.native_menu(ctx.is_ukrainian()) {
+            let items_snapshot = app.menu_items();
             let sdk_items: Vec<MenuItem<'_>> = menu
                 .rows
                 .iter()
@@ -712,6 +895,16 @@ pub fn run_mahjong(ctx: &mut HostContext<'_>, _file: Option<&Path>) -> i32 {
                 .collect();
             match ctx.show_menu_dir(&menu.title, &sdk_items, menu.sel) {
                 MenuDirOutcome::Activated { index, dir } => {
+                    if items_snapshot.get(index) == Some(&MenuAction::Help) && dir >= 0 {
+                        app.set_menu_sel(index);
+                        if run_help_modal(ctx, &MAHJONG_HELP) {
+                            let _ = ctx.save_plugin_data(PLUGIN_ID, SAVE_KEY, &app.serialize());
+                            return 0;
+                        }
+                        prev_ms = ctx.ticks_ms();
+                        repeater.reset();
+                        continue;
+                    }
                     app.set_menu_sel(index);
                     let mask = if dir < 0 {
                         btn::LEFT
@@ -751,10 +944,14 @@ pub fn run_mahjong(ctx: &mut HostContext<'_>, _file: Option<&Path>) -> i32 {
         prev_ms = now_ms;
 
         audio.sync_from_host(ctx, now_ms);
-        let t = ctx.theme();
         let uk = ctx.is_ukrainian();
-
-        ctx.begin_frame(t.bg, false, ctx.tr("Mahjong", "Маджонг"));
+        app.set_uk(uk);
+        let hdr_title = if app.help_modal.open {
+            MAHJONG_HELP.header_title(uk)
+        } else {
+            ctx.tr("Mahjong", "Маджонг").to_string()
+        };
+        let t = begin_screen(ctx, &hdr_title);
         app.render(ctx, t, &audio, &mut cache, now_ms, uk);
         ctx.present();
 
@@ -949,5 +1146,79 @@ mod tests {
         assert_eq!(restored.elapsed_sec, 215);
         assert!(restored.undo());
         assert_eq!(restored.remaining_count(), 134);
+    }
+
+    #[test]
+    fn centered_playfield_system_header_and_help_menu_contract() {
+        use crate::render::{MahjongRenderCache, LAYOUT};
+        for kind in LayoutKind::ALL {
+            let coords = build_layout_coords(kind);
+            let origin = LAYOUT.board_origin(&coords);
+            let mut min_x = f32::INFINITY;
+            let mut max_x = f32::NEG_INFINITY;
+            for &tc in &coords {
+                let (x, _) = LAYOUT.tile_screen_xy(origin, tc);
+                min_x = min_x.min(x);
+                max_x = max_x.max(x + LAYOUT.tile_w + LAYOUT.bevel_dx);
+            }
+            assert!(
+                (min_x - (1024.0 - max_x)).abs() <= 4.0,
+                "Mahjong {kind:?} playfield not centered: left={min_x}, right_margin={}",
+                1024.0 - max_x
+            );
+        }
+
+        let mut app = MahjongApp::new(2026);
+        app.step(16, btn::START, true, 1);
+        let desc = app.native_menu(false).expect("pause menu open");
+        assert!(desc.rows.iter().any(|r| r.label == "Help"));
+
+        struct CheckCanvas {
+            header_title: Option<String>,
+            min_fsz: f32,
+        }
+        impl PluginCanvas for CheckCanvas {
+            fn fill_rect(&mut self, _: f32, _: f32, _: f32, _: f32, _: f32, _: u32) {}
+            fn stroke_rect(&mut self, _: f32, _: f32, _: f32, _: f32, _: f32, _: f32, _: u32) {}
+            fn fill_circle(&mut self, _: f32, _: f32, _: f32, _: u32) {}
+            fn draw_line(&mut self, _: f32, _: f32, _: f32, _: f32, _: f32, _: u32) {}
+            fn draw_text(
+                &mut self,
+                _: f32,
+                y: f32,
+                text: &str,
+                font_size: f32,
+                _: uipod_plugin_sdk::FontWeight,
+                _: uipod_plugin_sdk::TextAlign,
+                _: u32,
+            ) -> f32 {
+                if y < 100.0 && font_size == 48.0 {
+                    self.header_title = Some(text.to_string());
+                }
+                self.min_fsz = self.min_fsz.min(font_size);
+                (text.len() as f32) * font_size * 0.5
+            }
+            fn measure_text(&mut self, text: &str, font_size: f32, _: uipod_plugin_sdk::FontWeight) -> f32 {
+                (text.len() as f32) * font_size * 0.5
+            }
+            fn draw_rgba_image(&mut self, _: u64, _: u32, _: u32, _: &[u8], _: f32, _: f32, _: f32, _: f32, _: f32) {}
+        }
+
+        let live = MahjongApp::new(2026);
+        let mut canvas = CheckCanvas {
+            header_title: None,
+            min_fsz: 999.0,
+        };
+        let mut cache = MahjongRenderCache::default();
+        live.render(
+            &mut canvas,
+            PluginTheme { bg: 0xD8E2CE, fg: 0x162014, fg1: 0xA6B59B, fg2: 0x4E6147 },
+            &HudAudioState::default(),
+            &mut cache,
+            0,
+            false,
+        );
+        assert_eq!(canvas.header_title.as_deref(), Some("Mahjong"));
+        assert!(canvas.min_fsz >= 16.0, "unexpected micro-font {}", canvas.min_fsz);
     }
 }

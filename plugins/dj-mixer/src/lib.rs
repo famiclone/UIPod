@@ -11,10 +11,76 @@
 
 use std::path::Path;
 
+use uipod_plugin_sdk::ui::{
+    show_context_menu_step, HelpControl, MenuDirOutcome, PluginHelpContent,
+};
 use uipod_plugin_sdk::{
     btn, uipod_declare_plugin, DjCueAction, DjDeckId, DjTempoMode, DjTrackSource, FontWeight,
-    HostContext, LibraryTrack, MenuItem, MenuOutcome, PluginCategory, PluginDjDeckTelemetry,
+    HostContext, LibraryTrack, MenuItem, PluginCategory, PluginDjDeckTelemetry,
     PluginDjTelemetry, PluginKind, PluginTheme, TextAlign, CONTENT_TOP_Y,
+};
+
+const DJ_MIXER_HELP: PluginHelpContent = PluginHelpContent {
+    title_en: "DJ Mixer — Help",
+    title_uk: "DJ Мікшер — Довідка",
+    controls: &[
+        HelpControl {
+            key_en: "Select",
+            key_uk: "Select",
+            action_en: "Switch Deck A / Deck B focus",
+            action_uk: "Перемкнути фокус Деки A / B",
+        },
+        HelpControl {
+            key_en: "L2 / R2",
+            key_uk: "L2 / R2",
+            action_en: "Quick Track Loader",
+            action_uk: "Швидкий вибір треку",
+        },
+        HelpControl {
+            key_en: "Left / Right",
+            key_uk: "Вліво / Вправо",
+            action_en: "Crossfader (2x tap: Cut)",
+            action_uk: "Кроссфейдер (2x: Зріз)",
+        },
+        HelpControl {
+            key_en: "Up / Down",
+            key_uk: "Вгору / Вниз",
+            action_en: "Bipolar LPF / HPF Filter",
+            action_uk: "Біполярний LPF / HPF фільтр",
+        },
+        HelpControl {
+            key_en: "A / B",
+            key_uk: "A / B",
+            action_en: "Play/Pause · Cue & Stutter",
+            action_uk: "Грати/Пауза · Cue та Stutter",
+        },
+        HelpControl {
+            key_en: "X / Y",
+            key_uk: "X / Y",
+            action_en: "Beat Loop · Beat Sync",
+            action_uk: "Біт-луп · Біт-синхронізація",
+        },
+        HelpControl {
+            key_en: "L1 / R1",
+            key_uk: "L1 / R1",
+            action_en: "Phase Bend / ±4 Beat Jump",
+            action_uk: " Підгін фази / ±4 долі",
+        },
+        HelpControl {
+            key_en: "Start / Menu",
+            key_uk: "Start / Menu",
+            action_en: "DJ Menu & Layout",
+            action_uk: "Меню DJ та макет",
+        },
+    ],
+    rules_en: &[
+        "Load tracks into Deck A and Deck B, lock Beat Sync (Y), and align the 4-beat grid.",
+        "Blend smoothly with the Equal-Power Crossfader, Bass Swap, and resonant Filter.",
+    ],
+    rules_uk: &[
+        "Завантажте треки у Деку A та B, увімкніть Sync (Y) і вирівняйте сітку часток.",
+        "Зводьте треки кроссфейдером із Bass Swap, петлями та резонансним фільтром.",
+    ],
 };
 
 /// Declarative 1:1 Layout Specification (`1024x768` reference canvas, scaled responsively).
@@ -55,25 +121,20 @@ struct LayoutSpec {
     xfader_cap_h: f32,
     xfader_cap_radius: f32,
 
-    hint_div_y: f32,
-    hint_text_cy: f32,
-
     font_deck_title: f32,
     font_loop_badge: f32,
     font_meta: f32,
     font_pill: f32,
     font_xfader_ab: f32,
-    font_hint: f32,
 }
 
 impl LayoutSpec {
     fn compute(_sw: f32, sh: f32) -> Self {
         let extra_h = (sh - 768.0).max(0.0);
-        let deck_h = 330.0 + extra_h * 0.48;
-        let deck_top_y = CONTENT_TOP_Y + 4.0;
-        let pills_y = deck_top_y + deck_h + 18.0 + extra_h * 0.12;
-        let xfader_y = pills_y + 62.0 + 18.0 + extra_h * 0.12;
-        let hint_div_y = sh - 64.0;
+        let deck_h = 366.0 + extra_h * 0.52;
+        let deck_top_y = CONTENT_TOP_Y + 6.0;
+        let pills_y = deck_top_y + deck_h + 20.0 + extra_h * 0.14;
+        let xfader_y = pills_y + 68.0 + 20.0 + extra_h * 0.14;
         Self {
             margin_x: 32.0,
             deck_top_y,
@@ -85,41 +146,37 @@ impl LayoutSpec {
             deck_idle_stroke: 1.2,
             deck_header_cy_off: 38.0,
             deck_loop_cy_off: 68.0,
-            deck_meta_cy_off: 98.0,
-            deck_prog_y_off: 120.0,
+            deck_meta_cy_off: 100.0,
+            deck_prog_y_off: 124.0,
             deck_prog_h: 8.0,
-            wave_y_off: 144.0,
-            wave_h: (deck_h - 166.0).max(120.0),
+            wave_y_off: 148.0,
+            wave_h: (deck_h - 170.0).max(120.0),
             wave_bar_gap: 3.5,
             wave_bar_radius: 2.5,
 
             pills_y,
-            pills_h: 62.0,
+            pills_h: 68.0,
             pills_gap: 20.0,
             pills_radius: 16.0,
-            pill_sync_w: 132.0,
-            pill_filter_w: 152.0,
-            pill_bass_w: 144.0,
+            pill_sync_w: 144.0,
+            pill_filter_w: 164.0,
+            pill_bass_w: 156.0,
 
             xfader_margin_x: 48.0,
             xfader_y,
-            xfader_h: 108.0,
+            xfader_h: 114.0,
             xfader_radius: 18.0,
             xfader_track_inset: 92.0,
             xfader_track_h: 12.0,
             xfader_cap_w: 36.0,
-            xfader_cap_h: 82.0,
+            xfader_cap_h: 86.0,
             xfader_cap_radius: 14.0,
 
-            hint_div_y,
-            hint_text_cy: sh - 32.0,
-
             font_deck_title: 34.0,
-            font_loop_badge: 20.0,
-            font_meta: 22.0,
-            font_pill: 21.0,
+            font_loop_badge: 22.0,
+            font_meta: 24.0,
+            font_pill: 24.0,
             font_xfader_ab: 40.0,
-            font_hint: 21.0,
         }
     }
 }
@@ -404,7 +461,7 @@ fn draw_deck_card(
             ctx.tr("Untitled Track", "Без назви").to_string()
         }
     } else {
-        ctx.tr("Press L2/R2 to Load Track", "L2/R2 — завантажити трек")
+        ctx.tr("No Track Loaded", "Трек не завантажено")
             .to_string()
     };
     let clipped_meta = truncate_to_width(
@@ -755,22 +812,22 @@ fn draw_quick_loader_overlay(
     ];
     let mut tab_x = mx + mw - 28.0;
     for &(src, name) in tabs.iter().rev() {
-        let tw = ctx.measure_text(name, 20.0, FontWeight::SemiBold) + 28.0;
+        let tw = ctx.measure_text(name, 22.0, FontWeight::SemiBold) + 30.0;
         tab_x -= tw;
         let active = loader.source == src;
         ctx.fill_rect(
             tab_x,
             my + 16.0,
             tw,
-            40.0,
+            42.0,
             12.0,
             if active { theme.fg } else { theme.fg2 },
         );
         ctx.draw_text(
             tab_x + tw * 0.5,
-            my + 36.0,
+            my + 37.0,
             name,
-            20.0,
+            22.0,
             FontWeight::SemiBold,
             TextAlign::Center,
             if active { theme.bg } else { theme.fg },
@@ -781,19 +838,16 @@ fn draw_quick_loader_overlay(
     ctx.draw_line(mx + 20.0, my + 68.0, mx + mw - 20.0, my + 68.0, 1.2, theme.fg2);
 
     let list_y = my + 80.0;
-    let list_h = mh - 134.0;
-    let row_h = 56.0;
+    let list_h = mh - 96.0;
+    let row_h = 58.0;
     let vis_rows = ((list_h / row_h).floor() as usize).max(1);
 
     if loader.tracks.is_empty() {
         ctx.draw_text(
             mx + mw * 0.5,
             list_y + list_h * 0.5,
-            ctx.tr(
-                "No tracks in this source — press ←/→ to switch tab",
-                "У цьому джерелі порожньо — ←/→ змінити вкладку",
-            ),
-            23.0,
+            ctx.tr("No tracks in this source", "У цьому джерелі немає треків"),
+            26.0,
             FontWeight::Medium,
             TextAlign::Center,
             theme.fg1,
@@ -824,13 +878,13 @@ fn draw_quick_loader_overlay(
             let sub_col = if is_sel { theme.bg } else { theme.fg1 };
 
             let dur_lbl = format_duration_mmss(trk.duration_ms);
-            let dur_w = ctx.measure_text(&dur_lbl, 20.0, FontWeight::Medium);
+            let dur_w = ctx.measure_text(&dur_lbl, 22.0, FontWeight::Medium);
             if !dur_lbl.is_empty() {
                 ctx.draw_text(
                     mx + 20.0 + row_w - 16.0,
                     rcy,
                     &dur_lbl,
-                    20.0,
+                    22.0,
                     FontWeight::Medium,
                     TextAlign::Right,
                     sub_col,
@@ -847,7 +901,7 @@ fn draw_quick_loader_overlay(
             let clipped = truncate_to_width(
                 ctx,
                 &disp,
-                22.0,
+                24.0,
                 FontWeight::SemiBold,
                 row_w - dur_w - 44.0,
             );
@@ -855,7 +909,7 @@ fn draw_quick_loader_overlay(
                 mx + 36.0,
                 rcy,
                 &clipped,
-                22.0,
+                24.0,
                 FontWeight::SemiBold,
                 TextAlign::Left,
                 fg_col,
@@ -874,31 +928,10 @@ fn draw_quick_loader_overlay(
             );
         }
     }
-
-    ctx.draw_line(
-        mx + 20.0,
-        my + mh - 48.0,
-        mx + mw - 20.0,
-        my + mh - 48.0,
-        1.0,
-        theme.fg2,
-    );
-    ctx.draw_text(
-        mx + mw * 0.5,
-        my + mh - 24.0,
-        ctx.tr(
-            "A: Load Paused  •  SEL: Target Deck  •  ←/→: Source  •  B: Cancel",
-            "A: Завантажити  •  SEL: Дека  •  ←/→: Джерело  •  B: Скасувати",
-        ),
-        19.0,
-        FontWeight::Medium,
-        TextAlign::Center,
-        theme.fg1,
-    );
 }
 
 fn open_dj_system_menu(
-    ctx: &HostContext,
+    ctx: &mut HostContext,
     state: &mut DjMixerState,
     tel: &PluginDjTelemetry,
 ) -> bool {
@@ -917,6 +950,7 @@ fn open_dj_system_menu(
             MixerLayoutMode::SingleDeckCdj => ctx.tr("Single-Deck CDJ", "1 Дека CDJ"),
         };
 
+        let title = ctx.tr("DJ Menu", "Меню DJ");
         let items = [
             MenuItem::submenu(ctx.tr("Load Track to Deck A", "Завантажити трек у Деку A")),
             MenuItem::submenu(ctx.tr("Load Track to Deck B", "Завантажити трек у Деку B")),
@@ -924,62 +958,71 @@ fn open_dj_system_menu(
             MenuItem::option(ctx.tr("Bass Swap", "Обмін басу"), bass_lbl),
             MenuItem::action(ctx.tr("Reset Filter", "Скинути фільтр")),
             MenuItem::option(ctx.tr("Layout", "Макет"), layout_lbl),
+            MenuItem::submenu(ctx.tr("Help", "Довідка")),
             MenuItem::action(ctx.tr("Quit DJ Mixer", "Вийти з DJ Мікшера")),
         ];
 
-        match ctx.show_menu(ctx.tr("DJ Menu", "Меню DJ"), &items, state.menu_sel) {
-            MenuOutcome::Cancelled => return false,
-            MenuOutcome::ForceExit => return true,
-            MenuOutcome::Selected(sel) => {
-                state.menu_sel = sel;
-                match sel {
-                    0 => {
-                        state.loader.target_deck = DjDeckId::DeckA;
-                        state.loader.open = true;
-                        state.loader.reload_tracks(ctx);
-                        return false;
-                    }
-                    1 => {
-                        state.loader.target_deck = DjDeckId::DeckB;
-                        state.loader.open = true;
-                        state.loader.reload_tracks(ctx);
-                        return false;
-                    }
-                    2 => {
-                        state.tempo_mode = match state.tempo_mode {
-                            DjTempoMode::MasterTempo => DjTempoMode::Vinyl,
-                            DjTempoMode::Vinyl => DjTempoMode::MasterTempo,
-                        };
-                        for d in [DjDeckId::DeckA, DjDeckId::DeckB] {
-                            ctx.dj_deck_set_tempo(
-                                d,
-                                state.deck_ratios[d.index()],
-                                state.tempo_mode,
-                                0.0,
-                            );
-                        }
-                    }
-                    3 => {
-                        state.bass_swap = !state.bass_swap;
-                        ctx.dj_set_crossfader(state.crossfader, state.bass_swap);
-                    }
-                    4 => {
-                        let fidx = state.focused_deck.index();
-                        state.deck_filters[fidx] = 0.0;
-                        ctx.dj_deck_set_filter(state.focused_deck, 0.0);
-                        let _ = tel;
-                        return false;
-                    }
-                    5 => {
-                        state.layout_mode = match state.layout_mode {
-                            MixerLayoutMode::DualDeck => MixerLayoutMode::SingleDeckCdj,
-                            MixerLayoutMode::SingleDeckCdj => MixerLayoutMode::DualDeck,
-                        };
-                    }
-                    6 => return true,
-                    _ => {}
+        let Some(outcome) = show_context_menu_step(
+            ctx,
+            title,
+            &items,
+            &mut state.menu_sel,
+            6,
+            &DJ_MIXER_HELP,
+        ) else {
+            continue;
+        };
+        match outcome {
+            MenuDirOutcome::Cancelled => return false,
+            MenuDirOutcome::ForceExit => return true,
+            MenuDirOutcome::Activated { index, dir } => match index {
+                0 if dir >= 0 => {
+                    state.loader.target_deck = DjDeckId::DeckA;
+                    state.loader.open = true;
+                    state.loader.reload_tracks(ctx);
+                    return false;
                 }
-            }
+                1 if dir >= 0 => {
+                    state.loader.target_deck = DjDeckId::DeckB;
+                    state.loader.open = true;
+                    state.loader.reload_tracks(ctx);
+                    return false;
+                }
+                0 | 1 => {}
+                2 => {
+                    state.tempo_mode = match state.tempo_mode {
+                        DjTempoMode::MasterTempo => DjTempoMode::Vinyl,
+                        DjTempoMode::Vinyl => DjTempoMode::MasterTempo,
+                    };
+                    for d in [DjDeckId::DeckA, DjDeckId::DeckB] {
+                        ctx.dj_deck_set_tempo(
+                            d,
+                            state.deck_ratios[d.index()],
+                            state.tempo_mode,
+                            0.0,
+                        );
+                    }
+                }
+                3 => {
+                    state.bass_swap = !state.bass_swap;
+                    ctx.dj_set_crossfader(state.crossfader, state.bass_swap);
+                }
+                4 if dir >= 0 => {
+                    let fidx = state.focused_deck.index();
+                    state.deck_filters[fidx] = 0.0;
+                    ctx.dj_deck_set_filter(state.focused_deck, 0.0);
+                    let _ = tel;
+                    return false;
+                }
+                4 => {}
+                5 => {
+                    state.layout_mode = match state.layout_mode {
+                        MixerLayoutMode::DualDeck => MixerLayoutMode::SingleDeckCdj,
+                        MixerLayoutMode::SingleDeckCdj => MixerLayoutMode::DualDeck,
+                    };
+                }
+                _ => return true,
+            },
         }
     }
 }
@@ -1310,28 +1353,6 @@ fn run_dj_mixer(ctx: &mut HostContext, _open_path: Option<&Path>) -> i32 {
             state.bass_swap,
         );
         draw_crossfader_card(ctx, &spec, theme, sw, state.crossfader);
-
-        // Bottom Controls Hint Strip
-        ctx.draw_line(
-            spec.margin_x,
-            spec.hint_div_y,
-            sw - spec.margin_x,
-            spec.hint_div_y,
-            1.0,
-            theme.fg2,
-        );
-        ctx.draw_text(
-            sw * 0.5,
-            spec.hint_text_cy,
-            ctx.tr(
-                "SEL: Deck  •  ←/→: Crossfade  •  A: Play  •  B: Cue  •  X: Loop  •  Y: Sync",
-                "SEL: Дека  •  ←/→: Кроссфейд  •  A: Грати  •  B: Cue  •  X: Луп  •  Y: Синхр",
-            ),
-            spec.font_hint,
-            FontWeight::SemiBold,
-            TextAlign::Center,
-            theme.fg,
-        );
 
         if state.loader.open {
             draw_quick_loader_overlay(ctx, theme, sw, sh, &state.loader);

@@ -12,8 +12,12 @@ use std::path::Path;
 use rhythm::{
     AudioFrameInput, BarPhaseConfig, BarPhaseTracker, BarTick, SyncSource, WeaponGear,
 };
+use uipod_plugin_sdk::ui::{
+    draw_popup_card_frame, show_context_menu_step, HelpControl, MenuDirOutcome, NativeConfirmPopup,
+    PluginHelpContent, PopupAction,
+};
 use uipod_plugin_sdk::{
-    btn, uipod_declare_plugin, FontWeight, HostContext, MenuItem, MenuOutcome, PluginCategory,
+    btn, uipod_declare_plugin, FontWeight, HostContext, MenuItem, PluginCategory,
     PluginKind, PluginTheme, TextAlign, CONTENT_TOP_Y,
 };
 
@@ -21,10 +25,62 @@ const PLUGIN_ID: &str = "pulsar_vanguard";
 const SAVE_FILE: &str = "vanguard_save.bin";
 const SAVE_MAGIC: &[u8; 4] = b"PVG1";
 
+const PULSAR_HELP: PluginHelpContent = PluginHelpContent {
+    title_en: "Pulsar Vanguard — Help",
+    title_uk: "Pulsar Vanguard — Довідка",
+    controls: &[
+        HelpControl {
+            key_en: "Left / Right",
+            key_uk: "Вліво / Вправо",
+            action_en: "Pilot starfighter",
+            action_uk: "Керування зорельотом",
+        },
+        HelpControl {
+            key_en: "Hold A",
+            key_uk: "Утрим. A",
+            action_en: "1/8 Focus Vulcan stream",
+            action_uk: "1/8 Вулкан-фокус",
+        },
+        HelpControl {
+            key_en: "Y",
+            key_uk: "Y",
+            action_en: "Switch primary Auto-Weapon",
+            action_uk: "Змінити основну авто-зброю",
+        },
+        HelpControl {
+            key_en: "B / X",
+            key_uk: "B / X",
+            action_en: "Phase Roll dash dodge",
+            action_uk: "Фазовий ривок ухилення",
+        },
+        HelpControl {
+            key_en: "L2 / R2",
+            key_uk: "L2 / R2",
+            action_en: "Previous / Next track",
+            action_uk: "Попередній / Наступний трек",
+        },
+        HelpControl {
+            key_en: "Start / Menu",
+            key_uk: "Start / Menu",
+            action_en: "System menu & sync",
+            action_uk: "Системне меню та синхр.",
+        },
+    ],
+    rules_en: &[
+        "Weapons fire automatically in lockstep with the active track's musical bar.",
+        "Clear alien formations and Dreadnought bosses; dodge enemy fire with Phase Roll.",
+    ],
+    rules_uk: &[
+        "Зброя стріляє автоматично синхронно з музичним тактом треку.",
+        "Знищуйте хвилі флоту й босів Дредноутів, ухиляючись фазовим ривком.",
+    ],
+};
+
 // ============================================================================
 // Declarative LayoutSpec (1:1 geometry & typography tokens; no magic numbers)
 // ============================================================================
 
+#[allow(dead_code)]
 struct LayoutSpec {
     outer_pad_x: f32,
     outer_top_offset: f32,
@@ -56,7 +112,7 @@ struct LayoutSpec {
     pip_gap: f32,
     gauge_h: f32,
 
-    // Typography sizes (`Geologica`)
+    // Typography sizes (`Geologica` — main-app font scale)
     font_banner: f32,
     font_value_lg: f32,
     font_value_md: f32,
@@ -70,7 +126,7 @@ const SPEC: LayoutSpec = LayoutSpec {
     outer_top_offset: 12.0,
     outer_bottom_pad: 20.0,
     panel_gap: 20.0,
-    sidebar_w: 256.0,
+    sidebar_w: 272.0,
     frame_radius: 14.0,
     card_radius: 10.0,
     border_stroke: 3.0,
@@ -79,7 +135,7 @@ const SPEC: LayoutSpec = LayoutSpec {
     swarm_cols: 8,
     swarm_rows: 4,
     swarm_top_offset: 74.0,
-    swarm_col_pitch: 66.0,
+    swarm_col_pitch: 64.0,
     swarm_row_pitch: 50.0,
     swarm_pulse_amp: 14.0,
     ship_bottom_margin: 50.0,
@@ -94,11 +150,11 @@ const SPEC: LayoutSpec = LayoutSpec {
     pip_gap: 8.0,
     gauge_h: 12.0,
 
-    font_banner: 28.0,
-    font_value_lg: 26.0,
-    font_value_md: 20.0,
-    font_label: 15.0,
-    font_caption: 14.0,
+    font_banner: 34.0,
+    font_value_lg: 32.0,
+    font_value_md: 24.0,
+    font_label: 22.0,
+    font_caption: 20.0,
 };
 
 #[derive(Clone, Copy)]
@@ -1444,8 +1500,9 @@ fn draw_alien_sprite(
 }
 
 fn draw_game_frame(
-    ctx: &HostContext<'_>,
+    ctx: &mut HostContext<'_>,
     game: &VanguardGame,
+    over_popup: &NativeConfirmPopup,
     track_label: &str,
     music_playing: bool,
 ) {
@@ -1618,50 +1675,30 @@ fn draw_game_frame(
 
     // Stage Banner / Callout Overlay inside Arena
     let arena_cx = lay.arena_x + lay.arena_w * 0.5;
-    if game.game_over {
-        let box_w = 360.0;
-        let box_h = 104.0;
-        let bx = arena_cx - box_w * 0.5;
-        let by = lay.arena_y + lay.arena_h * 0.42;
-        ctx.fill_rect(bx, by, box_w, box_h, SPEC.card_radius, t.bg);
-        ctx.stroke_rect(bx, by, box_w, box_h, SPEC.card_radius, SPEC.border_stroke, t.fg);
-        ctx.draw_text(
-            arena_cx,
-            by + 42.0,
-            ctx.tr("GAME OVER", "ГРУ ЗАВЕРШЕНО"),
-            SPEC.font_banner,
-            FontWeight::Bold,
-            TextAlign::Center,
-            t.fg,
-        );
-        ctx.draw_text(
-            arena_cx,
-            by + 78.0,
-            ctx.tr("Press A to Launch Again", "Натисни A для нового вильоту"),
-            SPEC.font_label,
-            FontWeight::SemiBold,
-            TextAlign::Center,
-            t.fg2,
-        );
-    } else if game.stage_banner_sec > 0.0 {
+    if !game.game_over && game.stage_banner_sec > 0.0 {
         let banner = if game.stage % 4 == 0 {
             format!("{} {}", ctx.tr("DREADNOUGHT SECTOR", "СЕКТОР ДРЕДНОУТА"), game.stage)
         } else {
             format!("{} {}", ctx.tr("SECTOR", "СЕКТОР"), game.stage)
         };
+        let tw = ctx.measure_text(&banner, SPEC.font_banner, FontWeight::Bold);
+        let bw = (tw + 56.0).clamp(260.0, lay.arena_w - 40.0);
+        let bx = (arena_cx - bw * 0.5).round();
+        let by = (lay.arena_y + lay.arena_h * 0.44 - 34.0).round();
+        draw_popup_card_frame(ctx, t, bx, by, bw, 68.0);
         ctx.draw_text(
             arena_cx,
-            lay.arena_y + lay.arena_h * 0.48,
+            by + 34.0,
             &banner,
             SPEC.font_banner,
             FontWeight::Bold,
             TextAlign::Center,
             t.fg,
         );
-    } else if game.callout_sec > 0.0 && !game.callout_text.is_empty() {
+    } else if !game.game_over && game.callout_sec > 0.0 && !game.callout_text.is_empty() {
         ctx.draw_text(
             arena_cx,
-            lay.ship_y - 46.0,
+            lay.ship_y - 48.0,
             &game.callout_text,
             SPEC.font_value_md,
             FontWeight::Bold,
@@ -1692,7 +1729,7 @@ fn draw_game_frame(
     let sx = lay.sidebar_x + SPEC.sidebar_pad;
     let sw = lay.sidebar_w - SPEC.sidebar_pad * 2.0;
     let right_x = sx + sw;
-    let mut cy = lay.sidebar_y + SPEC.sidebar_pad + 18.0;
+    let mut cy = lay.sidebar_y + SPEC.sidebar_pad + 20.0;
 
     // Score & Hi-Score
     ctx.draw_text(
@@ -1714,7 +1751,7 @@ fn draw_game_frame(
         TextAlign::Right,
         t.fg,
     );
-    cy += 30.0;
+    cy += 34.0;
     let score_str = format!("{:07}", game.score);
     ctx.draw_text(
         sx,
@@ -1726,7 +1763,7 @@ fn draw_game_frame(
         t.fg,
     );
 
-    cy += 26.0;
+    cy += 30.0;
     let hi_str = format!("{}: {:07}", ctx.tr("HI", "РЕК"), game.prefs.hi_score);
     ctx.draw_text(
         sx,
@@ -1739,15 +1776,15 @@ fn draw_game_frame(
     );
 
     // Divider
-    cy += SPEC.section_gap;
+    cy += 18.0;
     ctx.draw_line(sx, cy, right_x, cy, SPEC.inner_stroke, t.fg1);
 
     // 4-Beat Musical Bar Metronome Pips (`1 · 2 · 3 · 4`)
-    cy += SPEC.section_gap + 14.0;
+    cy += 28.0;
     ctx.draw_text(
         sx,
         cy,
-        ctx.tr("BAR PHASE", "ФАЗА ТАКТУ"),
+        ctx.tr("BAR", "ТАКТ"),
         SPEC.font_caption,
         FontWeight::SemiBold,
         TextAlign::Left,
@@ -1764,7 +1801,7 @@ fn draw_game_frame(
         t.fg,
     );
 
-    cy += 10.0;
+    cy += 14.0;
     let pip_w = (sw - SPEC.pip_gap * 3.0) * 0.25;
     for b in 0..4u8 {
         let px = sx + (b as f32) * (pip_w + SPEC.pip_gap);
@@ -1790,32 +1827,32 @@ fn draw_game_frame(
         ctx.fill_rect(sx + 2.0, cy + 2.0, fill_w, SPEC.gauge_h - 4.0, 3.0, t.fg);
     }
 
-    // Active Auto-Weapon Gear Card
-    cy += SPEC.gauge_h + SPEC.section_gap + 14.0;
+    // Active Auto-Weapon Gear Card (zero control hints)
+    cy += SPEC.gauge_h + 24.0;
     ctx.draw_text(
         sx,
         cy,
-        ctx.tr("AUTO-WEAPON (Y / HOLD A)", "АВТО-ЗБРОЯ (Y / A)"),
+        ctx.tr("WEAPON", "ЗБРОЯ"),
         SPEC.font_caption,
         FontWeight::SemiBold,
         TextAlign::Left,
         t.fg2,
     );
-    cy += 8.0;
+    cy += 12.0;
     let gear_label = if game.focus_held {
-        ctx.tr("1/8 FOCUS VULCAN", "1/8 ВУЛКАН-ФОКУС")
+        ctx.tr("1/8 FOCUS", "1/8 ФОКУС")
     } else {
         match game.prefs.primary_gear {
-            WeaponGear::BeatPulse => ctx.tr("1/4 BEAT PULSE", "1/4 ІМПУЛЬС ДОЛІ"),
-            WeaponGear::BarCannon => ctx.tr("1/1 WAVE CANNON", "1/1 ХВИЛЬОВА ГАРМАТА"),
-            WeaponGear::FocusEight => ctx.tr("1/8 FOCUS VULCAN", "1/8 ВУЛКАН-ФОКУС"),
+            WeaponGear::BeatPulse => ctx.tr("1/4 PULSE", "1/4 ІМПУЛЬС"),
+            WeaponGear::BarCannon => ctx.tr("1/1 CANNON", "1/1 ГАРМАТА"),
+            WeaponGear::FocusEight => ctx.tr("1/8 FOCUS", "1/8 ФОКУС"),
         }
     };
-    ctx.fill_rect(sx, cy, sw, 36.0, SPEC.card_radius, if game.focus_held { t.fg } else { t.bg });
-    ctx.stroke_rect(sx, cy, sw, 36.0, SPEC.card_radius, SPEC.inner_stroke, t.fg);
+    ctx.fill_rect(sx, cy, sw, 42.0, SPEC.card_radius, if game.focus_held { t.fg } else { t.bg });
+    ctx.stroke_rect(sx, cy, sw, 42.0, SPEC.card_radius, SPEC.inner_stroke, t.fg);
     ctx.draw_text(
         sx + sw * 0.5,
-        cy + 24.0,
+        cy + 21.0,
         gear_label,
         SPEC.font_label,
         FontWeight::Bold,
@@ -1824,7 +1861,7 @@ fn draw_game_frame(
     );
 
     // Sector & Remaining Ships / Lives
-    cy += 36.0 + SPEC.section_gap + 16.0;
+    cy += 42.0 + 28.0;
     let sec_lbl = format!("{}: {}", ctx.tr("SECTOR", "СЕКТОР"), game.stage);
     ctx.draw_text(
         sx,
@@ -1836,28 +1873,19 @@ fn draw_game_frame(
         t.fg,
     );
 
-    cy += 24.0;
+    cy += 28.0;
     for i in 0..game.lives {
-        let lx = sx + 12.0 + (i as f32) * 30.0;
-        draw_starfighter(ctx, lx, cy, 0.58, t.fg, t.fg2, t.bg);
+        let lx = sx + 14.0 + (i as f32) * 32.0;
+        draw_starfighter(ctx, lx, cy, 0.62, t.fg, t.fg2, t.bg);
     }
 
-    // Controls hint + Live Track Footer at bottom of Sidebar
-    let footer_y = lay.sidebar_y + lay.sidebar_h - SPEC.sidebar_pad;
+    // Live Track Footer at bottom of Sidebar (zero control hints)
+    let footer_y = lay.sidebar_y + lay.sidebar_h - SPEC.sidebar_pad - 6.0;
     let track_status = if music_playing {
         track_label
     } else {
-        ctx.tr("120 BPM Internal Clock", "120 BPM Внутр. генератор")
+        ctx.tr("120 BPM Clock", "120 BPM Ритм")
     };
-    ctx.draw_text(
-        sx,
-        footer_y - 22.0,
-        ctx.tr("B/X: Phase Roll · L2/R2: Track", "B/X: Ривок · L2/R2: Трек"),
-        SPEC.font_caption,
-        FontWeight::Regular,
-        TextAlign::Left,
-        t.fg2,
-    );
     ctx.draw_text(
         sx,
         footer_y,
@@ -1867,6 +1895,10 @@ fn draw_game_frame(
         TextAlign::Left,
         t.fg,
     );
+
+    if over_popup.open {
+        over_popup.draw_w(ctx, t, win_w, win_h);
+    }
 
     ctx.present();
 }
@@ -1894,8 +1926,9 @@ fn truncate_track_badge(ctx: &HostContext<'_>, raw: &str, max_px: f32) -> String
 // ============================================================================
 
 fn run_system_menu(
-    ctx: &HostContext<'_>,
+    ctx: &mut HostContext<'_>,
     game: &mut VanguardGame,
+    over_popup: &mut NativeConfirmPopup,
     tracker: &mut BarPhaseTracker,
     layout: ComputedLayout,
 ) -> bool {
@@ -1926,57 +1959,70 @@ fn run_system_menu(
             MenuItem::option(ctx.tr("Auto-Weapon", "Авто-зброя"), gear_val),
             MenuItem::option(ctx.tr("Difficulty", "Складність"), diff_val),
             MenuItem::option(ctx.tr("Audio Sync", "Синхронізація"), &sync_str),
+            MenuItem::submenu(ctx.tr("Help", "Довідка")),
             MenuItem::action(ctx.tr("Exit", "Вихід")),
         ];
 
-        match ctx.show_menu("Pulsar Vanguard", &items, sel) {
-            MenuOutcome::Cancelled => return false,
-            MenuOutcome::ForceExit => return true,
-            MenuOutcome::Selected(idx) => {
-                sel = idx;
-                match idx {
-                    0 => return false,
-                    1 => {
-                        if ctx.audio_status() == 0 {
-                            // Start first available library track if nothing was loaded
-                            if ctx.library_track_count() > 0 {
-                                let pick = (ctx.ticks_ms() as usize) % ctx.library_track_count();
-                                if let Some(lt) = ctx.library_track_at(pick) {
-                                    let _ = ctx.audio_play_track(&lt.path, 0);
-                                }
+        let Some(outcome) = show_context_menu_step(
+            ctx,
+            "Pulsar Vanguard",
+            &items,
+            &mut sel,
+            6,
+            &PULSAR_HELP,
+        ) else {
+            continue;
+        };
+        match outcome {
+            MenuDirOutcome::Cancelled => return false,
+            MenuDirOutcome::ForceExit => return true,
+            MenuDirOutcome::Activated { index, dir } => match index {
+                0 => return false,
+                1 if dir >= 0 => {
+                    if ctx.audio_status() == 0 {
+                        if ctx.library_track_count() > 0 {
+                            let pick = (ctx.ticks_ms() as usize) % ctx.library_track_count();
+                            if let Some(lt) = ctx.library_track_at(pick) {
+                                let _ = ctx.audio_play_track(&lt.path, 0);
                             }
-                        } else {
-                            ctx.audio_toggle_play_pause();
                         }
+                    } else {
+                        ctx.audio_toggle_play_pause();
                     }
-                    2 => {
-                        game.restart(layout);
-                        return false;
-                    }
-                    3 => {
-                        game.prefs.primary_gear = match game.prefs.primary_gear {
-                            WeaponGear::BeatPulse => WeaponGear::BarCannon,
-                            _ => WeaponGear::BeatPulse,
-                        };
-                        game.prefs.save(ctx);
-                    }
-                    4 => {
-                        game.prefs.difficulty = match game.prefs.difficulty {
-                            Difficulty::Cadet => Difficulty::Veteran,
-                            Difficulty::Veteran => Difficulty::Ace,
-                            Difficulty::Ace => Difficulty::Cadet,
-                        };
-                        game.prefs.save(ctx);
-                    }
-                    5 => {
-                        game.prefs.latency_idx =
-                            (game.prefs.latency_idx + 1) % SYNC_OFFSETS_MS.len();
-                        tracker.set_audio_latency(game.prefs.latency_sec());
-                        game.prefs.save(ctx);
-                    }
-                    _ => return true,
                 }
-            }
+                2 if dir >= 0 => {
+                    over_popup.close();
+                    game.restart(layout);
+                    return false;
+                }
+                1 | 2 => {}
+                3 => {
+                    game.prefs.primary_gear = match game.prefs.primary_gear {
+                        WeaponGear::BeatPulse => WeaponGear::BarCannon,
+                        _ => WeaponGear::BeatPulse,
+                    };
+                    game.prefs.save(ctx);
+                }
+                4 => {
+                    game.prefs.difficulty = match (game.prefs.difficulty, dir < 0) {
+                        (Difficulty::Cadet, false) | (Difficulty::Ace, true) => Difficulty::Veteran,
+                        (Difficulty::Veteran, false) | (Difficulty::Cadet, true) => Difficulty::Ace,
+                        (Difficulty::Ace, false) | (Difficulty::Veteran, true) => Difficulty::Cadet,
+                    };
+                    game.prefs.save(ctx);
+                }
+                5 => {
+                    let n = SYNC_OFFSETS_MS.len();
+                    game.prefs.latency_idx = if dir < 0 {
+                        (game.prefs.latency_idx + n - 1) % n
+                    } else {
+                        (game.prefs.latency_idx + 1) % n
+                    };
+                    tracker.set_audio_latency(game.prefs.latency_sec());
+                    game.prefs.save(ctx);
+                }
+                _ => return true,
+            },
         }
     }
 }
@@ -1995,6 +2041,7 @@ fn run_pulsar_vanguard(ctx: &mut HostContext<'_>, _file_path: Option<&Path>) -> 
     let mut tracker = BarPhaseTracker::new(cfg);
 
     let mut game = VanguardGame::new(prefs, (ctx.ticks_ms() as u32) ^ 0xA5C3_19E7, init_layout);
+    let mut over_popup = NativeConfirmPopup::default();
 
     let mut last_frame_ms = ctx.ticks_ms();
     let mut last_track_poll_ms = 0u64;
@@ -2016,7 +2063,7 @@ fn run_pulsar_vanguard(ctx: &mut HostContext<'_>, _file_path: Option<&Path>) -> 
             return 0;
         }
         if inp.menu_requested {
-            if run_system_menu(ctx, &mut game, &mut tracker, layout) {
+            if run_system_menu(ctx, &mut game, &mut over_popup, &mut tracker, layout) {
                 game.prefs.save(ctx);
                 return 0;
             }
@@ -2031,18 +2078,25 @@ fn run_pulsar_vanguard(ctx: &mut HostContext<'_>, _file_path: Option<&Path>) -> 
             ctx.audio_next();
         }
 
-        // Toggle primary gear (1/4 Beat Pulse <-> 1/1 Wave Cannon) with Y
-        if inp.pressed(btn::Y) {
+        if over_popup.open {
+            match over_popup.handle_input(inp.pressed) {
+                PopupAction::Selected(0) => {
+                    over_popup.close();
+                    game.restart(layout);
+                }
+                PopupAction::Selected(_) => {
+                    game.prefs.save(ctx);
+                    return 0;
+                }
+                PopupAction::None | PopupAction::Moved | PopupAction::Cancelled => {}
+            }
+        } else if inp.pressed(btn::Y) {
+            // Toggle primary gear (1/4 Beat Pulse <-> 1/1 Wave Cannon) with Y
             game.prefs.primary_gear = match game.prefs.primary_gear {
                 WeaponGear::BeatPulse => WeaponGear::BarCannon,
                 _ => WeaponGear::BeatPulse,
             };
             game.prefs.save(ctx);
-        }
-
-        // Restart immediately with A on Game Over
-        if game.game_over && inp.pressed(btn::A) {
-            game.restart(layout);
         }
 
         // Poll current background track metadata ~4x per second
@@ -2107,15 +2161,17 @@ fn run_pulsar_vanguard(ctx: &mut HostContext<'_>, _file_path: Option<&Path>) -> 
         };
 
         let mut move_axis = 0.0_f32;
-        if inp.held(btn::LEFT | btn::L) {
-            move_axis -= 1.0;
-        }
-        if inp.held(btn::RIGHT | btn::R) {
-            move_axis += 1.0;
+        if !over_popup.open {
+            if inp.held(btn::LEFT | btn::L) {
+                move_axis -= 1.0;
+            }
+            if inp.held(btn::RIGHT | btn::R) {
+                move_axis += 1.0;
+            }
         }
 
-        let focus_held = !game.game_over && inp.held(btn::A);
-        let dodge_pressed = inp.pressed(btn::B | btn::X);
+        let focus_held = !game.game_over && !over_popup.open && inp.held(btn::A);
+        let dodge_pressed = !over_popup.open && inp.pressed(btn::B | btn::X);
 
         game.step_frame(
             &mut tracker,
@@ -2134,7 +2190,24 @@ fn run_pulsar_vanguard(ctx: &mut HostContext<'_>, _file_path: Option<&Path>) -> 
             ctx.is_ukrainian(),
         );
 
-        draw_game_frame(ctx, &game, &track_badge, music_playing);
+        if game.game_over && !over_popup.open {
+            let stats = format!(
+                "{}: {}  •  {}: {}  •  {} {}",
+                ctx.tr("Score", "Рахунок"),
+                game.score,
+                ctx.tr("Best", "Рекорд"),
+                game.prefs.hi_score.max(game.score),
+                ctx.tr("Sector", "Сектор"),
+                game.stage
+            );
+            over_popup.open_result(
+                ctx.tr("Game Over", "Гру завершено"),
+                &stats,
+                &[ctx.tr("New Mission", "Новий виліт"), ctx.tr("Exit", "Вихід")],
+            );
+        }
+
+        draw_game_frame(ctx, &game, &over_popup, &track_badge, music_playing);
 
         let spent_ms = ctx.ticks_ms().saturating_sub(now_ms);
         if spent_ms < 16 {

@@ -11,7 +11,11 @@ pub mod solver;
 use std::path::Path;
 
 use uipod_plugin_sdk::puzzle_kit::{
-    HudAudioState, KeyRepeat, NativeMenuDesc, NativeMenuRow, PluginCanvas,
+    fmt_clock_sec, HudAudioState, KeyRepeat, NativeMenuDesc, NativeMenuRow, PluginCanvas,
+};
+use uipod_plugin_sdk::ui::{
+    begin_screen, label_exit, label_help, run_help_modal, HelpControl, NativeConfirmPopup,
+    PluginHelpContent, PluginHelpModal, PopupAction,
 };
 use uipod_plugin_sdk::{btn, HostContext, MenuDirOutcome, MenuItem, PluginTheme};
 
@@ -26,6 +30,27 @@ pub const PLUGIN_ID: &str = "nonogram";
 pub const SAVE_KEY: &str = "nonogram_state.bin";
 const SAVE_MAGIC: &[u8; 4] = b"UNG1";
 const MAX_UNDO: usize = 128;
+
+pub const NONOGRAM_HELP: PluginHelpContent = PluginHelpContent {
+    title_en: "Nonograms",
+    title_uk: "Нонограми",
+    controls: &[
+        HelpControl::new("D-Pad", "Хрестовина", "Move cell cursor", "Перемістити курсор"),
+        HelpControl::new("A + D-Pad", "A + Хрестовина", "Drag-paint or erase filled cells", "Зафарбувати / Стерти серію"),
+        HelpControl::new("X + D-Pad", "X + Хрестовина", "Drag-mark empty cells with X", "Позначити порожні клітинки X"),
+        HelpControl::same_key("R1", "Tentative pencil shade", "Чернеткова позначка"),
+        HelpControl::new("Y / L1", "Y / L1", "Undo last stroke", "Скасувати останній штрих"),
+        HelpControl::same_key("SELECT", "Highlight next solvable line", "Підказати наступну лінію"),
+    ],
+    rules_en: &[
+        "Numbers show lengths of consecutive filled blocks in each row and column.",
+        "Leave at least one empty cell between separate blocks in the same line.",
+    ],
+    rules_uk: &[
+        "Числа вказують довжину суцільних зафарбованих груп у рядку чи стовпці.",
+        "Між окремими групами клітинок має бути щонайменше одна порожня.",
+    ],
+};
 
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -62,6 +87,7 @@ pub enum MenuAction {
     Hint,
     ClearTentative,
     Undo,
+    Help,
     Exit,
 }
 
@@ -117,6 +143,9 @@ pub struct NonogramApp {
     pub menu_sel: usize,
     pub menu_size: GridSize,
     pub menu_source: PuzzleSource,
+    pub help_modal: PluginHelpModal,
+    pub result_popup: NativeConfirmPopup,
+    pub uk_locale: bool,
     undo_stack: Vec<UndoEntry>,
     drag: Option<DragState>,
     sec_accum_ms: u32,
@@ -147,11 +176,50 @@ impl NonogramApp {
             menu_sel: 0,
             menu_size: GridSize::Size10,
             menu_source: PuzzleSource::PixelArt,
+            help_modal: PluginHelpModal::new(),
+            result_popup: NativeConfirmPopup::new(),
+            uk_locale: false,
             undo_stack: Vec::with_capacity(MAX_UNDO),
             drag: None,
             sec_accum_ms: 0,
             seed_counter: s,
         }
+    }
+
+    pub fn set_uk(&mut self, uk: bool) {
+        if self.uk_locale != uk {
+            self.uk_locale = uk;
+            if self.result_popup.open {
+                let sel = self.result_popup.selected;
+                self.open_solved_popup();
+                self.result_popup.selected = sel;
+            }
+        }
+    }
+
+    fn open_solved_popup(&mut self) {
+        let uk = self.uk_locale;
+        let p_title = self.current_puzzle_title(uk);
+        let clock = fmt_clock_sec(self.elapsed_sec);
+        let stats = if uk {
+            format!("«{p_title}»  •  Час: {clock}")
+        } else {
+            format!("\"{p_title}\"  •  Time: {clock}")
+        };
+        let buttons = vec![
+            (if uk { "Нова гра" } else { "Next Puzzle" }).to_string(),
+            (if uk { "Меню" } else { "Menu" }).to_string(),
+            label_exit(uk).to_string(),
+        ];
+        self.result_popup.open_result(
+            if uk {
+                "Пазл розв'язано!"
+            } else {
+                "Puzzle Solved!"
+            },
+            stats,
+            buttons,
+        );
     }
 
     /// Creates a cold-boot instance showing the standard Title Menu (`Continue` hidden until started).
@@ -234,6 +302,7 @@ impl NonogramApp {
             }
             out.push(MenuAction::Undo);
         }
+        out.push(MenuAction::Help);
         out.push(MenuAction::Exit);
         out
     }
@@ -294,6 +363,8 @@ impl NonogramApp {
         self.solved = false;
         self.hint_line = None;
         self.menu_open = false;
+        self.help_modal.close();
+        self.result_popup.close();
         self.undo_stack.clear();
         self.drag = None;
     }
@@ -318,6 +389,7 @@ impl NonogramApp {
         self.cursor_row = (entry.cursor_row as usize).min(dim - 1);
         self.cursor_col = (entry.cursor_col as usize).min(dim - 1);
         self.solved = false;
+        self.result_popup.close();
         self.hint_line = None;
         true
     }
@@ -366,6 +438,7 @@ impl NonogramApp {
                     self.completed_pack_mask |= 1u32 << bit;
                 }
             }
+            self.open_solved_popup();
         }
     }
 
@@ -470,9 +543,46 @@ impl NonogramApp {
         menu_requested: bool,
         salt: u64,
     ) -> StepOutcome {
+        if self.help_modal.open {
+            self.drag = None;
+            if menu_requested {
+                self.help_modal.close();
+            } else {
+                self.help_modal
+                    .handle_input(pressed, &NONOGRAM_HELP, self.uk_locale);
+            }
+            return StepOutcome::Continue;
+        }
+
         if self.menu_open {
             self.drag = None;
             return self.step_menu(pressed, menu_requested, salt);
+        }
+
+        if self.result_popup.open {
+            self.drag = None;
+            if menu_requested || (pressed & (btn::START | btn::MENU)) != 0 {
+                self.result_popup.close();
+                self.open_menu();
+                return StepOutcome::Continue;
+            }
+            match self.result_popup.handle_input(pressed) {
+                PopupAction::Selected(0) => {
+                    self.start_new_puzzle(self.size, self.source, salt);
+                    return StepOutcome::StateMutated;
+                }
+                PopupAction::Selected(1) => {
+                    self.result_popup.close();
+                    self.open_menu();
+                    return StepOutcome::Continue;
+                }
+                PopupAction::Selected(_) => return StepOutcome::Exit,
+                PopupAction::Cancelled => {
+                    self.result_popup.close();
+                    return StepOutcome::Continue;
+                }
+                PopupAction::Moved | PopupAction::None => return StepOutcome::Continue,
+            }
         }
 
         if self.has_unfinished_puzzle() {
@@ -490,8 +600,8 @@ impl NonogramApp {
 
         if self.solved {
             if (pressed & btn::A) != 0 {
-                self.start_new_puzzle(self.size, self.source, salt);
-                return StepOutcome::StateMutated;
+                self.open_solved_popup();
+                return StepOutcome::Continue;
             }
             return StepOutcome::Continue;
         }
@@ -667,13 +777,18 @@ impl NonogramApp {
                     StepOutcome::Continue
                 }
             }
+            MenuAction::Help => {
+                self.menu_open = false;
+                self.help_modal.open();
+                StepOutcome::Continue
+            }
             MenuAction::Exit => StepOutcome::Exit,
         }
     }
 
     #[inline]
     pub fn is_menu_open(&self) -> bool {
-        self.menu_open
+        self.menu_open && !self.help_modal.open
     }
 
     pub fn set_menu_sel(&mut self, sel: usize) {
@@ -684,7 +799,7 @@ impl NonogramApp {
     }
 
     pub fn native_menu(&self, uk: bool) -> Option<NativeMenuDesc> {
-        if !self.menu_open {
+        if !self.menu_open || self.help_modal.open {
             return None;
         }
         let items = self.menu_items();
@@ -735,7 +850,8 @@ impl NonogramApp {
                 MenuAction::Undo => {
                     NativeMenuRow::action(if uk { "Скасувати" } else { "Undo" })
                 }
-                MenuAction::Exit => NativeMenuRow::action(if uk { "Вихід" } else { "Exit" }),
+                MenuAction::Help => NativeMenuRow::submenu(label_help(uk)),
+                MenuAction::Exit => NativeMenuRow::action(label_exit(uk)),
             });
         }
 
@@ -832,6 +948,9 @@ impl NonogramApp {
             menu_sel: if has_unfinished { 0 } else { 2 },
             menu_size: size,
             menu_source: source,
+            help_modal: PluginHelpModal::new(),
+            result_popup: NativeConfirmPopup::new(),
+            uk_locale: false,
             undo_stack: Vec::with_capacity(MAX_UNDO),
             drag: None,
             sec_accum_ms: 0,
@@ -859,6 +978,7 @@ pub fn run_nonogram(ctx: &mut HostContext<'_>, _file: Option<&Path>) -> i32 {
         .load_plugin_data(PLUGIN_ID, SAVE_KEY)
         .and_then(|b| NonogramApp::deserialize(&b))
         .unwrap_or_else(|| NonogramApp::new(boot_ms ^ 0x4E4F_4E4F_2026_1129));
+    app.set_uk(ctx.is_ukrainian());
 
     let mut cache = NonogramRenderCache::default();
     let mut audio = HudAudioState::default();
@@ -866,7 +986,9 @@ pub fn run_nonogram(ctx: &mut HostContext<'_>, _file: Option<&Path>) -> i32 {
     let mut prev_ms = boot_ms;
 
     loop {
+        app.set_uk(ctx.is_ukrainian());
         while let Some(menu) = app.native_menu(ctx.is_ukrainian()) {
+            let items_snapshot = app.menu_items();
             let sdk_items: Vec<MenuItem<'_>> = menu
                 .rows
                 .iter()
@@ -882,6 +1004,16 @@ pub fn run_nonogram(ctx: &mut HostContext<'_>, _file: Option<&Path>) -> i32 {
                 .collect();
             match ctx.show_menu_dir(&menu.title, &sdk_items, menu.sel) {
                 MenuDirOutcome::Activated { index, dir } => {
+                    if items_snapshot.get(index) == Some(&MenuAction::Help) && dir >= 0 {
+                        app.set_menu_sel(index);
+                        if run_help_modal(ctx, &NONOGRAM_HELP) {
+                            let _ = ctx.save_plugin_data(PLUGIN_ID, SAVE_KEY, &app.serialize());
+                            return 0;
+                        }
+                        prev_ms = ctx.ticks_ms();
+                        repeater.reset();
+                        continue;
+                    }
                     app.set_menu_sel(index);
                     let mask = if dir < 0 {
                         btn::LEFT
@@ -921,10 +1053,14 @@ pub fn run_nonogram(ctx: &mut HostContext<'_>, _file: Option<&Path>) -> i32 {
         prev_ms = now_ms;
 
         audio.sync_from_host(ctx, now_ms);
-        let t = ctx.theme();
         let uk = ctx.is_ukrainian();
-
-        ctx.begin_frame(t.bg, false, ctx.tr("Nonograms", "Нонограми"));
+        app.set_uk(uk);
+        let hdr_title = if app.help_modal.open {
+            NONOGRAM_HELP.header_title(uk)
+        } else {
+            ctx.tr("Nonograms", "Нонограми").to_string()
+        };
+        let t = begin_screen(ctx, &hdr_title);
         app.render(ctx, t, &audio, &mut cache, now_ms, uk);
         ctx.present();
 
@@ -1079,5 +1215,72 @@ mod tests {
         assert_eq!(restored.completed_pack_mask, 0b1011);
         assert_eq!(restored.cells, app.cells);
         assert_eq!(restored.solution, app.solution);
+    }
+
+    #[test]
+    fn centered_playfield_system_header_and_help_menu_contract() {
+        use crate::render::{NonogramRenderCache, LAYOUT};
+        for size in GridSize::ALL {
+            let (area_x, _area_y, total_w, _total_h) = LAYOUT.board_bounds(size);
+            let board_right = area_x + total_w;
+            assert!(
+                (area_x - (1024.0 - board_right)).abs() <= 4.0,
+                "Nonograms {size:?} playfield not centered: left={area_x}, right_margin={}",
+                1024.0 - board_right
+            );
+        }
+
+        let mut app = NonogramApp::new(2026);
+        app.step(16, btn::START, 0, true, 1);
+        let desc = app.native_menu(false).expect("pause menu open");
+        assert!(desc.rows.iter().any(|r| r.label == "Help"));
+
+        struct CheckCanvas {
+            header_title: Option<String>,
+            min_fsz: f32,
+        }
+        impl PluginCanvas for CheckCanvas {
+            fn fill_rect(&mut self, _: f32, _: f32, _: f32, _: f32, _: f32, _: u32) {}
+            fn stroke_rect(&mut self, _: f32, _: f32, _: f32, _: f32, _: f32, _: f32, _: u32) {}
+            fn fill_circle(&mut self, _: f32, _: f32, _: f32, _: u32) {}
+            fn draw_line(&mut self, _: f32, _: f32, _: f32, _: f32, _: f32, _: u32) {}
+            fn draw_text(
+                &mut self,
+                _: f32,
+                y: f32,
+                text: &str,
+                font_size: f32,
+                _: uipod_plugin_sdk::FontWeight,
+                _: uipod_plugin_sdk::TextAlign,
+                _: u32,
+            ) -> f32 {
+                if y < 100.0 && font_size == 48.0 {
+                    self.header_title = Some(text.to_string());
+                }
+                self.min_fsz = self.min_fsz.min(font_size);
+                (text.len() as f32) * font_size * 0.5
+            }
+            fn measure_text(&mut self, text: &str, font_size: f32, _: uipod_plugin_sdk::FontWeight) -> f32 {
+                (text.len() as f32) * font_size * 0.5
+            }
+            fn draw_rgba_image(&mut self, _: u64, _: u32, _: u32, _: &[u8], _: f32, _: f32, _: f32, _: f32, _: f32) {}
+        }
+
+        let live = NonogramApp::new(2026);
+        let mut canvas = CheckCanvas {
+            header_title: None,
+            min_fsz: 999.0,
+        };
+        let mut cache = NonogramRenderCache::default();
+        live.render(
+            &mut canvas,
+            PluginTheme { bg: 0xD8E2CE, fg: 0x162014, fg1: 0xA6B59B, fg2: 0x4E6147 },
+            &HudAudioState::default(),
+            &mut cache,
+            0,
+            false,
+        );
+        assert_eq!(canvas.header_title.as_deref(), Some("Nonograms"));
+        assert!(canvas.min_fsz >= 16.0, "unexpected micro-font {}", canvas.min_fsz);
     }
 }

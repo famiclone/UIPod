@@ -8,19 +8,41 @@
 use std::collections::VecDeque;
 use std::path::Path;
 
+use uipod_plugin_sdk::ui::{
+    begin_screen, draw_status_strip, draw_toast_popup, label_continue, label_exit, label_help,
+    label_new_game, show_context_menu_step, HelpControl, NativeConfirmPopup, PluginHelpContent,
+    PopupAction, ToastPosition, UI_SPEC,
+};
 use uipod_plugin_sdk::{
-    btn, uipod_declare_plugin, FontWeight, HostContext, MenuItem, MenuOutcome, PluginCategory,
-    PluginKind, TextAlign, CONTENT_TOP_Y, SCREEN_WIDTH,
+    btn, uipod_declare_plugin, HostContext, MenuDirOutcome, MenuItem, MenuOutcome, PluginCategory,
+    PluginKind,
 };
 
 const GRID_W: i32 = 20;
 const GRID_H: i32 = 18;
-const CELL_PX: f32 = 32.0;
+const CELL_PX: f32 = 31.0;
 const BOARD_PAD: f32 = 10.0;
-const BOARD_X: f32 = 32.0;
-const BOARD_Y: f32 = CONTENT_TOP_Y + 10.0;
-const BOARD_OUTER_W: f32 = (GRID_W as f32) * CELL_PX + BOARD_PAD * 2.0; // 660
-const BOARD_OUTER_H: f32 = (GRID_H as f32) * CELL_PX + BOARD_PAD * 2.0; // 596
+const BOARD_OUTER_W: f32 = (GRID_W as f32) * CELL_PX + BOARD_PAD * 2.0; // 640
+const BOARD_OUTER_H: f32 = (GRID_H as f32) * CELL_PX + BOARD_PAD * 2.0; // 578
+const BOARD_X: f32 = (UI_SPEC.screen_w - BOARD_OUTER_W) * 0.5; // 192 (left=192, right=192 -> centered 0px delta)
+const BOARD_Y: f32 = 174.0;
+
+const SNAKE_HELP: PluginHelpContent = PluginHelpContent {
+    title_en: "Snake",
+    title_uk: "Змійка",
+    controls: &[
+        HelpControl::new("D-Pad", "Хрестовина", "Steer snake (2-step turn queue)", "Керування змійкою"),
+        HelpControl::new("Hold A", "Утримувати A", "Speed boost", "Прискорення руху"),
+    ],
+    rules_en: &[
+        "Eat apples to grow longer and increase your speed level.",
+        "Collect timed bonus stars (+50 pts) every 5 apples.",
+    ],
+    rules_uk: &[
+        "Збирайте яблука, щоб рости та підвищувати рівень швидкості.",
+        "Ловіть тимчасові бонусні зірки (+50 очок) кожні 5 яблук.",
+    ],
+};
 
 const BONUS_DURATION_MS: u64 = 7_500;
 
@@ -442,52 +464,119 @@ fn open_options_menu(ctx: &HostContext, game: &mut SnakeGame, scores: &mut HighS
     }
 }
 
-fn open_system_menu(ctx: &HostContext, game: &mut SnakeGame, scores: &mut HighScores) -> bool {
+fn open_system_menu(
+    ctx: &mut HostContext,
+    game: &mut SnakeGame,
+    scores: &mut HighScores,
+    popup: &mut NativeConfirmPopup,
+) -> bool {
     let mut sel = 0usize;
     loop {
+        let uk = ctx.is_ukrainian();
         let title = ctx.tr("Snake", "Змійка");
         let items = [
-            MenuItem::action(ctx.tr("Continue", "Продовжити")),
-            MenuItem::action(ctx.tr("New Game", "Нова гра")),
+            MenuItem::action(label_continue(uk)),
+            MenuItem::action(label_new_game(uk)),
             MenuItem::action(ctx.tr("Save Game", "Зберегти гру")),
             MenuItem::submenu(ctx.tr("Options", "Налаштування")),
-            MenuItem::action(ctx.tr("Exit", "Вихід")),
+            MenuItem::submenu(label_help(uk)),
+            MenuItem::action(label_exit(uk)),
         ];
-        match ctx.show_menu(title, &items, sel) {
-            MenuOutcome::Selected(0) | MenuOutcome::Cancelled => return false,
-            MenuOutcome::Selected(1) => {
+        let Some(outcome) = show_context_menu_step(ctx, title, &items, &mut sel, 4, &SNAKE_HELP)
+        else {
+            continue;
+        };
+        match outcome {
+            MenuDirOutcome::Activated { index: 0, .. } | MenuDirOutcome::Cancelled => return false,
+            MenuDirOutcome::Activated { index: 1, .. } => {
                 *game = SnakeGame::new(
                     ctx.ticks_ms() ^ game.rng,
                     game.wrap_mode,
                     game.speed_preset,
                 );
+                popup.close();
                 save_state(ctx, game, *scores);
                 return false;
             }
-            MenuOutcome::Selected(2) => {
-                sel = 2;
+            MenuDirOutcome::Activated { index: 2, .. } => {
                 save_state(ctx, game, *scores);
                 ctx.show_splash(ctx.tr("Game saved", "Гру збережено"), 700);
             }
-            MenuOutcome::Selected(3) => {
-                sel = 3;
+            MenuDirOutcome::Activated { index: 3, .. } => {
                 if open_options_menu(ctx, game, scores) {
                     save_state(ctx, game, *scores);
                     return true;
                 }
             }
-            MenuOutcome::Selected(_) | MenuOutcome::ForceExit => {
+            MenuDirOutcome::Activated { index: 5, .. } | MenuDirOutcome::ForceExit => {
                 save_state(ctx, game, *scores);
                 return true;
             }
+            MenuDirOutcome::Activated { .. } => {}
         }
     }
 }
 
-fn draw_snake(ctx: &HostContext, game: &SnakeGame, scores: HighScores, now_ms: u64) {
-    let t = ctx.theme();
+fn sync_snake_popup(
+    ctx: &HostContext,
+    game: &SnakeGame,
+    scores: HighScores,
+    popup: &mut NativeConfirmPopup,
+) {
+    if !game.game_over {
+        popup.close();
+        return;
+    }
+    let uk = ctx.is_ukrainian();
+    let best = scores.best_for(game.wrap_mode);
+    let stats = if uk {
+        format!("Рахунок: {}  •  Рекорд: {}", game.score, best)
+    } else {
+        format!("Score: {}  •  Best: {}", game.score, best)
+    };
+    let buttons = vec![label_new_game(uk).to_string(), label_exit(uk).to_string()];
+    let sel = popup.selected.min(1);
+    popup.open_result(ctx.tr("Game Over", "Гру закінчено"), stats, buttons);
+    popup.selected = sel;
+}
+
+fn draw_snake(
+    ctx: &mut HostContext,
+    game: &SnakeGame,
+    scores: HighScores,
+    popup: &NativeConfirmPopup,
+    now_ms: u64,
+) {
     let title = ctx.tr("Snake", "Змійка");
-    ctx.begin_frame(t.bg, true, title);
+    let t = begin_screen(ctx, title);
+
+    let best = scores.best_for(game.wrap_mode);
+    let left_status = format!(
+        "{}: {}  •  {}: {}",
+        ctx.tr("Score", "Рахунок"),
+        game.score,
+        ctx.tr("Best", "Рекорд"),
+        best
+    );
+    let mode_lbl = if game.wrap_mode {
+        ctx.tr("Wrap", "Без стін")
+    } else {
+        ctx.tr("Walls", "Стіни")
+    };
+    let right_status = if game.bonus.is_some() {
+        format!(
+            "{mode_lbl}  •  {} {}  •  +50",
+            ctx.tr("Lv", "Рів"),
+            game.speed_level()
+        )
+    } else {
+        format!(
+            "{mode_lbl}  •  {} {}",
+            ctx.tr("Lv", "Рів"),
+            game.speed_level()
+        )
+    };
+    draw_status_strip(ctx, t, &left_status, &right_status);
 
     ctx.stroke_rect(
         BOARD_X,
@@ -524,9 +613,9 @@ fn draw_snake(ctx: &HostContext, game: &SnakeGame, scores: HighScores, now_ms: u
     {
         let fx = gx0 + (game.food.0 as f32 + 0.5) * CELL_PX;
         let fy = gy0 + (game.food.1 as f32 + 0.5) * CELL_PX;
-        ctx.fill_circle(fx, fy + 1.0, 11.0, t.fg);
+        ctx.fill_circle(fx, fy + 1.0, 10.5, t.fg);
         ctx.fill_circle(fx - 3.5, fy - 2.5, 3.0, t.bg);
-        ctx.fill_rect(fx - 1.5, fy - 14.0, 4.0, 5.0, 1.5, t.fg2);
+        ctx.fill_rect(fx - 1.5, fy - 13.5, 4.0, 5.0, 1.5, t.fg2);
     }
 
     if let Some(((bx, by), exp)) = game.bonus {
@@ -534,8 +623,8 @@ fn draw_snake(ctx: &HostContext, game: &SnakeGame, scores: HighScores, now_ms: u
         let cy = gy0 + (by as f32 + 0.5) * CELL_PX;
         let blink_on = exp.saturating_sub(now_ms) > 1_800 || ((now_ms / 120) % 2 == 0);
         if blink_on {
-            ctx.stroke_rect(cx - 12.0, cy - 12.0, 24.0, 24.0, 7.0, 3.5, t.fg);
-            ctx.fill_circle(cx, cy, 6.5, t.fg2);
+            ctx.stroke_rect(cx - 11.5, cy - 11.5, 23.0, 23.0, 7.0, 3.5, t.fg);
+            ctx.fill_circle(cx, cy, 6.0, t.fg2);
         }
     }
 
@@ -546,13 +635,13 @@ fn draw_snake(ctx: &HostContext, game: &SnakeGame, scores: HighScores, now_ms: u
         if idx == 0 {
             ctx.fill_rect(x + 2.0, y + 2.0, CELL_PX - 4.0, CELL_PX - 4.0, 8.0, t.fg);
             let (e1, e2) = match game.dir {
-                Dir::Right => ((x + 21.0, y + 10.0), (x + 21.0, y + 22.0)),
-                Dir::Left => ((x + 11.0, y + 10.0), (x + 11.0, y + 22.0)),
-                Dir::Up => ((x + 10.0, y + 11.0), (x + 22.0, y + 11.0)),
-                Dir::Down => ((x + 10.0, y + 21.0), (x + 22.0, y + 21.0)),
+                Dir::Right => ((x + 20.0, y + 9.5), (x + 20.0, y + 21.5)),
+                Dir::Left => ((x + 11.0, y + 9.5), (x + 11.0, y + 21.5)),
+                Dir::Up => ((x + 9.5, y + 11.0), (x + 21.5, y + 11.0)),
+                Dir::Down => ((x + 9.5, y + 20.0), (x + 21.5, y + 20.0)),
             };
-            ctx.fill_circle(e1.0, e1.1, 2.8, t.bg);
-            ctx.fill_circle(e2.0, e2.1, 2.8, t.bg);
+            ctx.fill_circle(e1.0, e1.1, 2.7, t.bg);
+            ctx.fill_circle(e2.0, e2.1, 2.7, t.bg);
         } else {
             let pad = if idx + 1 == len { 5.5 } else { 3.5 };
             let shade = if idx % 2 == 0 { t.fg } else { t.fg2 };
@@ -567,137 +656,11 @@ fn draw_snake(ctx: &HostContext, game: &SnakeGame, scores: HighScores, now_ms: u
         }
     }
 
-    let side_x = BOARD_X + BOARD_OUTER_W + 24.0;
-    let side_w = (SCREEN_WIDTH as f32) - side_x - 32.0;
-
-    ctx.stroke_rect(side_x, BOARD_Y, side_w, 112.0, 10.0, 3.5, t.fg1);
-    ctx.draw_text(
-        side_x + side_w * 0.5,
-        BOARD_Y + 30.0,
-        ctx.tr("SCORE", "РАХУНОК"),
-        24.0,
-        FontWeight::SemiBold,
-        TextAlign::Center,
-        t.fg2,
-    );
-    ctx.draw_text(
-        side_x + side_w * 0.5,
-        BOARD_Y + 76.0,
-        &game.score.to_string(),
-        44.0,
-        FontWeight::Bold,
-        TextAlign::Center,
-        t.fg,
-    );
-
-    let best_y = BOARD_Y + 128.0;
-    ctx.stroke_rect(side_x, best_y, side_w, 112.0, 10.0, 3.5, t.fg1);
-    ctx.draw_text(
-        side_x + side_w * 0.5,
-        best_y + 30.0,
-        ctx.tr("BEST", "РЕКОРД"),
-        24.0,
-        FontWeight::SemiBold,
-        TextAlign::Center,
-        t.fg2,
-    );
-    ctx.draw_text(
-        side_x + side_w * 0.5,
-        best_y + 76.0,
-        &scores.best_for(game.wrap_mode).to_string(),
-        44.0,
-        FontWeight::Bold,
-        TextAlign::Center,
-        t.fg,
-    );
-
-    let info_y = best_y + 128.0;
-    ctx.stroke_rect(side_x, info_y, side_w, 116.0, 10.0, 3.5, t.fg1);
-    let mode_lbl = if game.wrap_mode {
-        ctx.tr("Mode: Wrap", "Режим: Без стін")
-    } else {
-        ctx.tr("Mode: Walls", "Режим: Стіни")
-    };
-    let spd_lbl = format!(
-        "{}: {}   •   {}: {}",
-        ctx.tr("Lv", "Рів"),
-        game.speed_level(),
-        ctx.tr("Len", "Довж"),
-        game.body.len()
-    );
-    ctx.draw_text(
-        side_x + side_w * 0.5,
-        info_y + 36.0,
-        mode_lbl,
-        25.0,
-        FontWeight::SemiBold,
-        TextAlign::Center,
-        t.fg,
-    );
-    ctx.draw_text(
-        side_x + side_w * 0.5,
-        info_y + 80.0,
-        &spd_lbl,
-        24.0,
-        FontWeight::Medium,
-        TextAlign::Center,
-        t.fg2,
-    );
-
-    let ctrl_y = info_y + 136.0;
-    if let Some((_, exp)) = game.bonus {
-        let rem = exp.saturating_sub(now_ms) as f32 / (BONUS_DURATION_MS as f32);
-        ctx.draw_text(
-            side_x + side_w * 0.5,
-            ctrl_y + 12.0,
-            ctx.tr("BONUS +50", "БОНУС +50"),
-            24.0,
-            FontWeight::Bold,
-            TextAlign::Center,
-            t.fg,
-        );
-        ctx.draw_progress_bar(side_x, ctrl_y + 32.0, side_w, 20.0, rem.clamp(0.0, 1.0));
-    }
-
-    let hint_base = BOARD_Y + BOARD_OUTER_H - 94.0;
-    let hints = [
-        ctx.tr("D-Pad: Steer", "Хрестовина: Рух"),
-        ctx.tr("A (hold): Boost", "A (утр.): Прискор."),
-        ctx.tr("Menu / Start: Menu", "Menu / Start: Меню"),
-    ];
-    for (i, h) in hints.iter().enumerate() {
-        ctx.draw_text(
-            side_x + 4.0,
-            hint_base + (i as f32) * 34.0,
-            h,
-            23.0,
-            FontWeight::Medium,
-            TextAlign::Left,
-            t.fg2,
-        );
-    }
-
-    if !game.started || game.game_over {
-        let msg = if game.game_over {
-            ctx.tr("GAME OVER  —  A: Retry", "ГРУ ЗАКІНЧЕНО  —  A: Ще раз")
-        } else {
-            ctx.tr("Press D-Pad or A to Start", "Хрестовина або A — Старт")
-        };
-        let bw =
-            (ctx.measure_text(msg, 30.0, FontWeight::SemiBold) + 52.0).min(BOARD_OUTER_W - 40.0);
-        let bx = BOARD_X + (BOARD_OUTER_W - bw) * 0.5;
-        let by = BOARD_Y + BOARD_OUTER_H * 0.5 - 32.0;
-        ctx.fill_rect(bx, by, bw, 64.0, 8.0, t.bg);
-        ctx.stroke_rect(bx, by, bw, 64.0, 8.0, 4.0, t.fg);
-        ctx.draw_text(
-            BOARD_X + BOARD_OUTER_W * 0.5,
-            by + 32.0,
-            msg,
-            30.0,
-            FontWeight::SemiBold,
-            TextAlign::Center,
-            t.fg,
-        );
+    if popup.open {
+        popup.draw(ctx, t);
+    } else if !game.started && !game.game_over {
+        let msg = ctx.tr("Press A to Start", "Натисніть A для старту");
+        draw_toast_popup(ctx, t, msg, "", ToastPosition::CenterPlayfield);
     }
 
     ctx.present();
@@ -706,6 +669,7 @@ fn draw_snake(ctx: &HostContext, game: &SnakeGame, scores: HighScores, now_ms: u
 fn run_snake(ctx: &mut HostContext, _file: Option<&Path>) -> i32 {
     let seed = ctx.ticks_ms().wrapping_mul(0x9E37_79B9_7F4A_7C15);
     let (mut game, mut scores) = load_state(ctx, seed);
+    let mut popup = NativeConfirmPopup::new();
     let mut last_step_ms = ctx.ticks_ms();
 
     loop {
@@ -717,22 +681,42 @@ fn run_snake(ctx: &mut HostContext, _file: Option<&Path>) -> i32 {
             return 0;
         }
         if inp.menu_requested {
-            if open_system_menu(ctx, &mut game, &mut scores) {
+            if open_system_menu(ctx, &mut game, &mut scores, &mut popup) {
                 return 0;
             }
             last_step_ms = ctx.ticks_ms();
             continue;
         }
 
+        if popup.open {
+            match popup.handle_input(inp.pressed) {
+                PopupAction::Selected(0) => {
+                    game = SnakeGame::new(
+                        frame_start ^ game.rng,
+                        game.wrap_mode,
+                        game.speed_preset,
+                    );
+                    game.started = true;
+                    popup.close();
+                    last_step_ms = frame_start;
+                }
+                PopupAction::Selected(_) => {
+                    save_state(ctx, &game, scores);
+                    return 0;
+                }
+                PopupAction::Cancelled => {
+                    popup.close();
+                }
+                PopupAction::Moved | PopupAction::None => {}
+            }
+            draw_snake(ctx, &game, scores, &popup, frame_start);
+            ctx.sleep_ms(16);
+            continue;
+        }
+
         if inp.pressed(btn::A) {
             if game.game_over {
-                game = SnakeGame::new(
-                    frame_start ^ game.rng,
-                    game.wrap_mode,
-                    game.speed_preset,
-                );
-                game.started = true;
-                last_step_ms = frame_start;
+                sync_snake_popup(ctx, &game, scores, &mut popup);
             } else if !game.started {
                 game.started = true;
                 last_step_ms = frame_start;
@@ -767,9 +751,12 @@ fn run_snake(ctx: &mut HostContext, _file: Option<&Path>) -> i32 {
         if game.started && !game.game_over && now.saturating_sub(last_step_ms) >= step_ms {
             last_step_ms = now;
             let _ = game.tick(now, &mut scores);
+            if game.game_over {
+                sync_snake_popup(ctx, &game, scores, &mut popup);
+            }
         }
 
-        draw_snake(ctx, &game, scores, now);
+        draw_snake(ctx, &game, scores, &popup, now);
 
         let elapsed = ctx.ticks_ms().saturating_sub(frame_start);
         if elapsed < 16 {

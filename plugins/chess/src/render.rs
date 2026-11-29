@@ -1,49 +1,50 @@
-//! Declarative `ChessLayoutSpec` and crisp 4-shade Staunton board + side-panel renderer
-//! (`1024x768`) for `Chess` (`Шахи`).
+//! Declarative `ChessLayoutSpec` and crisp centered 4-shade Staunton board, native
+//! Pawn Promotion popup, and `NativeConfirmPopup` / `PluginHelpModal` renderer (`1024x768`)
+//! for `Chess` (`Шахи`).
 
 use uipod_plugin_sdk::puzzle_kit::{
-    build_bayer_rgba, draw_hud_footer, draw_hud_header, fmt_clock_sec, rgb_to_rgba, theme_hash,
-    HudAudioState, PluginCanvas, HUD_LAYOUT,
+    build_bayer_rgba, fmt_clock_sec, rgb_to_rgba, theme_hash, HudAudioState, PluginCanvas,
+};
+use uipod_plugin_sdk::ui::{
+    draw_header, draw_popup_card_frame, draw_status_strip, UI_SPEC,
 };
 use uipod_plugin_sdk::{FontWeight, PluginTheme, TextAlign};
 
 use crate::board::{file_of, rank_of, Color, GameStatus, Piece, PieceKind};
-use crate::ChessApp;
+use crate::{ChessApp, CHESS_HELP};
 
 pub struct ChessLayoutSpec {
     pub board_x: f32,
     pub board_y: f32,
     pub sq_size: f32,
     pub board_px: f32,
-    pub coord_gutter: f32,
+    pub coord_fsz: f32,
+    pub coord_offset: f32,
     pub piece_px: f32,
-    pub mini_piece_px: f32,
-    pub side_x: f32,
-    pub side_w: f32,
-    pub status_card_h: f32,
-    pub cap_card_h: f32,
-    pub hist_row_h: f32,
     pub promo_w: f32,
     pub promo_h: f32,
-    pub promo_slot: f32,
+    pub promo_slot_w: f32,
+    pub promo_slot_h: f32,
+    pub promo_gap: f32,
+    pub promo_title_fsz: f32,
+    pub promo_lbl_fsz: f32,
 }
 
 pub const LAYOUT: ChessLayoutSpec = ChessLayoutSpec {
-    board_x: 52.0,
-    board_y: HUD_LAYOUT.playfield_top + 22.0,
-    sq_size: 72.0,
-    board_px: 576.0, // 8 * 72
-    coord_gutter: 22.0,
+    board_x: (UI_SPEC.screen_w - 544.0) * 0.5, // 240.0 (left=240, right=240 -> centered 0px delta)
+    board_y: 176.0,
+    sq_size: 68.0,
+    board_px: 544.0, // 8 * 68
+    coord_fsz: 24.0,
+    coord_offset: 24.0,
     piece_px: 60.0, // 20x20 * 3x integer nearest-neighbor scale
-    mini_piece_px: 22.0,
-    side_x: 656.0,
-    side_w: 344.0,
-    status_card_h: 92.0,
-    cap_card_h: 118.0,
-    hist_row_h: 28.0,
-    promo_w: 448.0,
-    promo_h: 176.0,
-    promo_slot: 88.0,
+    promo_w: 560.0,
+    promo_h: 208.0,
+    promo_slot_w: 104.0,
+    promo_slot_h: 114.0,
+    promo_gap: 16.0,
+    promo_title_fsz: 28.0,
+    promo_lbl_fsz: 24.0,
 };
 
 const SPRITE_DIM: u32 = 20;
@@ -285,9 +286,9 @@ impl ChessRenderCache {
             }
         }
 
-        // 36x36 -> 72x72 2x2 pixel-locked Bayer dither for dark squares & last-move highlight
-        build_bayer_rgba(&mut self.dark_sq_rgba, 36, 36, t.bg, t.fg2, 8, 255);
-        build_bayer_rgba(&mut self.last_mv_rgba, 36, 36, t.fg1, t.fg2, 6, 255);
+        // 34x34 -> 68x68 2x2 pixel-locked Bayer dither for dark squares & last-move highlight
+        build_bayer_rgba(&mut self.dark_sq_rgba, 34, 34, t.bg, t.fg2, 8, 255);
+        build_bayer_rgba(&mut self.last_mv_rgba, 34, 34, t.fg1, t.fg2, 6, 255);
     }
 
     fn draw_piece(&self, c: &mut dyn PluginCanvas, p: Piece, x: f32, y: f32, sz: f32) {
@@ -329,22 +330,101 @@ pub fn render_chess_app(
     now_ms: u64,
     uk: bool,
 ) {
+    if app.help_modal.open {
+        app.help_modal.draw(c, t, &CHESS_HELP, uk, audio.status);
+        return;
+    }
+
     cache.ensure_theme(t);
     let l = &LAYOUT;
 
-    c.fill_rect(0.0, 0.0, HUD_LAYOUT.screen_w, HUD_LAYOUT.screen_h, 0.0, t.bg);
+    c.fill_rect(
+        0.0,
+        UI_SPEC.header_band_h,
+        UI_SPEC.screen_w,
+        UI_SPEC.screen_h - UI_SPEC.header_band_h,
+        0.0,
+        t.bg,
+    );
 
-    let title = if uk { "ШАХИ" } else { "CHESS" };
+    let title = if uk { "Шахи" } else { "Chess" };
+    draw_header(c, t, title, audio.status);
+
+    let (_cap_w, _cap_b, white_adv) = app.captured_and_advantage();
+    let adv_suffix = if white_adv > 0 {
+        format!("  •  +{white_adv}W")
+    } else if white_adv < 0 {
+        format!("  •  +{}B", -white_adv)
+    } else {
+        String::new()
+    };
+
+    let ai_thinking = app.is_ai_thinking();
+    let base_turn = match app.status {
+        GameStatus::Checkmate { winner } => match (winner, uk) {
+            (Color::White, false) => "Checkmate  •  White (1–0)",
+            (Color::White, true) => "Шах і мат  •  Білі (1–0)",
+            (Color::Black, false) => "Checkmate  •  Black (0–1)",
+            (Color::Black, true) => "Шах і мат  •  Чорні (0–1)",
+        }
+        .to_string(),
+        GameStatus::Stalemate => (if uk {
+            "Пат  •  Нічия (½–½)"
+        } else {
+            "Stalemate  •  Draw (½–½)"
+        })
+        .to_string(),
+        GameStatus::DrawFiftyMove | GameStatus::DrawThreefold | GameStatus::DrawInsufficientMaterial => {
+            (if uk {
+                "Нічия (½–½)"
+            } else {
+                "Draw (½–½)"
+            })
+            .to_string()
+        }
+        GameStatus::Ongoing { in_check } => {
+            if ai_thinking {
+                let dots = match (now_ms / 260) % 3 {
+                    0 => ".",
+                    1 => "..",
+                    _ => "...",
+                };
+                if uk {
+                    format!("Хід ШІ{dots}")
+                } else {
+                    format!("Thinking{dots}")
+                }
+            } else {
+                let turn_txt = match (app.pos.side, uk) {
+                    (Color::White, false) => "White to Move",
+                    (Color::White, true) => "Хід білих",
+                    (Color::Black, false) => "Black to Move",
+                    (Color::Black, true) => "Хід чорних",
+                };
+                if in_check {
+                    if uk {
+                        format!("{turn_txt}  •  Шах!")
+                    } else {
+                        format!("{turn_txt}  •  Check!")
+                    }
+                } else {
+                    turn_txt.to_string()
+                }
+            }
+        }
+    };
+    let left_status = format!("{base_turn}{adv_suffix}");
+
     let badge = app.mode_badge(uk);
     let clock = fmt_clock_sec(app.elapsed_sec);
     let ply_cnt = app.san_history.len();
     let full_mv = (ply_cnt / 2) + 1;
-    let stats = if uk {
-        format!("{clock}  •  Хід {full_mv}")
+    let right_status = if uk {
+        format!("{badge}  •  Хід {full_mv}  •  {clock}")
     } else {
-        format!("{clock}  •  Move {full_mv}")
+        format!("{badge}  •  Move {full_mv}  •  {clock}")
     };
-    draw_hud_header(c, t, title, badge, audio, &stats, now_ms, uk);
+    draw_status_strip(c, t, &left_status, &right_status);
 
     // Outer board frame
     c.stroke_rect(
@@ -378,8 +458,8 @@ pub fn render_chess_app(
         if is_last {
             c.draw_rgba_image(
                 lmv_key,
-                36,
-                36,
+                34,
+                34,
                 &cache.last_mv_rgba,
                 sx,
                 sy,
@@ -399,8 +479,8 @@ pub fn render_chess_app(
         } else if is_dark {
             c.draw_rgba_image(
                 dark_key,
-                36,
-                36,
+                34,
+                34,
                 &cache.dark_sq_rgba,
                 sx,
                 sy,
@@ -507,16 +587,16 @@ pub fn render_chess_app(
         );
     }
 
-    // Rank `1..8` & File `a..h` coordinates
+    // Rank `1..8` & File `a..h` coordinates at main-app font scale (`24px Bold`)
     for i in 0..8usize {
         let rank_idx = if app.flipped { i } else { 7 - i };
         let rank_ch = ((b'1' + rank_idx as u8) as char).to_string();
         let ry = l.board_y + (i as f32 + 0.5) * l.sq_size;
         c.draw_text(
-            l.board_x - 18.0,
+            l.board_x - l.coord_offset,
             ry,
             &rank_ch,
-            17.0,
+            l.coord_fsz,
             FontWeight::Bold,
             TextAlign::Center,
             t.fg2,
@@ -527,338 +607,79 @@ pub fn render_chess_app(
         let fx = l.board_x + (i as f32 + 0.5) * l.sq_size;
         c.draw_text(
             fx,
-            l.board_y + l.board_px + 18.0,
+            l.board_y + l.board_px + l.coord_offset,
             &file_ch,
-            17.0,
+            l.coord_fsz,
             FontWeight::Bold,
             TextAlign::Center,
             t.fg2,
         );
     }
 
-    // ---- Right Side Panel (`x = 656..1000`) ----
-    let sx = l.side_x;
-    let sw = l.side_w;
-    let sy0 = l.board_y - 4.0;
-
-    // 1. Turn / Status / AI Thinking Card
-    let ai_thinking = app.is_ai_thinking();
-    let (hdr_txt, sub_txt, inv) = match app.status {
-        GameStatus::Checkmate { winner } => (
-            if uk { "ШАХ І МАТ!" } else { "CHECKMATE!" },
-            match (winner, uk) {
-                (Color::White, false) => "White wins (1-0)",
-                (Color::White, true) => "Білі перемогли (1-0)",
-                (Color::Black, false) => "Black wins (0-1)",
-                (Color::Black, true) => "Чорні перемогли (0-1)",
-            },
-            true,
-        ),
-        GameStatus::Stalemate => (
-            if uk { "ПАТ — НІЧИЯ" } else { "STALEMATE" },
-            "½ — ½",
-            true,
-        ),
-        GameStatus::DrawFiftyMove => (
-            if uk { "НІЧИЯ (50 ХОДІВ)" } else { "DRAW (50-MOVE)" },
-            "½ — ½",
-            true,
-        ),
-        GameStatus::DrawThreefold => (
-            if uk { "НІЧИЯ (ПОВТОР)" } else { "3-FOLD DRAW" },
-            "½ — ½",
-            true,
-        ),
-        GameStatus::DrawInsufficientMaterial => (
-            if uk { "НІЧИЯ (МАТЕРІАЛ)" } else { "INSUFFICIENT MAT." },
-            "½ — ½",
-            true,
-        ),
-        GameStatus::Ongoing { in_check } => {
-            if ai_thinking {
-                let dots = match (now_ms / 240) % 4 {
-                    0 => ".",
-                    1 => "..",
-                    2 => "...",
-                    _ => "",
-                };
-                (
-                    if uk { "ШІ ОБДУМУЄ ХІД" } else { "AI THINKING" },
-                    if dots == "..." { "•••" } else { "••" },
-                    true,
-                )
-            } else {
-                let side_lbl = match (app.pos.side, uk) {
-                    (Color::White, false) => "WHITE TO MOVE",
-                    (Color::White, true) => "ХІД БІЛИХ",
-                    (Color::Black, false) => "BLACK TO MOVE",
-                    (Color::Black, true) => "ХІД ЧОРНИХ",
-                };
-                let sub = if in_check {
-                    if uk { "ШАХ КОРОЛЮ!" } else { "CHECK!" }
-                } else {
-                    ""
-                };
-                (side_lbl, sub, in_check)
-            }
-        }
-    };
-
-    c.fill_rect(
-        sx,
-        sy0,
-        sw,
-        l.status_card_h,
-        8.0,
-        if inv { t.fg } else { t.bg },
-    );
-    c.stroke_rect(sx, sy0, sw, l.status_card_h, 8.0, 2.5, t.fg);
-    let sq_lbl = crate::board::sq_name(app.cursor_sq);
-    c.draw_text(
-        sx + 16.0,
-        sy0 + (if sub_txt.is_empty() { 46.0 } else { 32.0 }),
-        hdr_txt,
-        21.0,
-        FontWeight::Bold,
-        TextAlign::Left,
-        if inv { t.bg } else { t.fg },
-    );
-    if !sub_txt.is_empty() {
-        c.draw_text(
-            sx + 16.0,
-            sy0 + 64.0,
-            sub_txt,
-            18.0,
-            FontWeight::SemiBold,
-            TextAlign::Left,
-            if inv { t.fg1 } else { t.fg2 },
-        );
-    }
-    // Cursor coordinate pill in top-right of status card
-    c.fill_rect(
-        sx + sw - 62.0,
-        sy0 + 14.0,
-        48.0,
-        30.0,
-        6.0,
-        if inv { t.bg } else { t.fg2 },
-    );
-    c.draw_text(
-        sx + sw - 38.0,
-        sy0 + 29.0,
-        &sq_lbl,
-        18.0,
-        FontWeight::Bold,
-        TextAlign::Center,
-        if inv { t.fg } else { t.bg },
-    );
-
-    // 2. Captured Pieces + Material Advantage Card
-    let cap_y = sy0 + l.status_card_h + 12.0;
-    c.fill_rect(sx, cap_y, sw, l.cap_card_h, 8.0, t.bg);
-    c.stroke_rect(sx, cap_y, sw, l.cap_card_h, 8.0, 2.0, t.fg1);
-
-    let (cap_by_white, cap_by_black, white_adv) = app.captured_and_advantage();
-    c.draw_text(
-        sx + 14.0,
-        cap_y + 20.0,
-        if uk { "МАТЕРІАЛ" } else { "CAPTURED" },
-        15.0,
-        FontWeight::Bold,
-        TextAlign::Left,
-        t.fg2,
-    );
-    if white_adv != 0 {
-        let adv_txt = if white_adv > 0 {
-            format!("+{white_adv} W")
-        } else {
-            format!("+{} B", -white_adv)
-        };
-        c.draw_text(
-            sx + sw - 14.0,
-            cap_y + 20.0,
-            &adv_txt,
-            16.0,
-            FontWeight::Bold,
-            TextAlign::Right,
-            t.fg,
-        );
-    }
-
-    // White's captures (Black pieces)
-    c.draw_text(
-        sx + 14.0,
-        cap_y + 52.0,
-        "W:",
-        16.0,
-        FontWeight::Bold,
-        TextAlign::Left,
-        t.fg,
-    );
-    for (i, &pk) in cap_by_white.iter().take(13).enumerate() {
-        cache.draw_piece(
-            c,
-            Piece::new(Color::Black, pk),
-            sx + 44.0 + (i as f32) * 21.0,
-            cap_y + 41.0,
-            l.mini_piece_px,
-        );
-    }
-
-    // Black's captures (White pieces)
-    c.draw_text(
-        sx + 14.0,
-        cap_y + 90.0,
-        "B:",
-        16.0,
-        FontWeight::Bold,
-        TextAlign::Left,
-        t.fg,
-    );
-    for (i, &pk) in cap_by_black.iter().take(13).enumerate() {
-        cache.draw_piece(
-            c,
-            Piece::new(Color::White, pk),
-            sx + 44.0 + (i as f32) * 21.0,
-            cap_y + 79.0,
-            l.mini_piece_px,
-        );
-    }
-
-    // 3. Algebraic Move History Card
-    let hist_y = cap_y + l.cap_card_h + 12.0;
-    let hist_h = (l.board_y + l.board_px + 4.0) - hist_y;
-    c.fill_rect(sx, hist_y, sw, hist_h, 8.0, t.bg);
-    c.stroke_rect(sx, hist_y, sw, hist_h, 8.0, 2.0, t.fg1);
-    c.draw_text(
-        sx + 14.0,
-        hist_y + 22.0,
-        if uk { "ІСТОРІЯ ХОДІВ" } else { "MOVE HISTORY" },
-        16.0,
-        FontWeight::Bold,
-        TextAlign::Left,
-        t.fg2,
-    );
-    c.fill_rect(sx + 12.0, hist_y + 38.0, sw - 24.0, 1.5, 0.0, t.fg1);
-
-    let full_rows = app.san_history.chunks(2).len();
-    let vis_rows = (((hist_h - 48.0) / l.hist_row_h).floor() as usize).max(1);
-    let start_row = full_rows.saturating_sub(vis_rows);
-    for (ri, pair) in app
-        .san_history
-        .chunks(2)
-        .enumerate()
-        .skip(start_row)
-        .take(vis_rows)
-    {
-        let y = hist_y + 56.0 + ((ri - start_row) as f32) * l.hist_row_h;
-        let num = format!("{}.", ri + 1);
-        c.draw_text(
-            sx + 16.0,
-            y,
-            &num,
-            17.0,
-            FontWeight::SemiBold,
-            TextAlign::Left,
-            t.fg2,
-        );
-        c.draw_text(
-            sx + 68.0,
-            y,
-            &pair[0],
-            18.0,
-            FontWeight::Bold,
-            TextAlign::Left,
-            t.fg,
-        );
-        if let Some(b_san) = pair.get(1) {
-            c.draw_text(
-                sx + 196.0,
-                y,
-                b_san,
-                18.0,
-                FontWeight::Bold,
-                TextAlign::Left,
-                t.fg,
-            );
-        }
-    }
-
-    // Footer Legend
-    let legend = if app.selected_sq.is_some() {
-        if uk {
-            "A: Зробити хід  •  B: Скасувати вибір  •  X: Повернути дошку  •  START: Меню"
-        } else {
-            "A: Move Piece  •  B: Cancel  •  X: Flip Board  •  START: Menu"
-        }
-    } else if uk {
-        "Хрестовина: Поле  •  A: Обрати фігуру  •  Y/L1: Назад  •  X: Розворот  •  START: Меню"
-    } else {
-        "D-Pad: Cursor  •  A: Select  •  Y/L1: Undo  •  X: Flip Board  •  START: Menu"
-    };
-    draw_hud_footer(c, t, legend);
-
-    // Promotion Picker Overlay
+    // Native Pawn Promotion Popup (`draw_popup_card_frame`)
     if let Some(promo) = app.pending_promo {
         let pw = l.promo_w;
         let ph = l.promo_h;
-        let px = (HUD_LAYOUT.screen_w - pw) * 0.5;
-        let py = (HUD_LAYOUT.screen_h - ph) * 0.5;
-        c.fill_rect(px + 6.0, py + 6.0, pw, ph, 10.0, t.fg2);
-        c.fill_rect(px, py, pw, ph, 10.0, t.bg);
-        c.stroke_rect(px, py, pw, ph, 10.0, 3.0, t.fg);
+        let px = ((UI_SPEC.screen_w - pw) * 0.5).round();
+        let py = (UI_SPEC.playfield_top_y
+            + ((UI_SPEC.screen_h - UI_SPEC.playfield_top_y) - ph) * 0.5)
+            .round();
+        draw_popup_card_frame(c, t, px, py, pw, ph);
         c.draw_text(
             px + pw * 0.5,
-            py + 28.0,
+            py + 36.0,
             if uk {
-                "ПЕРЕТВОРЕННЯ ПІШАКА (◀▶ + A)"
+                "Перетворення пішака"
             } else {
-                "PAWN PROMOTION (◀▶ + A)"
+                "Promote Pawn"
             },
-            20.0,
+            l.promo_title_fsz,
             FontWeight::Bold,
             TextAlign::Center,
             t.fg,
         );
-        let total_w = 4.0 * l.promo_slot + 3.0 * 14.0;
+        let total_w = 4.0 * l.promo_slot_w + 3.0 * l.promo_gap;
         let x0 = px + (pw - total_w) * 0.5;
-        let y0 = py + 56.0;
+        let y0 = py + 68.0;
         for (i, &pk) in PieceKind::PROMO_CHOICES.iter().enumerate() {
-            let bx = x0 + (i as f32) * (l.promo_slot + 14.0);
+            let bx = x0 + (i as f32) * (l.promo_slot_w + l.promo_gap);
             let is_sel = i == promo.sel;
             c.fill_rect(
                 bx,
                 y0,
-                l.promo_slot,
-                l.promo_slot + 14.0,
-                8.0,
+                l.promo_slot_w,
+                l.promo_slot_h,
+                12.0,
                 if is_sel { t.fg1 } else { t.bg },
             );
             c.stroke_rect(
                 bx,
                 y0,
-                l.promo_slot,
-                l.promo_slot + 14.0,
-                8.0,
-                if is_sel { 3.5 } else { 1.5 },
-                t.fg,
+                l.promo_slot_w,
+                l.promo_slot_h,
+                12.0,
+                if is_sel { 3.5 } else { 2.0 },
+                if is_sel { t.fg } else { t.fg2 },
             );
             cache.draw_piece(
                 c,
                 Piece::new(app.pos.side, pk),
-                bx + (l.promo_slot - l.piece_px) * 0.5,
-                y0 + 8.0,
+                bx + (l.promo_slot_w - l.piece_px) * 0.5,
+                y0 + 10.0,
                 l.piece_px,
             );
             c.draw_text(
-                bx + l.promo_slot * 0.5,
-                y0 + l.promo_slot + 2.0,
+                bx + l.promo_slot_w * 0.5,
+                y0 + l.promo_slot_h - 18.0,
                 pk.san_letter(),
-                17.0,
+                l.promo_lbl_fsz,
                 FontWeight::Bold,
                 TextAlign::Center,
                 t.fg,
             );
         }
     }
+
+    // Native Checkmate / Stalemate / Draw Confirm Popup
+    app.result_popup.draw(c, t);
 }
