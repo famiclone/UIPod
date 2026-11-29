@@ -9,6 +9,8 @@ use std::ffi::{c_char, CStr, CString};
 use std::fs;
 use std::path::{Path, PathBuf};
 
+pub mod puzzle_kit;
+
 /// Magic identifier `"UIPP"` (`0x5549_5050`) stored in [`UIPodPluginDescriptor::magic`].
 pub const UIPOD_PLUGIN_MAGIC: u32 = 0x5549_5050;
 
@@ -727,11 +729,22 @@ impl<'a> MenuItem<'a> {
 /// Result returned when the native UIPod System Menu closes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MenuOutcome {
-    /// User activated row `index` with `A`.
+    /// User activated row `index` with `A` (or `LEFT` / `RIGHT` on an option row).
     Selected(usize),
-    /// User dismissed the menu with `B` or `MENU` to return to the plugin.
+    /// User dismissed the menu with `B`, `START`, or `MENU` to return to the plugin.
     Cancelled,
     /// System interrupt (Hold-`B` Home inside menu, USB connected, or poweroff) — save & exit immediately.
+    ForceExit,
+}
+
+/// Directional result returned by [`HostContext::show_menu_dir`] supporting `< Value >` `Left`/`Right` cycling.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MenuDirOutcome {
+    /// User pressed `A` (`dir = 0`), `RIGHT` (`dir = 1`), or `LEFT` (`dir = -1`) on row `index`.
+    Activated { index: usize, dir: i32 },
+    /// User dismissed the menu with `B`, `START`, or `MENU`.
+    Cancelled,
+    /// System interrupt (Hold-`B` Home, USB, or poweroff) — save & exit immediately.
     ForceExit,
 }
 
@@ -1232,8 +1245,22 @@ impl<'a> HostContext<'a> {
     /// Opens UIPod's native J2ME-style full-screen menu (`gui_synclist` + screen transitions)
     /// populated with `items`, initially highlighting `initial_sel`.
     pub fn show_menu(&self, title: &str, items: &[MenuItem<'_>], initial_sel: usize) -> MenuOutcome {
+        match self.show_menu_dir(title, items, initial_sel) {
+            MenuDirOutcome::Activated { index, .. } => MenuOutcome::Selected(index),
+            MenuDirOutcome::Cancelled => MenuOutcome::Cancelled,
+            MenuDirOutcome::ForceExit => MenuOutcome::ForceExit,
+        }
+    }
+
+    /// Opens UIPod's native full-screen system list menu supporting `< Value >` `Left` / `Right` cycling.
+    pub fn show_menu_dir(
+        &self,
+        title: &str,
+        items: &[MenuItem<'_>],
+        initial_sel: usize,
+    ) -> MenuDirOutcome {
         if items.is_empty() {
-            return MenuOutcome::Cancelled;
+            return MenuDirOutcome::Cancelled;
         }
         let c_title = sanitize_cstring(title);
         let c_labels: Vec<CString> = items.iter().map(|it| sanitize_cstring(it.label)).collect();
@@ -1257,12 +1284,25 @@ impl<'a> HostContext<'a> {
         let rc = unsafe {
             (self.api.show_menu)(c_title.as_ptr(), raw_items.as_ptr(), raw_items.len(), sel)
         };
-        if rc >= 0 {
-            MenuOutcome::Selected(rc as usize)
+        if rc >= 1000 {
+            MenuDirOutcome::Activated {
+                index: (rc - 1000) as usize,
+                dir: 1,
+            }
+        } else if rc >= 0 {
+            MenuDirOutcome::Activated {
+                index: rc as usize,
+                dir: 0,
+            }
+        } else if rc <= -1000 {
+            MenuDirOutcome::Activated {
+                index: (-1000 - rc) as usize,
+                dir: -1,
+            }
         } else if rc == -1 {
-            MenuOutcome::Cancelled
+            MenuDirOutcome::Cancelled
         } else {
-            MenuOutcome::ForceExit
+            MenuDirOutcome::ForceExit
         }
     }
 

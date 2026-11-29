@@ -9,7 +9,7 @@ use std::collections::HashMap;
 use std::ffi::{c_char, c_void, CStr, CString};
 use std::fs;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
@@ -48,7 +48,7 @@ use uipod_navidrome::{
     TpNavSongC,
 };
 
-use crate::c_bridge::with_bridge;
+use crate::runtime_state::{lookup_remote_track_info, with_runtime as with_bridge};
 use crate::storage::{
     clear_synced_remote_playlists, collect_local_videos, load_library_folders,
     save_synced_remote_playlist, write_atomic, HostPaths,
@@ -69,6 +69,22 @@ struct StoredDownloadItem {
 struct DownloadsShared {
     items: Vec<StoredDownloadItem>,
     shutting_down: bool,
+}
+
+#[derive(Default)]
+struct BatchProgressAtomics {
+    active: AtomicBool,
+    done: AtomicU32,
+    total: AtomicU32,
+}
+
+impl BatchProgressAtomics {
+    #[inline]
+    fn clear(&self) {
+        self.active.store(false, Ordering::Release);
+        self.done.store(0, Ordering::Release);
+        self.total.store(0, Ordering::Release);
+    }
 }
 
 // ============================================================================
@@ -93,8 +109,9 @@ pub struct ServicesManager {
     qr_poll_result: Arc<Mutex<Option<Result<String, String>>>>,
     last_qr_poll: Instant,
 
-    // Downloads worker
+    // Downloads worker + lock-free batch progress atomics
     dl_shared: Arc<(Mutex<DownloadsShared>, Condvar)>,
+    dl_atomics: Arc<BatchProgressAtomics>,
     dl_worker: Mutex<Option<std::thread::JoinHandle<()>>>,
 }
 
@@ -115,6 +132,7 @@ impl ServicesManager {
             }),
             Condvar::new(),
         ));
+        let dl_atomics = Arc::new(BatchProgressAtomics::default());
         let now = Instant::now();
         Self {
             paths,
@@ -132,6 +150,7 @@ impl ServicesManager {
             qr_poll_result: Arc::new(Mutex::new(None)),
             last_qr_poll: now,
             dl_shared,
+            dl_atomics,
             dl_worker: Mutex::new(None),
         }
     }
@@ -153,21 +172,29 @@ impl ServicesManager {
         init_remote_and_scrobble_engines(&self.paths);
 
         let initial_dl = load_downloads_tsv(&self.paths.data_dir.join("downloads.tsv"));
-        let has_queued = initial_dl
+        let queued_cnt = initial_dl
             .iter()
-            .any(|it| matches!(it.state, DownloadItemState::Queued));
+            .filter(|it| matches!(it.state, DownloadItemState::Queued))
+            .count() as u32;
+        let has_queued = queued_cnt > 0;
         {
             let mut st = self.dl_shared.0.lock().unwrap_or_else(|e| e.into_inner());
             if !st.shutting_down && st.items.is_empty() {
                 st.items = initial_dl;
+                if has_queued {
+                    self.dl_atomics.done.store(0, Ordering::Release);
+                    self.dl_atomics.total.store(queued_cnt, Ordering::Release);
+                    self.dl_atomics.active.store(true, Ordering::Release);
+                }
             }
         }
 
         let dl_bg = Arc::clone(&self.dl_shared);
+        let dl_atomics_bg = Arc::clone(&self.dl_atomics);
         let dl_paths = self.paths.clone();
         let dl_worker = std::thread::Builder::new()
             .name("uipod-dl-worker".to_string())
-            .spawn(move || downloads_worker_loop(dl_bg, dl_paths))
+            .spawn(move || downloads_worker_loop(dl_bg, dl_atomics_bg, dl_paths))
             .ok();
         *self.dl_worker.lock().unwrap_or_else(|e| e.into_inner()) = dl_worker;
         if has_queued {
@@ -631,34 +658,132 @@ impl ServicesManager {
     // ---- Offline Downloads Queue ----
 
     pub fn enqueue_download(&mut self, id: &str, title: &str) -> Result<(), String> {
-        self.ensure_initialized();
         if id.trim().is_empty() {
             return Err("Empty item ID".to_string());
         }
-        let (lock, cvar) = &*self.dl_shared;
-        let mut guard = lock.lock().map_err(|_| "Download queue lock error".to_string())?;
-        if let Some(existing) = guard.items.iter_mut().find(|it| it.id == id) {
-            if matches!(existing.state, DownloadItemState::Failed(_)) {
-                existing.state = DownloadItemState::Queued;
-                existing.cancelled.store(false, Ordering::Release);
-                save_downloads_tsv(&self.paths.data_dir.join("downloads.tsv"), &guard.items);
-                cvar.notify_one();
-            }
-            return Ok(());
-        }
-        guard.items.push(StoredDownloadItem {
-            id: id.to_string(),
-            title: if title.trim().is_empty() {
-                id.to_string()
-            } else {
-                title.to_string()
-            },
-            state: DownloadItemState::Queued,
-            cancelled: Arc::new(AtomicBool::new(false)),
-        });
-        save_downloads_tsv(&self.paths.data_dir.join("downloads.tsv"), &guard.items);
-        cvar.notify_one();
+        let _ = self.enqueue_download_batch(&[(id.to_string(), title.to_string())]);
         Ok(())
+    }
+
+    pub fn enqueue_download_batch(&mut self, items: &[(String, String)]) -> usize {
+        self.ensure_initialized();
+        if items.is_empty() {
+            return 0;
+        }
+        let (lock, cvar) = &*self.dl_shared;
+        let Ok(mut guard) = lock.lock() else {
+            return 0;
+        };
+        let was_active = guard.items.iter().any(|it| {
+            matches!(
+                it.state,
+                DownloadItemState::Queued | DownloadItemState::Downloading { .. }
+            )
+        });
+        let mut added = 0u32;
+        for (id, title) in items {
+            let clean_id = id.trim();
+            if clean_id.is_empty() {
+                continue;
+            }
+            if let Some(existing) = guard.items.iter_mut().find(|it| it.id == clean_id) {
+                if matches!(existing.state, DownloadItemState::Failed(_)) {
+                    existing.state = DownloadItemState::Queued;
+                    existing.cancelled.store(false, Ordering::Release);
+                    added += 1;
+                }
+                continue;
+            }
+            guard.items.push(StoredDownloadItem {
+                id: clean_id.to_string(),
+                title: if title.trim().is_empty() {
+                    clean_id.to_string()
+                } else {
+                    title.to_string()
+                },
+                state: DownloadItemState::Queued,
+                cancelled: Arc::new(AtomicBool::new(false)),
+            });
+            added += 1;
+        }
+
+        if added > 0 {
+            if !was_active {
+                self.dl_atomics.done.store(0, Ordering::Release);
+                self.dl_atomics.total.store(added, Ordering::Release);
+                self.dl_atomics.active.store(true, Ordering::Release);
+            } else {
+                self.dl_atomics.total.fetch_add(added, Ordering::AcqRel);
+                self.dl_atomics.active.store(true, Ordering::Release);
+            }
+            save_downloads_tsv(&self.paths.data_dir.join("downloads.tsv"), &guard.items);
+            cvar.notify_one();
+        }
+        added as usize
+    }
+
+    #[inline]
+    pub fn offline_download_progress(&self) -> Option<(u32, u32)> {
+        if !self.dl_atomics.active.load(Ordering::Acquire) {
+            return None;
+        }
+        let total = self.dl_atomics.total.load(Ordering::Acquire);
+        if total == 0 {
+            return None;
+        }
+        let done = self.dl_atomics.done.load(Ordering::Acquire).min(total);
+        Some((done, total))
+    }
+
+    pub fn cancel_all_active_downloads(&mut self) -> usize {
+        if !self.is_initialized() {
+            self.dl_atomics.clear();
+            return 0;
+        }
+        let mut guard = self.dl_shared.0.lock().unwrap_or_else(|e| e.into_inner());
+        let before = guard.items.len();
+        for it in &guard.items {
+            if matches!(
+                it.state,
+                DownloadItemState::Queued | DownloadItemState::Downloading { .. }
+            ) {
+                it.cancelled.store(true, Ordering::Release);
+            }
+        }
+        guard.items.retain(|it| {
+            !matches!(
+                it.state,
+                DownloadItemState::Queued | DownloadItemState::Downloading { .. }
+            )
+        });
+        let removed = before.saturating_sub(guard.items.len());
+        self.dl_atomics.clear();
+        if removed > 0 {
+            save_downloads_tsv(&self.paths.data_dir.join("downloads.tsv"), &guard.items);
+        }
+        removed
+    }
+
+    pub fn remove_offline_copy(&mut self, uri_or_id: &str) -> bool {
+        self.ensure_initialized();
+        let target_path = if let Some(info) = lookup_remote_track_info(uri_or_id) {
+            info.local_path
+        } else if uri_or_id.starts_with('/') {
+            uri_or_id.to_string()
+        } else {
+            return false;
+        };
+        if target_path.is_empty() || !Path::new(&target_path).is_file() {
+            return false;
+        }
+        if fs::remove_file(&target_path).is_ok() {
+            with_bridge(|rt| {
+                rt.remote_gen = rt.remote_gen.wrapping_add(1);
+            });
+            true
+        } else {
+            false
+        }
     }
 
     pub fn list_downloads(&self) -> (u32, u32, Vec<DownloadRow>) {
@@ -683,34 +808,36 @@ impl ServicesManager {
     }
 
     pub fn download_header_badge(&self) -> (bool, u32, u32) {
-        if !self.is_initialized() {
-            return (false, 0, 0);
+        match self.offline_download_progress() {
+            Some((done, total)) => (true, done, total),
+            None => (false, 0, 0),
         }
-        let guard = self.dl_shared.0.lock().unwrap_or_else(|e| e.into_inner());
-        let active = guard.items.iter().any(|it| {
-            matches!(
-                it.state,
-                DownloadItemState::Queued | DownloadItemState::Downloading { .. }
-            )
-        });
-        if !active {
-            return (false, 0, 0);
-        }
-        let total = guard.items.len() as u32;
-        let done = guard
-            .items
-            .iter()
-            .filter(|it| matches!(it.state, DownloadItemState::Done))
-            .count() as u32;
-        (true, done, total)
     }
 
     pub fn cancel_download(&mut self, idx: usize) {
         self.ensure_initialized();
         let mut guard = self.dl_shared.0.lock().unwrap_or_else(|e| e.into_inner());
         if idx < guard.items.len() {
+            let was_pending = matches!(
+                guard.items[idx].state,
+                DownloadItemState::Queued | DownloadItemState::Downloading { .. }
+            );
             guard.items[idx].cancelled.store(true, Ordering::Release);
             guard.items.remove(idx);
+            let still_active = guard.items.iter().any(|it| {
+                matches!(
+                    it.state,
+                    DownloadItemState::Queued | DownloadItemState::Downloading { .. }
+                )
+            });
+            if !still_active {
+                self.dl_atomics.clear();
+            } else if was_pending {
+                let cur_t = self.dl_atomics.total.load(Ordering::Acquire);
+                self.dl_atomics
+                    .total
+                    .store(cur_t.saturating_sub(1), Ordering::Release);
+            }
             save_downloads_tsv(&self.paths.data_dir.join("downloads.tsv"), &guard.items);
         }
     }
@@ -1684,7 +1811,11 @@ unsafe extern "C" fn dl_cancel_trampoline(ctx: *mut c_void) -> u8 {
     if flag.load(Ordering::Acquire) { 1 } else { 0 }
 }
 
-fn downloads_worker_loop(shared: Arc<(Mutex<DownloadsShared>, Condvar)>, paths: HostPaths) {
+fn downloads_worker_loop(
+    shared: Arc<(Mutex<DownloadsShared>, Condvar)>,
+    atomics: Arc<BatchProgressAtomics>,
+    paths: HostPaths,
+) {
     let tsv_path = paths.data_dir.join("downloads.tsv");
     loop {
         let next_job = {
@@ -1706,6 +1837,7 @@ fn downloads_worker_loop(shared: Arc<(Mutex<DownloadsShared>, Condvar)>, paths: 
                     let cancel = Arc::clone(&guard.items[pos].cancelled);
                     break Some((id, cancel));
                 }
+                atomics.clear();
                 match cvar.wait(guard) {
                     Ok(g) => guard = g,
                     Err(_) => return,
@@ -1717,12 +1849,28 @@ fn downloads_worker_loop(shared: Arc<(Mutex<DownloadsShared>, Condvar)>, paths: 
             continue;
         };
         let res = execute_single_download(&item_id, &cancel_flag);
+        if res.is_ok() {
+            with_bridge(|rt| {
+                rt.remote_gen = rt.remote_gen.wrapping_add(1);
+            });
+        }
         if let Ok(mut guard) = shared.0.lock() {
             if let Some(slot) = guard.items.iter_mut().find(|it| it.id == item_id) {
                 slot.state = match res {
                     Ok(()) => DownloadItemState::Done,
                     Err(e) => DownloadItemState::Failed(e),
                 };
+            }
+            let still_active = guard.items.iter().any(|it| {
+                matches!(
+                    it.state,
+                    DownloadItemState::Queued | DownloadItemState::Downloading { .. }
+                )
+            });
+            if still_active {
+                atomics.done.fetch_add(1, Ordering::AcqRel);
+            } else {
+                atomics.clear();
             }
             save_downloads_tsv(&tsv_path, &guard.items);
         }
@@ -1788,77 +1936,63 @@ fn execute_single_download(item_id: &str, cancel: &Arc<AtomicBool>) -> Result<()
         };
     }
 
-    // Check Navidrome & Jellyfin audio tracks
-    let (nav_arc, jf_arc) = with_bridge(|b| (Arc::clone(&b.nav_catalog), Arc::clone(&b.jf_catalog)));
-    if let Ok(nav) = nav_arc.lock() {
-        for r in &nav.tracks {
-            let p = nav.arena.get(r.path);
-            let sid = nav.arena.get(r.song_id);
-            if p == item_id || sid == item_id {
-                let c_lp = CString::new(p).unwrap_or_default();
-                let c_sid = CString::new(sid).unwrap_or_default();
-                let c_cov = CString::new(nav.arena.get(r.cover_id)).unwrap_or_default();
-                drop(nav);
-                let rc = unsafe {
-                    tp_navidrome_ensure_track_cached(
-                        c_lp.as_ptr(),
-                        c_sid.as_ptr(),
-                        c_cov.as_ptr(),
-                        Some(dl_cancel_trampoline),
-                        cancel_ptr,
-                        err.as_mut_ptr(),
-                        err.len(),
-                    )
-                };
-                if rc == 0 {
-                    unsafe {
-                        let _ = tp_navidrome_pin_track(c_lp.as_ptr());
-                    }
-                    return Ok(());
-                }
+    // Check Navidrome & Jellyfin audio tracks (`O(1)` lookup)
+    if let Some(info) = lookup_remote_track_info(item_id) {
+        if info.is_jellyfin {
+            let c_lp = CString::new(info.local_path).unwrap_or_default();
+            let c_sid = CString::new(info.song_id).unwrap_or_default();
+            let c_suf = CString::new(info.suffix).unwrap_or_default();
+            let c_cov = CString::new(info.cover_id).unwrap_or_default();
+            let rc = unsafe {
+                tp_jellyfin_ensure_audio_cached(
+                    c_lp.as_ptr(),
+                    c_sid.as_ptr(),
+                    c_suf.as_ptr(),
+                    c_cov.as_ptr(),
+                    1,
+                    Some(dl_cancel_trampoline),
+                    cancel_ptr,
+                    err.as_mut_ptr(),
+                    err.len(),
+                )
+            };
+            return if rc == 0 {
+                Ok(())
+            } else {
                 let e = c_char_arr_str(&err);
-                return Err(if e.is_empty() {
+                Err(if e.is_empty() {
                     "Download failed".to_string()
                 } else {
                     e
-                });
-            }
-        }
-    }
-
-    if let Ok(jf) = jf_arc.lock() {
-        for r in &jf.tracks {
-            let p = jf.arena.get(r.path);
-            let sid = jf.arena.get(r.song_id);
-            if p == item_id || sid == item_id {
-                let c_lp = CString::new(p).unwrap_or_default();
-                let c_sid = CString::new(sid).unwrap_or_default();
-                let c_suf = CString::new(jf.arena.get(r.suffix)).unwrap_or_default();
-                let c_cov = CString::new(jf.arena.get(r.cover_id)).unwrap_or_default();
-                drop(jf);
-                let rc = unsafe {
-                    tp_jellyfin_ensure_audio_cached(
-                        c_lp.as_ptr(),
-                        c_sid.as_ptr(),
-                        c_suf.as_ptr(),
-                        c_cov.as_ptr(),
-                        1,
-                        Some(dl_cancel_trampoline),
-                        cancel_ptr,
-                        err.as_mut_ptr(),
-                        err.len(),
-                    )
-                };
-                if rc == 0 {
-                    return Ok(());
+                })
+            };
+        } else {
+            let c_lp = CString::new(info.local_path).unwrap_or_default();
+            let c_sid = CString::new(info.song_id).unwrap_or_default();
+            let c_cov = CString::new(info.cover_id).unwrap_or_default();
+            let rc = unsafe {
+                tp_navidrome_ensure_track_cached(
+                    c_lp.as_ptr(),
+                    c_sid.as_ptr(),
+                    c_cov.as_ptr(),
+                    Some(dl_cancel_trampoline),
+                    cancel_ptr,
+                    err.as_mut_ptr(),
+                    err.len(),
+                )
+            };
+            if rc == 0 {
+                unsafe {
+                    let _ = tp_navidrome_pin_track(c_lp.as_ptr());
                 }
-                let e = c_char_arr_str(&err);
-                return Err(if e.is_empty() {
-                    "Download failed".to_string()
-                } else {
-                    e
-                });
+                return Ok(());
             }
+            let e = c_char_arr_str(&err);
+            return Err(if e.is_empty() {
+                "Download failed".to_string()
+            } else {
+                e
+            });
         }
     }
 

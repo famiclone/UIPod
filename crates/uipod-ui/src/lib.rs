@@ -306,6 +306,10 @@ pub struct NowPlayingState<'a> {
     pub dj_progress: f32,
     /// `true` right at the `p = 0.50` Bass Swap downbeat (inverts the 4-shade pill briefly).
     pub dj_bass_swap_flash: bool,
+    /// `true` while an uncached remote stream is prefilling/fetching before PCM frames flow.
+    pub is_buffering: bool,
+    /// Normalized `0.0..=1.0` animation phase for the indeterminate buffering sweep.
+    pub buffering_phase: f32,
 }
 
 /// Single keycap in the on-screen QWERTY keyboard.

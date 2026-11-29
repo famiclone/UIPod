@@ -15,7 +15,7 @@ export const STRINGS: Record<Lang, Record<string, string>> = {
     hero_eyebrow: 'TRIMUI BRICK (TG5040) · ANDROID HANDHELDS (ARM64) · NEXTUI',
     hero_title: 'UIPod for Retro Handhelds',
     hero_sub:
-      'An iPod Mini-inspired offline, Navidrome, and Jellyfin media player for TrimUI Brick (NextUI) and Android retro handhelds (Retroid, Odin, Anbernic, Ayaneo). Built on a customized Rockbox core with a pure-Rust GPU interface — try the WebAssembly build directly in your browser.',
+      'An iPod Mini-inspired offline, Navidrome, and Jellyfin media player for TrimUI Brick (NextUI) and Android retro handhelds (Retroid, Odin, Anbernic, Ayaneo). Powered by a pure-Rust audio, DJ, and GPU UI engine — try the WebAssembly build directly in your browser.',
     hero_badge_wasm: 'WASM · WEBGL2',
     hero_hint: 'Click the device buttons, use Arrow keys + Enter/Esc, or connect a gamepad.',
     btn_fullscreen: 'Fullscreen',
@@ -77,7 +77,7 @@ export const STRINGS: Record<Lang, Record<string, string>> = {
       '10-band Graphic EQ, offline AutoEQ headphone profiles, Direct DAC & Headphone Warmth tuning, Dual-Deck Smart DJ Crossfade (Vinyl & Master Tempo sync with Bass Swap), Speed stretch, Walkman Tape Mode, Reverb, Ping-Pong Delay, Chorus, and Flanger.',
     f_plg_title: '4-Shade E-Book Reader & Games',
     f_plg_desc:
-      'Built-in .epub, .fb2 & .mobi reader with chapters, footnotes, dithered illustrations & Sans/Serif fonts, plus 60 FPS games & tools: DJ Mixer, Beat Stack, Music Quiz, Sound Racer, Pulsar Vanguard, Tetris, Snake, Brick Breaker, 2048, Stopwatch & LCD Plasma.',
+      'Built-in .epub, .fb2 & .mobi reader with chapters, footnotes, dithered illustrations & Sans/Serif fonts, plus 60 FPS games & tools: DJ Mixer, Beat Stack, Music Quiz, Sound Racer, Pulsar Vanguard, Solitaire, Chess, Sudoku, Nonograms, Mahjong, Tetris, Snake, Brick Breaker, 2048, Stopwatch & LCD Plasma.',
     sec_ctrl_title: 'Controls',
     sec_inst_title: 'Installation',
     inst_brick_title: 'TrimUI Brick / Hammer (NextUI)',
@@ -102,7 +102,7 @@ export const STRINGS: Record<Lang, Record<string, string>> = {
     hero_eyebrow: 'TRIMUI BRICK (TG5040) · ANDROID-КОНСОЛІ (ARM64) · NEXTUI',
     hero_title: 'UIPod для портативних консолей',
     hero_sub:
-      'Медіаплеєр у стилі iPod Mini для локальної бібліотеки, Navidrome та Jellyfin під TrimUI Brick (NextUI) та Android-консолі (Retroid, Odin, Anbernic, Ayaneo). Побудований на модифікованому ядрі Rockbox і GPU-інтерфейсі на Rust — спробуйте WebAssembly-збірку прямо в браузері.',
+      'Медіаплеєр у стилі iPod Mini для локальної бібліотеки, Navidrome та Jellyfin під TrimUI Brick (NextUI) та Android-консолі (Retroid, Odin, Anbernic, Ayaneo). Побудований на нативному Rust аудіо-, DJ- та GPU-рушії — спробуйте WebAssembly-збірку прямо в браузері.',
     hero_badge_wasm: 'WASM · WEBGL2',
     hero_hint: 'Натискайте кнопки на пристрої, стрілки + Enter/Esc або підключіть геймпад.',
     btn_fullscreen: 'На весь екран',
@@ -164,7 +164,7 @@ export const STRINGS: Record<Lang, Record<string, string>> = {
       '10-смуговий графічний EQ, офлайн-база AutoEQ, Direct DAC та теплота навушників, Dual-Deck Smart DJ Crossfade (Vinyl і Master Tempo з Bass Swap), розтягування Speed, емуляція касетної деки, Reverb, Ping-Pong Delay, Chorus і Flanger.',
     f_plg_title: '4-відтінкова Читалка та Ігри',
     f_plg_desc:
-      'Вбудована читалка .epub, .fb2 і .mobi з розділами, виносками, ілюстраціями та вибором шрифту Sans/Serif, а також 60 FPS ігри й утиліти: DJ Мікшер, Beat Stack, Music Quiz, Sound Racer, Pulsar Vanguard, Tetris, Snake, Brick Breaker, 2048, Stopwatch та LCD Plasma.',
+      'Вбудована читалка .epub, .fb2 і .mobi з розділами, виносками, ілюстраціями та вибором шрифту Sans/Serif, а також 60 FPS ігри й утиліти: DJ Мікшер, Beat Stack, Music Quiz, Sound Racer, Pulsar Vanguard, Пасьянс, Шахи, Судоку, Нонограми, Маджонг, Tetris, Snake, Brick Breaker, 2048, Stopwatch та LCD Plasma.',
     sec_ctrl_title: 'Керування',
     sec_inst_title: 'Встановлення',
     inst_brick_title: 'TrimUI Brick / Hammer (NextUI)',

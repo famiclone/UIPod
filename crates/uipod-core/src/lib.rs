@@ -41,11 +41,11 @@ pub use filetypes::{
     PLAYABLE_AUDIO_EXTENSIONS,
 };
 pub use host::{
-    btn, AudioSinkKind, AudioTelemetry, AutoEqEntry, BackgroundTaskStatus, DownloadItemState,
-    DownloadRow, EqPresetItem, FsEntry, FsEntryKind, HostModalRequest, InProcessPluginStep,
-    LastFmState, LibrarySongFilter, ListenBrainzState, MediaSource, PlatformHost, PlaylistSummary,
-    PluginListEntry, ServerConfig, SoundFontEntry, TrackItem, TvEpisodeItem, TvSeasonItem,
-    TvShowItem, VideoItem, VideoPlaybackState,
+    btn, ArtistAlbumItem, AudioSinkKind, AudioTelemetry, AutoEqEntry, BackgroundTaskStatus,
+    DownloadItemState, DownloadRow, EqPresetItem, FsEntry, FsEntryKind, HostModalRequest,
+    InProcessPluginStep, LastFmState, LibrarySongFilter, ListenBrainzState, MediaSource,
+    PlatformHost, PlaylistSummary, PluginListEntry, ServerConfig, SoundFontEntry, TrackItem,
+    TvEpisodeItem, TvSeasonItem, TvShowItem, VideoItem, VideoPlaybackState,
 };
 pub use i18n::{
     main_menu_label, t, Lang, MainMenuId, StrKey, ALL_MAIN_TOGGLES, AUDIO_QUALITY_EN,
@@ -306,9 +306,16 @@ FILE \"SideA.flac\" WAVE\r\n\
         deleted_playlists: Vec<String>,
         fs_entries: Vec<FsEntry>,
         dir_map: std::collections::HashMap<String, Vec<FsEntry>>,
+        artists: Vec<String>,
         albums: Vec<String>,
+        artist_albums: std::collections::HashMap<String, Vec<ArtistAlbumItem>>,
         songs: Vec<TrackItem>,
         eq_presets: Vec<(String, String, [EqBandSetting; 10], i16)>,
+        remote_playlists: std::collections::HashSet<String>,
+        pinned_batches: Vec<Vec<(String, String)>>,
+        removed_offline_uris: Vec<Vec<String>>,
+        dl_progress: Option<(u32, u32)>,
+        cancel_all_count: usize,
     }
 
     impl PlatformHost for MockNativeHost {
@@ -420,11 +427,35 @@ FILE \"SideA.flac\" WAVE\r\n\
             }
             Ok(self.fs_entries.clone())
         }
-        fn library_albums(&mut self, _artist_filter: Option<&str>) -> Vec<String> {
+        fn library_artists(&mut self) -> Vec<String> {
+            self.artists.clone()
+        }
+        fn library_albums(&mut self, artist_filter: Option<&str>) -> Vec<String> {
+            if let Some(a) = artist_filter {
+                if let Some(list) = self.artist_albums.get(a) {
+                    return list.iter().map(|it| it.title.clone()).collect();
+                }
+            }
             self.albums.clone()
         }
+        fn library_artist_albums(&mut self, artist: &str) -> Vec<ArtistAlbumItem> {
+            self.artist_albums
+                .get(artist)
+                .cloned()
+                .unwrap_or_else(|| {
+                    self.albums
+                        .iter()
+                        .map(|t| ArtistAlbumItem {
+                            title: t.clone(),
+                            year: 0,
+                            track_count: 0,
+                        })
+                        .collect()
+                })
+        }
         fn library_songs(&mut self, filter: &LibrarySongFilter) -> Vec<TrackItem> {
-            self.songs
+            let mut out: Vec<TrackItem> = self
+                .songs
                 .iter()
                 .filter(|t| {
                     filter.artist.as_ref().map_or(true, |a| &t.artist == a)
@@ -432,7 +463,11 @@ FILE \"SideA.flac\" WAVE\r\n\
                         && filter.genre.as_ref().map_or(true, |g| &t.genre == g)
                 })
                 .cloned()
-                .collect()
+                .collect();
+            if filter.album.is_some() {
+                out.sort_by_key(|t| (t.disc_num, t.track_num, t.title.clone()));
+            }
+            out
         }
         fn list_playlists(&mut self) -> Vec<PlaylistSummary> {
             let mut out = Vec::new();
@@ -442,10 +477,49 @@ FILE \"SideA.flac\" WAVE\r\n\
                     id: name.clone(),
                     name: name.clone(),
                     track_count: len,
-                    is_remote: false,
+                    is_remote: self.remote_playlists.contains(name),
                 });
             }
             out
+        }
+        fn offline_pin_batch(&mut self, items: &[(String, String)]) -> usize {
+            self.pinned_batches.push(items.to_vec());
+            let total = items.len() as u32;
+            if total > 0 {
+                self.dl_progress = Some((0, total));
+            }
+            items.len()
+        }
+        fn remove_offline_copy(&mut self, uri: &str) -> bool {
+            let mut removed = false;
+            for s in &mut self.songs {
+                if s.uri == uri {
+                    s.is_cached = false;
+                    removed = true;
+                }
+            }
+            for v in self.playlist_items.values_mut() {
+                for s in v {
+                    if s.uri == uri {
+                        s.is_cached = false;
+                        removed = true;
+                    }
+                }
+            }
+            self.removed_offline_uris.push(vec![uri.to_string()]);
+            removed
+        }
+        fn offline_download_progress(&self) -> Option<(u32, u32)> {
+            self.dl_progress
+        }
+        fn cancel_all_downloads(&mut self) -> usize {
+            self.cancel_all_count += 1;
+            let rem = self
+                .dl_progress
+                .map(|(d, t)| t.saturating_sub(d) as usize)
+                .unwrap_or(0);
+            self.dl_progress = None;
+            rem
         }
         fn list_eq_presets(&mut self) -> Vec<EqPresetItem> {
             self.eq_presets
@@ -657,9 +731,9 @@ FILE \"SideA.flac\" WAVE\r\n\
         app.jump_to_screen("main", &mut host, None, None);
         tap(&mut app, &mut host, btn::SDK_MENU); // Verify 0x0001_0000 SDK_MENU normalization too!
         assert!(matches!(app.stack.last(), Some(Screen::SettingsMenu { .. })));
-        // Row 9 on Brick = Minimize to Background, Row 10 = Quit UIPod
+        // Row 8 on Brick = Minimize to Background, Row 9 = Quit UIPod
         if let Some(Screen::SettingsMenu { sel }) = app.stack.last_mut() {
-            *sel = 9;
+            *sel = 8;
         }
         tap(&mut app, &mut host, btn::A);
         assert_eq!(
@@ -667,7 +741,7 @@ FILE \"SideA.flac\" WAVE\r\n\
             HostModalRequest::MinimizeToBackground
         );
         if let Some(Screen::SettingsMenu { sel }) = app.stack.last_mut() {
-            *sel = 10;
+            *sel = 9;
         }
         tap(&mut app, &mut host, btn::A);
         assert_eq!(
@@ -1158,6 +1232,7 @@ FILE \"SideA.flac\" WAVE\r\n\
         // 1. Start playback on Album (`5` tracks) at Track 2 (`sel = 1`)
         app.push_screen(
             Screen::AlbumSongs {
+                artist: None,
                 album: "Discovery".to_string(),
                 sel: 1,
             },
@@ -1650,5 +1725,329 @@ FILE \"SideA.flac\" WAVE\r\n\
             ]
         );
         assert_eq!(app.settings.dsp.speed_permille, 62);
+    }
+
+    #[test]
+    fn artists_albums_tracks_two_level_hierarchy() {
+        let mut host = MockNativeHost {
+            artists: vec!["Boards of Canada".to_string()],
+            albums: vec![
+                "Music Has the Right to Children".to_string(),
+                "Geogaddi".to_string(),
+            ],
+            ..Default::default()
+        };
+        host.artist_albums.insert(
+            "Boards of Canada".to_string(),
+            vec![
+                ArtistAlbumItem {
+                    title: "Music Has the Right to Children".to_string(),
+                    year: 1998,
+                    track_count: 3,
+                },
+                ArtistAlbumItem {
+                    title: "Geogaddi".to_string(),
+                    year: 2002,
+                    track_count: 3,
+                },
+            ],
+        );
+        // Seed 6 tracks (intentionally out of track_num order in Album A to verify disc/track ordering)
+        for (id, album, disc_num, track_num, title) in [
+            ("a3", "Music Has the Right to Children", 1, 3, "Roygbiv"),
+            ("a1", "Music Has the Right to Children", 1, 1, "Wildlife Analysis"),
+            ("a2", "Music Has the Right to Children", 1, 2, "An Eagle in Your Mind"),
+            ("b1", "Geogaddi", 1, 1, "Music Is Math"),
+            ("b2", "Geogaddi", 1, 2, "Gyroscope"),
+            ("b3", "Geogaddi", 1, 3, "1969"),
+        ] {
+            host.songs.push(TrackItem {
+                id: id.into(),
+                uri: format!("/Music/{id}.flac"),
+                title: title.into(),
+                artist: "Boards of Canada".into(),
+                album: album.into(),
+                disc_num,
+                track_num,
+                duration_ms: 180_000,
+                codec: "FLAC".into(),
+                ..Default::default()
+            });
+        }
+
+        let mut app = UIPodApp::from_host(&mut host);
+        app.push_screen(Screen::Artists { sel: 0 }, &mut host, None);
+
+        // Press A on Artist -> pushes `Screen::ArtistAlbums` (`[All Songs, Album A, Album B]`)
+        tap(&mut app, &mut host, btn::A);
+        assert!(matches!(
+            app.stack.last(),
+            Some(Screen::ArtistAlbums { artist, sel: 0 }) if artist == "Boards of Canada"
+        ));
+        let rows = app.artist_albums_items_summary("Boards of Canada", &mut host);
+        assert_eq!(
+            rows,
+            vec![
+                ("All Songs".to_string(), "6".to_string()),
+                (
+                    "Music Has the Right to Children".to_string(),
+                    "1998 · 3".to_string()
+                ),
+                ("Geogaddi".to_string(), "2002 · 3".to_string()),
+            ]
+        );
+
+        // Select Row 1 (`Music Has the Right to Children`) -> opens `Screen::AlbumSongs` with 3 ordered tracks
+        tap(&mut app, &mut host, btn::DOWN);
+        tap(&mut app, &mut host, btn::A);
+        match app.stack.last() {
+            Some(Screen::AlbumSongs {
+                artist: Some(a),
+                album,
+                sel: 0,
+            }) => {
+                assert_eq!(a, "Boards of Canada");
+                assert_eq!(album, "Music Has the Right to Children");
+                let songs = host.library_songs(&LibrarySongFilter {
+                    artist: Some(a.clone()),
+                    album: Some(album.clone()),
+                    genre: None,
+                });
+                let titles: Vec<&str> = songs.iter().map(|s| s.title.as_str()).collect();
+                assert_eq!(
+                    titles,
+                    vec!["Wildlife Analysis", "An Eagle in Your Mind", "Roygbiv"]
+                );
+            }
+            other => panic!("expected Screen::AlbumSongs, got {:?}", other.map(|_| ())),
+        }
+
+        // Back to `ArtistAlbums` -> select Row 0 (`All Songs`) -> opens `Screen::ArtistSongs` with all 6 tracks
+        tap(&mut app, &mut host, btn::B);
+        tap(&mut app, &mut host, btn::UP);
+        tap(&mut app, &mut host, btn::A);
+        assert!(matches!(
+            app.stack.last(),
+            Some(Screen::ArtistSongs { artist, sel: 0 }) if artist == "Boards of Canada"
+        ));
+        let all_songs = host.library_songs(&LibrarySongFilter {
+            artist: Some("Boards of Canada".into()),
+            album: None,
+            genre: None,
+        });
+        assert_eq!(all_songs.len(), 6);
+    }
+
+    #[test]
+    fn settings_menus_exact_layout_sources_display_power_root() {
+        let mut host = MockNativeHost {
+            brick: true,
+            ..Default::default()
+        };
+        let mut app = UIPodApp::from_host(&mut host);
+
+        // 1. Root `Settings` does NOT contain `"Offline Mode"`
+        let root_labels: Vec<String> = app
+            .settings_menu_items_summary(&host)
+            .into_iter()
+            .map(|(l, _)| l)
+            .collect();
+        assert!(
+            !root_labels.iter().any(|l| l == "Offline Mode"),
+            "Root Settings must NOT contain Offline Mode: {:?}",
+            root_labels
+        );
+
+        // 2. `Settings -> Sources` does NOT contain `"Active Source"` and starts with `"Offline Mode"`
+        let sources_labels: Vec<String> = app
+            .sources_menu_items_summary(&host)
+            .into_iter()
+            .map(|(l, _)| l)
+            .collect();
+        assert!(
+            !sources_labels.iter().any(|l| l == "Active Source"),
+            "Settings -> Sources must NOT contain Active Source: {:?}",
+            sources_labels
+        );
+        assert_eq!(sources_labels.first().map(String::as_str), Some("Offline Mode"));
+
+        // 3. `Brightness` and `Display Poweroff` live in `Settings -> Display`, NOT `Settings -> Power`
+        let display_labels: Vec<String> = app
+            .display_menu_items_summary()
+            .into_iter()
+            .map(|(l, _)| l)
+            .collect();
+        assert!(display_labels.iter().any(|l| l == "Brightness"));
+        assert!(display_labels.iter().any(|l| l == "Display Poweroff"));
+
+        let power_labels: Vec<String> = app
+            .power_menu_items_summary(&host)
+            .into_iter()
+            .map(|(l, _)| l)
+            .collect();
+        assert!(!power_labels.iter().any(|l| l == "Brightness"));
+        assert!(!power_labels.iter().any(|l| l == "Display Poweroff"));
+
+        // Verify `Brightness` & `Display Poweroff` controls work inside `Settings -> Display`
+        let br_idx = display_labels
+            .iter()
+            .position(|l| l == "Brightness")
+            .unwrap();
+        let dp_idx = display_labels
+            .iter()
+            .position(|l| l == "Display Poweroff")
+            .unwrap();
+        let br0 = app.display_menu_items_summary()[br_idx].1.clone();
+        app.push_screen(Screen::DisplayMenu { sel: br_idx }, &mut host, None);
+        tap(&mut app, &mut host, btn::RIGHT);
+        assert_ne!(app.display_menu_items_summary()[br_idx].1, br0);
+
+        if let Some(Screen::DisplayMenu { sel }) = app.stack.last_mut() {
+            *sel = dp_idx;
+        }
+        let dp0 = app.display_menu_items_summary()[dp_idx].1.clone();
+        tap(&mut app, &mut host, btn::RIGHT);
+        assert_ne!(app.display_menu_items_summary()[dp_idx].1, dp0);
+    }
+
+    #[test]
+    fn navidrome_buffering_ui_batch_download_and_sources_live_progress() {
+        let mut host = MockNativeHost {
+            brick: true,
+            artists: vec!["Tycho".to_string()],
+            albums: vec!["Dive".to_string()],
+            ..Default::default()
+        };
+        host.artist_albums.insert(
+            "Tycho".to_string(),
+            vec![ArtistAlbumItem {
+                title: "Dive".to_string(),
+                year: 2011,
+                track_count: 2,
+            }],
+        );
+        let nd1 = TrackItem {
+            id: "nd:1".into(),
+            uri: "navidrome://t1.flac".into(),
+            title: "A Walk".into(),
+            artist: "Tycho".into(),
+            album: "Dive".into(),
+            duration_ms: 316_000,
+            is_remote: true,
+            is_cached: false,
+            ..Default::default()
+        };
+        let nd2 = TrackItem {
+            id: "nd:2".into(),
+            uri: "navidrome://t2.flac".into(),
+            title: "Hours".into(),
+            artist: "Tycho".into(),
+            album: "Dive".into(),
+            duration_ms: 344_000,
+            is_remote: true,
+            is_cached: false,
+            ..Default::default()
+        };
+        host.songs = vec![nd1.clone(), nd2.clone()];
+        host.created_playlists.push("Subsonic Chill".to_string());
+        host.remote_playlists.insert("Subsonic Chill".to_string());
+        host.playlist_items
+            .insert("Subsonic Chill".to_string(), vec![nd1.clone(), nd2.clone()]);
+
+        let mut app = UIPodApp::from_host(&mut host);
+
+        // 1. Buffering UI indicator in `Now Playing` (`EN` & `UK`) + instant skip/back responsiveness
+        app.start_playback_from_source(&host.songs.clone(), 0, 0, false, None, &mut host);
+        host.tel.is_buffering = true;
+        app.sync_from_telemetry(host.tel.clone());
+        app.jump_to_screen("now_playing", &mut host, None, None);
+        let (_, _, _, is_buf_en, status_en) = app.now_playing_status_summary();
+        assert!(is_buf_en);
+        assert_eq!(status_en, "Buffering...");
+
+        app.set_language(true, &mut host);
+        let (_, _, _, is_buf_uk, status_uk) = app.now_playing_status_summary();
+        assert!(is_buf_uk);
+        assert_eq!(status_uk, "Підвантаження...");
+        app.set_language(false, &mut host);
+
+        // Skipping `Right` while buffering responds immediately without blocking
+        tap(&mut app, &mut host, btn::RIGHT);
+        assert_eq!(host.tel.queue_index, 1);
+        // Once stream_prepare finishes, `is_buffering` clears
+        host.tel.is_buffering = false;
+        app.sync_from_telemetry(host.tel.clone());
+        let (_, _, _, is_buf_done, status_done) = app.now_playing_status_summary();
+        assert!(!is_buf_done);
+        assert!(status_done.is_empty());
+
+        // 2. `Library -> Artists` -> `Hold A` -> `Download` enqueues uncached remote tracks in batch!
+        app.push_screen(Screen::Artists { sel: 0 }, &mut host, None);
+        app.button_long_press(btn::A, &mut host, None);
+        let artist_ctx = app.top_context_menu_items_summary(&mut host);
+        assert!(
+            artist_ctx.iter().any(|(l, _)| l == "Download"),
+            "Artist Hold-A context menu must include Download: {:?}",
+            artist_ctx
+        );
+        let dl_pos = artist_ctx.iter().position(|(l, _)| l == "Download").unwrap();
+        for _ in 0..dl_pos {
+            tap(&mut app, &mut host, btn::DOWN);
+        }
+        tap(&mut app, &mut host, btn::A);
+        assert_eq!(host.pinned_batches.len(), 1);
+        assert_eq!(host.pinned_batches[0].len(), 2);
+
+        // 3. `Settings -> Sources` displays live `Downloading` -> `1 / 2` row and cancels on `A`!
+        host.dl_progress = Some((1, 2));
+        let src_rows = app.sources_menu_items_summary(&host);
+        assert_eq!(
+            src_rows[1],
+            ("Downloading".to_string(), "1 / 2".to_string())
+        );
+
+        app.push_screen(Screen::SourcesMenu { sel: 1 }, &mut host, None);
+        tap(&mut app, &mut host, btn::A); // cancels active batch!
+        assert_eq!(host.cancel_all_count, 1);
+        assert_eq!(host.dl_progress, None);
+        let src_rows_after = app.sources_menu_items_summary(&host);
+        assert!(!src_rows_after.iter().any(|(l, _)| l == "Downloading"));
+
+        // 4. `Library -> Albums` -> `Hold A` -> includes `Download`
+        app.push_screen(Screen::Albums { sel: 0 }, &mut host, None);
+        app.button_long_press(btn::A, &mut host, None);
+        let album_ctx = app.top_context_menu_items_summary(&mut host);
+        assert!(
+            album_ctx.iter().any(|(l, _)| l == "Download"),
+            "Album Hold-A context menu must include Download: {:?}",
+            album_ctx
+        );
+        tap(&mut app, &mut host, btn::B);
+
+        // 5. `Playlists` -> `Hold A` on remote/hybrid playlist -> includes `Download` and pins batch!
+        app.push_screen(Screen::Playlists { sel: 2 }, &mut host, None);
+        app.button_long_press(btn::A, &mut host, None);
+        let pl_ctx = app.top_context_menu_items_summary(&mut host);
+        assert!(
+            pl_ctx.iter().any(|(l, _)| l == "Download"),
+            "Playlist Hold-A context menu must include Download: {:?}",
+            pl_ctx
+        );
+        let pl_dl_pos = pl_ctx.iter().position(|(l, _)| l == "Download").unwrap();
+        for _ in 0..pl_dl_pos {
+            tap(&mut app, &mut host, btn::DOWN);
+        }
+        tap(&mut app, &mut host, btn::A);
+        assert_eq!(host.pinned_batches.len(), 2);
+        assert_eq!(host.pinned_batches[1].len(), 2);
+
+        // When 100% of remote tracks in the container are cached, context menu offers `Remove Offline Copy`
+        for s in &mut host.songs {
+            s.is_cached = true;
+        }
+        app.push_screen(Screen::Albums { sel: 0 }, &mut host, None);
+        app.button_long_press(btn::A, &mut host, None);
+        let cached_ctx = app.top_context_menu_items_summary(&mut host);
+        assert!(cached_ctx.iter().any(|(l, _)| l == "Remove Offline Copy"));
     }
 }

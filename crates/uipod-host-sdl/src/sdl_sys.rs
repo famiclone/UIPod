@@ -15,11 +15,16 @@ use uipod_ui::{UiEngine, VizEngine};
     any(test, not(any(target_os = "linux", target_os = "android"))),
     allow(unused_imports)
 )]
-use crate::c_bridge::{
-    c_audio_notify_nextui_settings_changed, c_audio_set_hp35_jack, c_hw_backlight_off,
-    c_hw_backlight_on, c_hw_complete_wake, c_hw_is_panel_dark, c_hw_take_woke_flag,
-    set_analog_sticks_atomic, set_drawable_size_atomic,
+use crate::hw_bridge::{
+    hw_backlight_off as c_hw_backlight_off, hw_backlight_on as c_hw_backlight_on,
+    hw_complete_wake as c_hw_complete_wake, hw_is_panel_dark as c_hw_is_panel_dark,
+    hw_take_woke_flag as c_hw_take_woke_flag, set_drawable_size_atomic,
 };
+#[cfg_attr(
+    any(test, not(any(target_os = "linux", target_os = "android"))),
+    allow(unused_imports)
+)]
+use crate::runtime_state::{active_engine, set_analog_sticks_atomic};
 use crate::daemon::read_brick_hold_locked;
 
 pub const LOGICAL_W: u32 = 1024;
@@ -714,7 +719,9 @@ mod linux_hw_watch {
                             if ioctl(fd, EVIOCGSW_8, sw_bits.as_mut_ptr()) >= 0 {
                                 let ins = (sw_bits[0] & (1u8 << SW_HEADPHONE_INSERT)) != 0;
                                 self.jack_plugged = ins;
-                                c_audio_set_hp35_jack(ins);
+                                if let Some(eng) = active_engine() {
+                                    eng.set_hp35_jack(ins);
+                                }
                             }
                         }
 
@@ -794,7 +801,9 @@ mod linux_hw_watch {
                     }
                 }
                 if changed {
-                    c_audio_notify_nextui_settings_changed();
+                    if let Some(eng) = active_engine() {
+                        eng.notify_nextui_settings_changed();
+                    }
                 }
                 if need_input_rescan {
                     self.rescan_evdev();
@@ -823,7 +832,9 @@ mod linux_hw_watch {
                         let inserted = ev.value != 0;
                         let was_plugged = self.jack_plugged;
                         self.jack_plugged = inserted;
-                        c_audio_set_hp35_jack(inserted);
+                        if let Some(eng) = active_engine() {
+                            eng.set_hp35_jack(inserted);
+                        }
                         if was_plugged && !inserted {
                             out.jack_unplugged_pause = true;
                         }

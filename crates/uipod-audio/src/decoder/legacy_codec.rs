@@ -896,11 +896,39 @@ impl LegacyCodecRunner {
             ));
         }
 
-        let file_opt = if !track_path.is_empty() && Path::new(track_path).is_file() {
+        let mut detected_freq: u32 = 44_100;
+        let mut file_opt = if !track_path.is_empty() && Path::new(track_path).is_file() {
             File::open(track_path).ok()
         } else {
             None
         };
+        if let Some(ref mut f) = file_opt {
+            let mut hdr_probe = [0u8; 24];
+            if let Ok(n) = f.read(&mut hdr_probe) {
+                if n >= 12 && hdr_probe[0] == 0x80 {
+                    let sr = u32::from_be_bytes([
+                        hdr_probe[8],
+                        hdr_probe[9],
+                        hdr_probe[10],
+                        hdr_probe[11],
+                    ]);
+                    if (8_000..=192_000).contains(&sr) {
+                        detected_freq = sr;
+                    }
+                } else if n >= 14 && &hdr_probe[0..4] == b"TTA1" {
+                    let sr = u32::from_le_bytes([
+                        hdr_probe[10],
+                        hdr_probe[11],
+                        hdr_probe[12],
+                        hdr_probe[13],
+                    ]);
+                    if (8_000..=192_000).contains(&sr) {
+                        detected_freq = sr;
+                    }
+                }
+            }
+            let _ = f.seek(SeekFrom::Start(0));
+        }
         let file_len = file_opt
             .as_ref()
             .and_then(|f| f.metadata().ok())
@@ -947,6 +975,7 @@ impl LegacyCodecRunner {
                 id3.path[copy_n] = 0;
                 id3.filesize = file_len.max(0) as c_ulong;
                 id3.length = duration_hint_ms as c_ulong;
+                id3.frequency = detected_freq as c_ulong;
 
                 let ci = Box::new(build_codec_api(file_len, &mut *id3));
                 let arena_words = (CODEC_ARENA_BYTES + 32) / std::mem::size_of::<u64>();

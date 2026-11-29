@@ -1192,6 +1192,43 @@ pub fn draw_seekbar_track_h<R: Renderer>(
     }
 }
 
+/// Draws horizontal `Seekbar` track with an optional indeterminate buffering sweep.
+#[allow(clippy::too_many_arguments)]
+pub fn draw_seekbar_buffering_h<R: Renderer>(
+    canvas: &mut Canvas<R>,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    phase: f32,
+    border_color: Color,
+    fill_color: Color,
+) {
+    use crate::layout::seekbar_buffering_spec as spec;
+    stroke_rounded_rect_inside(canvas, x, y, w, h, 16.0, 4.0, border_color);
+    let inner_w_max = (w - spec::INSET * 2.0).max(0.0);
+    let inner_h = (h - spec::INSET * 2.0).max(4.0);
+    if inner_w_max < 2.0 {
+        return;
+    }
+    let shuttle_w = (inner_w_max * spec::SHUTTLE_WIDTH_RATIO)
+        .max(spec::MIN_SHUTTLE_WIDTH.min(inner_w_max))
+        .min(inner_w_max);
+    // Smooth cosine ping-pong sweep `0.0 -> 1.0 -> 0.0` across `phase in 0.0..1.0`
+    let t = 0.5 - 0.5 * (phase.rem_euclid(1.0) * std::f32::consts::TAU).cos();
+    let travel = (inner_w_max - shuttle_w).max(0.0);
+    let shuttle_x = x + spec::INSET + travel * t;
+    fill_rounded_rect(
+        canvas,
+        shuttle_x,
+        y + spec::INSET,
+        shuttle_w,
+        inner_h,
+        spec::CORNER_RADIUS,
+        fill_color,
+    );
+}
+
 /// Draws horizontal `Seekbar` track with an optional 4-shade chiptune `loop_point_ms` marker tick.
 #[allow(clippy::too_many_arguments)]
 pub fn draw_seekbar_track_h_with_loop<R: Renderer>(

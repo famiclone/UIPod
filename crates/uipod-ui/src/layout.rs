@@ -222,6 +222,15 @@ pub mod nsf_now_playing_spec {
     pub const MUTED_STRIKE_H: f32 = 2.5;
 }
 
+/// Declarative layout spec for the indeterminate buffering shuttle on `Now Playing` `Seekbar`.
+pub mod seekbar_buffering_spec {
+    pub const INSET: f32 = 4.0;
+    pub const CORNER_RADIUS: f32 = 8.0;
+    pub const SHUTTLE_WIDTH_RATIO: f32 = 0.26;
+    pub const MIN_SHUTTLE_WIDTH: f32 = 48.0;
+    pub const PERIOD_MS: u64 = 1200;
+}
+
 /// Declarative layout spec for the Now Playing 4-shade Smart DJ transition telemetry pill
 /// (`[DJ SYNC · 124→126 BPM]` / `[DJ WASH › NEXT]`).
 pub mod dj_status_spec {

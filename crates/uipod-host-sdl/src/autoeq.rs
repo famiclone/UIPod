@@ -13,7 +13,7 @@ use uipod_core::config::EqBandSetting;
 use uipod_core::host::{AutoEqEntry, EqPresetItem};
 use uipod_net::request_url;
 
-use crate::c_bridge::{with_bridge, BridgeHudOp};
+use crate::runtime_state::{with_runtime as with_bridge, RuntimeHudOp as BridgeHudOp};
 use crate::storage::{write_atomic, HostPaths};
 
 const AUTOEQ_RAW_GITHUB: &str =

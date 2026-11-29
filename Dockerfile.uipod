@@ -7,7 +7,7 @@
 FROM ghcr.io/loveretro/tg5040-toolchain:latest
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
-        zip curl ca-certificates \
+        zip curl ca-certificates gcc libc6-dev \
     && rm -rf /var/lib/apt/lists/*
 
 ENV RUSTUP_HOME=/opt/rustup \

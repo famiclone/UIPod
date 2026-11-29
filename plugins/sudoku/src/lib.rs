@@ -1,0 +1,929 @@
+//! Native & Web `Sudoku` (`Судоку`) plugin for UIPod:
+//! Procedural guaranteed-unique-solution `9x9` generator (`Easy`, `Medium`, `Hard`, `Expert`),
+//! `L1/R1` brush + `Hold A` `3x3` Quick-Dial (`Center=5, UL=1..DR=9`), Pencil Marks (`X`)
+//! with automatic peer mark clearing, conflict highlighting, Undo (`Y`), Smart Hint (`SELECT`),
+//! and instant auto-save/resume.
+
+pub mod render;
+pub mod solver;
+
+use std::path::Path;
+
+use uipod_plugin_sdk::puzzle_kit::{
+     fmt_clock_sec, HudAudioState, KeyRepeat, NativeMenuDesc, NativeMenuRow, PluginCanvas,
+};
+use uipod_plugin_sdk::{btn, HostContext, MenuDirOutcome, MenuItem, PluginTheme};
+
+use crate::render::{render_sudoku_app, SudokuRenderCache};
+use crate::solver::{compute_conflicts, generate_unique_puzzle, peer_indices, Difficulty};
+
+pub const PLUGIN_ID: &str = "sudoku";
+pub const SAVE_KEY: &str = "sudoku_state.bin";
+const SAVE_MAGIC: &[u8; 4] = b"USD1";
+const MAX_UNDO: usize = 128;
+const QUICK_DIAL_HOLD_MS: u32 = 155;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SudokuModal {
+    None,
+    Pause { sel: usize },
+    NewGame { sel: usize },
+    Solved { sel: usize },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StepOutcome {
+    Continue,
+    StateMutated,
+    Exit,
+}
+
+#[derive(Clone, Debug)]
+struct UndoEntry {
+    cell_idx: usize,
+    prev_val: u8,
+    prev_notes: [u16; 81],
+}
+
+#[derive(Clone, Copy, Debug)]
+struct HoldDialState {
+    held_ms: u32,
+    dir: (i32, i32),
+    cancelled: bool,
+}
+
+/// Maps `(dx, dy)` in `(-1..=1, -1..=1)` to `3x3` Quick-Dial digit `1..=9` (`Center = 5`).
+#[inline]
+pub const fn dial_digit_from_dir(dx: i32, dy: i32) -> u8 {
+    let col = if dx < 0 {
+        0u8
+    } else if dx > 0 {
+        2u8
+    } else {
+        1u8
+    };
+    let row = if dy < 0 {
+        0u8
+    } else if dy > 0 {
+        2u8
+    } else {
+        1u8
+    };
+    row * 3 + col + 1
+}
+
+pub struct SudokuApp {
+    pub difficulty: Difficulty,
+    pub given: [u8; 81],
+    pub grid: [u8; 81],
+    pub solution: [u8; 81],
+    pub notes: [u16; 81],
+    pub conflicts: [bool; 81],
+    pub cursor_row: usize,
+    pub cursor_col: usize,
+    pub brush_digit: u8,
+    pub notes_mode: bool,
+    pub hints_used: u32,
+    pub elapsed_sec: u32,
+    pub solved: bool,
+    pub best_times_sec: [u32; 4],
+    pub modal: SudokuModal,
+    undo_stack: Vec<UndoEntry>,
+    dial: Option<HoldDialState>,
+    sec_accum_ms: u32,
+    seed_counter: u64,
+}
+
+impl SudokuApp {
+    pub fn new(seed: u64) -> Self {
+        let s = seed | 1;
+        let (given, solution) = generate_unique_puzzle(Difficulty::Easy, s);
+        let mut app = Self {
+            difficulty: Difficulty::Easy,
+            given,
+            grid: given,
+            solution,
+            notes: [0; 81],
+            conflicts: [false; 81],
+            cursor_row: 4,
+            cursor_col: 4,
+            brush_digit: 1,
+            notes_mode: false,
+            hints_used: 0,
+            elapsed_sec: 0,
+            solved: false,
+            best_times_sec: [0; 4],
+            modal: SudokuModal::None,
+            undo_stack: Vec::with_capacity(MAX_UNDO),
+            dial: None,
+            sec_accum_ms: 0,
+            seed_counter: s,
+        };
+        app.snap_cursor_to_open_cell();
+        app
+    }
+
+    pub fn start_new_puzzle(&mut self, difficulty: Difficulty, salt: u64) {
+        self.seed_counter = self
+            .seed_counter
+            .wrapping_add(0x9E37_79B9_7F4A_7C15 ^ salt)
+            .rotate_left(19);
+        let (given, solution) = generate_unique_puzzle(difficulty, self.seed_counter);
+        self.difficulty = difficulty;
+        self.given = given;
+        self.grid = given;
+        self.solution = solution;
+        self.notes = [0; 81];
+        self.conflicts = [false; 81];
+        self.notes_mode = false;
+        self.hints_used = 0;
+        self.elapsed_sec = 0;
+        self.solved = false;
+        self.modal = SudokuModal::None;
+        self.undo_stack.clear();
+        self.dial = None;
+        self.sec_accum_ms = 0;
+        self.snap_cursor_to_open_cell();
+    }
+
+    fn snap_cursor_to_open_cell(&mut self) {
+        if self.given[40] == 0 {
+            self.cursor_row = 4;
+            self.cursor_col = 4;
+            return;
+        }
+        if let Some(idx) = self.given.iter().position(|&v| v == 0) {
+            self.cursor_row = idx / 9;
+            self.cursor_col = idx % 9;
+        }
+    }
+
+    #[inline]
+    pub fn is_dial_suppressing_dpad(&self) -> bool {
+        self.dial.is_some()
+    }
+
+    #[inline]
+    pub fn active_quick_dial(&self) -> Option<(i32, i32)> {
+        let d = self.dial?;
+        if !d.cancelled && (d.held_ms >= QUICK_DIAL_HOLD_MS || d.dir != (0, 0)) {
+            Some(d.dir)
+        } else {
+            None
+        }
+    }
+
+    pub fn captures_b_immediately(&self) -> bool {
+        true
+    }
+
+    pub fn digit_remaining_counts(&self) -> [u8; 9] {
+        let mut placed = [0u8; 9];
+        for (i, &v) in self.grid.iter().enumerate() {
+            if (1..=9).contains(&v) && !self.conflicts[i] {
+                placed[(v - 1) as usize] = placed[(v - 1) as usize].saturating_add(1);
+            }
+        }
+        let mut rem = [0u8; 9];
+        for i in 0..9 {
+            rem[i] = 9u8.saturating_sub(placed[i]);
+        }
+        rem
+    }
+
+    fn push_undo(&mut self, cell_idx: usize) {
+        if self.undo_stack.len() >= MAX_UNDO {
+            self.undo_stack.remove(0);
+        }
+        self.undo_stack.push(UndoEntry {
+            cell_idx,
+            prev_val: self.grid[cell_idx],
+            prev_notes: self.notes,
+        });
+    }
+
+    pub fn refresh_conflicts_and_win(&mut self) {
+        self.conflicts = compute_conflicts(&self.grid);
+        let full = self.grid.iter().all(|&v| (1..=9).contains(&v));
+        let clean = self.conflicts.iter().all(|&c| !c);
+        if full && clean && !self.solved {
+            self.solved = true;
+            let slot = &mut self.best_times_sec[self.difficulty as usize];
+            if *slot == 0 || self.elapsed_sec < *slot {
+                *slot = self.elapsed_sec.max(1);
+            }
+        }
+    }
+
+    /// Applies `digit` (`1..=9`) at `(row, col)` respecting `notes_mode` and auto-clearing peer marks.
+    pub fn apply_digit_at(&mut self, row: usize, col: usize, digit: u8) -> bool {
+        if self.solved || !(1..=9).contains(&digit) {
+            return false;
+        }
+        let idx = row * 9 + col;
+        if self.given[idx] != 0 {
+            return false;
+        }
+
+        self.push_undo(idx);
+
+        if self.notes_mode {
+            if self.grid[idx] != 0 {
+                self.grid[idx] = 0;
+            }
+            self.notes[idx] ^= 1u16 << digit;
+        } else {
+            if self.grid[idx] == digit {
+                self.grid[idx] = 0;
+            } else {
+                self.grid[idx] = digit;
+                self.notes[idx] = 0;
+                // Auto-clear peer pencil marks in same row, col, and 3x3 box!
+                let clear_bit = !(1u16 << digit);
+                for peer in peer_indices(idx) {
+                    self.notes[peer] &= clear_bit;
+                }
+            }
+        }
+        self.refresh_conflicts_and_win();
+        true
+    }
+
+    pub fn undo(&mut self) -> bool {
+        let Some(entry) = self.undo_stack.pop() else {
+            return false;
+        };
+        self.grid[entry.cell_idx] = entry.prev_val;
+        self.notes = entry.prev_notes;
+        self.cursor_row = entry.cell_idx / 9;
+        self.cursor_col = entry.cell_idx % 9;
+        self.solved = false;
+        self.conflicts = compute_conflicts(&self.grid);
+        true
+    }
+
+    /// `Y`: Undoes if the last action was on the current cell or the current cell is empty/given;
+    /// otherwise clears the current player cell (recording an Undo entry).
+    pub fn clear_or_undo(&mut self) -> bool {
+        let idx = self.cursor_row * 9 + self.cursor_col;
+        let last_matches_here = self
+            .undo_stack
+            .last()
+            .map(|u| u.cell_idx == idx)
+            .unwrap_or(false);
+
+        if last_matches_here
+            || self.given[idx] != 0
+            || (self.grid[idx] == 0 && self.notes[idx] == 0)
+        {
+            return self.undo();
+        }
+
+        self.push_undo(idx);
+        self.grid[idx] = 0;
+        self.notes[idx] = 0;
+        self.conflicts = compute_conflicts(&self.grid);
+        true
+    }
+
+    /// `SELECT`: Smart Hint — fills the most constrained empty (or mistaken) cell with its true digit.
+    pub fn apply_smart_hint(&mut self) -> bool {
+        if self.solved {
+            return false;
+        }
+        let cur = self.cursor_row * 9 + self.cursor_col;
+        // 1. Prefer current cell if empty or wrong; otherwise find most constrained empty cell
+        let target_idx = if self.given[cur] == 0 && self.grid[cur] != self.solution[cur] {
+            Some(cur)
+        } else {
+            (0..81)
+                .filter(|&i| self.given[i] == 0 && self.grid[i] == 0)
+                .max_by_key(|&i| {
+                    peer_indices(i)
+                        .iter()
+                        .filter(|&&p| self.grid[p] != 0)
+                        .count()
+                })
+                .or_else(|| {
+                    (0..81).find(|&i| self.given[i] == 0 && self.grid[i] != self.solution[i])
+                })
+        };
+
+        let Some(idx) = target_idx else {
+            return false;
+        };
+        let true_d = self.solution[idx];
+        if !(1..=9).contains(&true_d) {
+            return false;
+        }
+
+        self.cursor_row = idx / 9;
+        self.cursor_col = idx % 9;
+        self.push_undo(idx);
+        self.grid[idx] = true_d;
+        self.notes[idx] = 0;
+        let clear_bit = !(1u16 << true_d);
+        for peer in peer_indices(idx) {
+            self.notes[peer] &= clear_bit;
+        }
+        self.brush_digit = true_d;
+        self.hints_used = self.hints_used.saturating_add(1);
+        self.refresh_conflicts_and_win();
+        true
+    }
+
+    pub fn step(
+        &mut self,
+        dt_ms: u32,
+        pressed: u32,
+        held: u32,
+        menu_requested: bool,
+        salt: u64,
+    ) -> StepOutcome {
+        if self.modal != SudokuModal::None {
+            self.dial = None;
+            return self.step_modal(pressed, menu_requested, salt);
+        }
+
+        if !self.solved {
+            self.sec_accum_ms += dt_ms;
+            while self.sec_accum_ms >= 1000 {
+                self.sec_accum_ms -= 1000;
+                self.elapsed_sec = self.elapsed_sec.saturating_add(1);
+            }
+        }
+
+        if menu_requested || (pressed & (btn::START | btn::MENU)) != 0 {
+            self.dial = None;
+            self.modal = SudokuModal::Pause { sel: 0 };
+            return StepOutcome::Continue;
+        }
+
+        // ---- Dual `Tap A` + `Hold A + D-Pad` 3x3 Quick-Dial State Machine ----
+        if let Some(mut dstate) = self.dial {
+            if (pressed & btn::B) != 0 {
+                dstate.cancelled = true;
+            }
+            if (held & btn::A) != 0 {
+                dstate.held_ms = dstate.held_ms.saturating_add(dt_ms);
+                let dx = i32::from((held & btn::RIGHT) != 0) - i32::from((held & btn::LEFT) != 0);
+                let dy = i32::from((held & btn::DOWN) != 0) - i32::from((held & btn::UP) != 0);
+                if dx != 0 || dy != 0 {
+                    dstate.dir = (dx, dy);
+                } else if (pressed & (btn::LEFT | btn::RIGHT | btn::UP | btn::DOWN)) != 0 {
+                    let pdx = i32::from((pressed & btn::RIGHT) != 0)
+                        - i32::from((pressed & btn::LEFT) != 0);
+                    let pdy = i32::from((pressed & btn::DOWN) != 0)
+                        - i32::from((pressed & btn::UP) != 0);
+                    dstate.dir = (pdx, pdy);
+                }
+                self.dial = Some(dstate);
+                return StepOutcome::Continue;
+            } else {
+                // `A` released!
+                self.dial = None;
+                if !dstate.cancelled {
+                    let digit = if dstate.held_ms >= QUICK_DIAL_HOLD_MS || dstate.dir != (0, 0) {
+                        let dd = dial_digit_from_dir(dstate.dir.0, dstate.dir.1);
+                        self.brush_digit = dd;
+                        dd
+                    } else {
+                        self.brush_digit
+                    };
+                    if self.apply_digit_at(self.cursor_row, self.cursor_col, digit) {
+                        return StepOutcome::StateMutated;
+                    }
+                }
+                return StepOutcome::Continue;
+            }
+        }
+
+        if (pressed & btn::A) != 0 {
+            if self.solved {
+                self.start_new_puzzle(self.difficulty, salt);
+                return StepOutcome::StateMutated;
+            }
+            let cur = self.cursor_row * 9 + self.cursor_col;
+            if self.given[cur] == 0 {
+                // If host delivered an atomic tap (A pressed but no longer held on same poll), stamp immediately!
+                if (held & btn::A) == 0 {
+                    if self.apply_digit_at(self.cursor_row, self.cursor_col, self.brush_digit) {
+                        return StepOutcome::StateMutated;
+                    }
+                } else {
+                    let dx =
+                        i32::from((held & btn::RIGHT) != 0) - i32::from((held & btn::LEFT) != 0);
+                    let dy =
+                        i32::from((held & btn::DOWN) != 0) - i32::from((held & btn::UP) != 0);
+                    self.dial = Some(HoldDialState {
+                        held_ms: 0,
+                        dir: (dx, dy),
+                        cancelled: false,
+                    });
+                }
+            } else {
+                // Tapping A on a Given cell picks up its digit onto the brush!
+                self.brush_digit = self.given[cur];
+            }
+            return StepOutcome::Continue;
+        }
+
+        if (pressed & btn::B) != 0 {
+            self.modal = SudokuModal::Pause { sel: 0 };
+            return StepOutcome::Continue;
+        }
+
+        if (pressed & btn::L) != 0 {
+            self.brush_digit = if self.brush_digit <= 1 {
+                9
+            } else {
+                self.brush_digit - 1
+            };
+            return StepOutcome::Continue;
+        }
+        if (pressed & btn::R) != 0 {
+            self.brush_digit = if self.brush_digit >= 9 {
+                1
+            } else {
+                self.brush_digit + 1
+            };
+            return StepOutcome::Continue;
+        }
+        if (pressed & btn::X) != 0 {
+            self.notes_mode = !self.notes_mode;
+            return StepOutcome::Continue;
+        }
+        if (pressed & btn::Y) != 0 {
+            if self.clear_or_undo() {
+                return StepOutcome::StateMutated;
+            }
+            return StepOutcome::Continue;
+        }
+        if (pressed & btn::SELECT) != 0 {
+            if self.apply_smart_hint() {
+                return StepOutcome::StateMutated;
+            }
+            return StepOutcome::Continue;
+        }
+
+        // D-Pad grid movement with edge wrap
+        if (pressed & btn::LEFT) != 0 {
+            self.cursor_col = (self.cursor_col + 8) % 9;
+        } else if (pressed & btn::RIGHT) != 0 {
+            self.cursor_col = (self.cursor_col + 1) % 9;
+        } else if (pressed & btn::UP) != 0 {
+            self.cursor_row = (self.cursor_row + 8) % 9;
+        } else if (pressed & btn::DOWN) != 0 {
+            self.cursor_row = (self.cursor_row + 1) % 9;
+        }
+
+        StepOutcome::Continue
+    }
+
+    fn step_modal(&mut self, pressed: u32, menu_requested: bool, salt: u64) -> StepOutcome {
+        let count = match self.modal {
+            SudokuModal::None => return StepOutcome::Continue,
+            SudokuModal::Pause { .. } | SudokuModal::NewGame { .. } => 4,
+            SudokuModal::Solved { .. } => 3,
+        };
+
+        if menu_requested || (pressed & (btn::B | btn::START | btn::MENU)) != 0 {
+            self.modal = match self.modal {
+                SudokuModal::NewGame { .. } => SudokuModal::Pause { sel: 1 },
+                _ => SudokuModal::None,
+            };
+            return StepOutcome::Continue;
+        }
+
+        if (pressed & (btn::UP | btn::DOWN)) != 0 {
+            let delta = if (pressed & btn::UP) != 0 {
+                count - 1
+            } else {
+                1
+            };
+            match &mut self.modal {
+                SudokuModal::Pause { sel }
+                | SudokuModal::NewGame { sel }
+                | SudokuModal::Solved { sel } => {
+                    *sel = (*sel + delta) % count;
+                }
+                SudokuModal::None => {}
+            }
+            return StepOutcome::Continue;
+        }
+
+        if (pressed & btn::A) == 0 {
+            return StepOutcome::Continue;
+        }
+
+        match self.modal {
+            SudokuModal::Pause { sel } => match sel {
+                0 => {
+                    self.modal = SudokuModal::None;
+                    StepOutcome::Continue
+                }
+                1 => {
+                    self.modal = SudokuModal::NewGame {
+                        sel: self.difficulty as usize,
+                    };
+                    StepOutcome::Continue
+                }
+                2 => {
+                    let ok = self.undo();
+                    self.modal = SudokuModal::None;
+                    if ok {
+                        StepOutcome::StateMutated
+                    } else {
+                        StepOutcome::Continue
+                    }
+                }
+                _ => StepOutcome::Exit,
+            },
+            SudokuModal::NewGame { sel } => {
+                let diff = Difficulty::from_u8(sel as u8).unwrap_or(Difficulty::Easy);
+                self.start_new_puzzle(diff, salt);
+                StepOutcome::StateMutated
+            }
+            SudokuModal::Solved { sel } => match sel {
+                0 => {
+                    self.start_new_puzzle(self.difficulty, salt);
+                    StepOutcome::StateMutated
+                }
+                1 => {
+                    self.modal = SudokuModal::NewGame {
+                        sel: self.difficulty as usize,
+                    };
+                    StepOutcome::Continue
+                }
+                _ => StepOutcome::Exit,
+            },
+            SudokuModal::None => StepOutcome::Continue,
+        }
+    }
+
+    #[inline]
+    pub fn is_menu_open(&self) -> bool {
+        self.modal != SudokuModal::None
+    }
+
+    pub fn set_menu_sel(&mut self, sel: usize) {
+        match &mut self.modal {
+            SudokuModal::Pause { sel: s } | SudokuModal::NewGame { sel: s } => *s = sel.min(3),
+            SudokuModal::Solved { sel: s } => *s = sel.min(2),
+            SudokuModal::None => {}
+        }
+    }
+
+    pub fn native_menu(&self, uk: bool) -> Option<NativeMenuDesc> {
+        let fmt_best = |sec: u32| -> String {
+            if sec > 0 {
+                fmt_clock_sec(sec)
+            } else {
+                "—".to_string()
+            }
+        };
+        match self.modal {
+            SudokuModal::None => None,
+            SudokuModal::Pause { sel } => Some(NativeMenuDesc {
+                title: (if uk { "Судоку" } else { "Sudoku" }).to_string(),
+                rows: vec![
+                    NativeMenuRow::action(if uk { "Продовжити" } else { "Continue" }),
+                    NativeMenuRow::submenu(if uk { "Нова гра" } else { "New Game" }),
+                    NativeMenuRow::action(if uk { "Скасувати" } else { "Undo" }),
+                    NativeMenuRow::action(if uk { "Вихід" } else { "Exit" }),
+                ],
+                sel: sel.min(3),
+            }),
+            SudokuModal::NewGame { sel } => Some(NativeMenuDesc {
+                title: (if uk {
+                    "Нова гра — Складність"
+                } else {
+                    "New Game — Difficulty"
+                })
+                .to_string(),
+                rows: vec![
+                    NativeMenuRow::option(Difficulty::Easy.title(uk), fmt_best(self.best_times_sec[0])),
+                    NativeMenuRow::option(Difficulty::Medium.title(uk), fmt_best(self.best_times_sec[1])),
+                    NativeMenuRow::option(Difficulty::Hard.title(uk), fmt_best(self.best_times_sec[2])),
+                    NativeMenuRow::option(Difficulty::Expert.title(uk), fmt_best(self.best_times_sec[3])),
+                ],
+                sel: sel.min(3),
+            }),
+            SudokuModal::Solved { sel } => Some(NativeMenuDesc {
+                title: (if uk { "Судоку" } else { "Sudoku" }).to_string(),
+                rows: vec![
+                    NativeMenuRow::action(if uk { "Нова гра" } else { "New Puzzle" }),
+                    NativeMenuRow::submenu(if uk {
+                        "Змінити складність"
+                    } else {
+                        "Change Difficulty"
+                    }),
+                    NativeMenuRow::action(if uk { "Вихід" } else { "Exit" }),
+                ],
+                sel: sel.min(2),
+            }),
+        }
+    }
+
+    pub fn render(
+        &self,
+        canvas: &mut dyn PluginCanvas,
+        theme: PluginTheme,
+        audio: &HudAudioState,
+        cache: &mut SudokuRenderCache,
+        now_ms: u64,
+        uk: bool,
+    ) {
+        render_sudoku_app(canvas, theme, self, audio, cache, now_ms, uk);
+    }
+
+    pub fn serialize(&self) -> Vec<u8> {
+        let mut b = Vec::with_capacity(460);
+        b.extend_from_slice(SAVE_MAGIC);
+        b.push(self.difficulty as u8);
+        b.push(self.cursor_row as u8);
+        b.push(self.cursor_col as u8);
+        b.push(self.brush_digit);
+        b.push(u8::from(self.notes_mode));
+        b.push(u8::from(self.solved));
+        b.extend_from_slice(&self.hints_used.to_le_bytes());
+        b.extend_from_slice(&self.elapsed_sec.to_le_bytes());
+        for &bt in &self.best_times_sec {
+            b.extend_from_slice(&bt.to_le_bytes());
+        }
+        b.extend_from_slice(&self.given);
+        b.extend_from_slice(&self.grid);
+        b.extend_from_slice(&self.solution);
+        for &n in &self.notes {
+            b.extend_from_slice(&n.to_le_bytes());
+        }
+        b
+    }
+
+    pub fn deserialize(bytes: &[u8]) -> Option<Self> {
+        const EXPECTED_LEN: usize = 4 + 6 + 4 + 4 + 16 + 81 * 3 + 81 * 2; // 439 bytes
+        if bytes.len() < EXPECTED_LEN || &bytes[..4] != SAVE_MAGIC {
+            return None;
+        }
+        let difficulty = Difficulty::from_u8(bytes[4])?;
+        let cursor_row = (bytes[5] as usize).min(8);
+        let cursor_col = (bytes[6] as usize).min(8);
+        let brush_digit = bytes[7].clamp(1, 9);
+        let notes_mode = bytes[8] != 0;
+        let solved = bytes[9] != 0;
+        let hints_used = u32::from_le_bytes([bytes[10], bytes[11], bytes[12], bytes[13]]);
+        let elapsed_sec = u32::from_le_bytes([bytes[14], bytes[15], bytes[16], bytes[17]]);
+
+        let mut best_times_sec = [0u32; 4];
+        let mut off = 18usize;
+        for slot in &mut best_times_sec {
+            *slot = u32::from_le_bytes([
+                bytes[off],
+                bytes[off + 1],
+                bytes[off + 2],
+                bytes[off + 3],
+            ]);
+            off += 4;
+        }
+
+        let mut given = [0u8; 81];
+        given.copy_from_slice(&bytes[off..off + 81]);
+        off += 81;
+        let mut grid = [0u8; 81];
+        grid.copy_from_slice(&bytes[off..off + 81]);
+        off += 81;
+        let mut solution = [0u8; 81];
+        solution.copy_from_slice(&bytes[off..off + 81]);
+        off += 81;
+
+        if given.iter().any(|&v| v > 9)
+            || grid.iter().any(|&v| v > 9)
+            || solution.iter().any(|&v| !(1..=9).contains(&v))
+        {
+            return None;
+        }
+
+        let mut notes = [0u16; 81];
+        for slot in &mut notes {
+            *slot = u16::from_le_bytes([bytes[off], bytes[off + 1]]) & 0x03FE;
+            off += 2;
+        }
+
+        let conflicts = compute_conflicts(&grid);
+        Some(Self {
+            difficulty,
+            given,
+            grid,
+            solution,
+            notes,
+            conflicts,
+            cursor_row,
+            cursor_col,
+            brush_digit,
+            notes_mode,
+            hints_used,
+            elapsed_sec,
+            solved,
+            best_times_sec,
+            modal: SudokuModal::None,
+            undo_stack: Vec::new(),
+            dial: None,
+            sec_accum_ms: 0,
+            seed_counter: (elapsed_sec as u64) | 1,
+        })
+    }
+}
+
+pub fn run_sudoku(ctx: &mut HostContext<'_>, _file: Option<&Path>) -> i32 {
+    let boot_ms = ctx.ticks_ms();
+    let mut app = ctx
+        .load_plugin_data(PLUGIN_ID, SAVE_KEY)
+        .and_then(|b| SudokuApp::deserialize(&b))
+        .unwrap_or_else(|| SudokuApp::new(boot_ms ^ 0x5D0C_7788_1234_9ABC));
+
+    let mut cache = SudokuRenderCache::default();
+    let mut audio = HudAudioState::default();
+    let mut repeater = KeyRepeat::default();
+    let mut prev_ms = boot_ms;
+
+    loop {
+        while let Some(menu) = app.native_menu(ctx.is_ukrainian()) {
+            let sdk_items: Vec<MenuItem<'_>> = menu
+                .rows
+                .iter()
+                .map(|r| {
+                    if let Some(ref v) = r.value {
+                        MenuItem::option(&r.label, v)
+                    } else if r.has_chevron {
+                        MenuItem::submenu(&r.label)
+                    } else {
+                        MenuItem::action(&r.label)
+                    }
+                })
+                .collect();
+            match ctx.show_menu_dir(&menu.title, &sdk_items, menu.sel) {
+                MenuDirOutcome::Activated { index, dir } => {
+                    app.set_menu_sel(index);
+                    let mask = if dir < 0 {
+                        btn::LEFT
+                    } else if dir > 0 {
+                        btn::RIGHT
+                    } else {
+                        btn::A
+                    };
+                    match app.step(16, mask, 0, false, ctx.ticks_ms()) {
+                        StepOutcome::Continue => {}
+                        StepOutcome::StateMutated => {
+                            let _ = ctx.save_plugin_data(PLUGIN_ID, SAVE_KEY, &app.serialize());
+                        }
+                        StepOutcome::Exit => {
+                            let _ = ctx.save_plugin_data(PLUGIN_ID, SAVE_KEY, &app.serialize());
+                            return 0;
+                        }
+                    }
+                }
+                MenuDirOutcome::Cancelled => {
+                    if app.step(16, btn::B, 0, false, ctx.ticks_ms()) == StepOutcome::Exit {
+                        let _ = ctx.save_plugin_data(PLUGIN_ID, SAVE_KEY, &app.serialize());
+                        return 0;
+                    }
+                }
+                MenuDirOutcome::ForceExit => {
+                    let _ = ctx.save_plugin_data(PLUGIN_ID, SAVE_KEY, &app.serialize());
+                    return 0;
+                }
+            }
+            prev_ms = ctx.ticks_ms();
+            repeater.reset();
+        }
+
+        let now_ms = ctx.ticks_ms();
+        let dt_ms = (now_ms.saturating_sub(prev_ms)).clamp(1, 100) as u32;
+        prev_ms = now_ms;
+
+        audio.sync_from_host(ctx, now_ms);
+        let t = ctx.theme();
+        let uk = ctx.is_ukrainian();
+
+        ctx.begin_frame(t.bg, false, ctx.tr("Sudoku", "Судоку"));
+        app.render(ctx, t, &audio, &mut cache, now_ms, uk);
+        ctx.present();
+
+        let inp = ctx.poll_input(16);
+        if inp.should_exit {
+            let _ = ctx.save_plugin_data(PLUGIN_ID, SAVE_KEY, &app.serialize());
+            return 0;
+        }
+
+        let suppress_rep = app.is_dial_suppressing_dpad() || inp.held(btn::A);
+        let eff_pressed = repeater.filter(inp.pressed, inp.held, ctx.ticks_ms(), suppress_rep);
+        match app.step(dt_ms, eff_pressed, inp.held, inp.menu_requested, now_ms) {
+            StepOutcome::Continue => {}
+            StepOutcome::StateMutated => {
+                let _ = ctx.save_plugin_data(PLUGIN_ID, SAVE_KEY, &app.serialize());
+            }
+            StepOutcome::Exit => {
+                let _ = ctx.save_plugin_data(PLUGIN_ID, SAVE_KEY, &app.serialize());
+                return 0;
+            }
+        }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+uipod_plugin_sdk::uipod_declare_plugin! {
+    id: "sudoku",
+    name: "Sudoku",
+    name_uk: "Судоку",
+    author: "UIPod",
+    version: "0.1.0",
+    category: uipod_plugin_sdk::PluginCategory::Game,
+    kind: uipod_plugin_sdk::PluginKind::MenuDriven,
+    extensions: "",
+    entry: run_sudoku,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::solver::{count_solutions_capped, generate_unique_puzzle, peer_indices, Difficulty};
+
+    #[test]
+    fn generator_guarantees_exact_unique_solution_across_all_4_difficulties() {
+        for (i, diff) in Difficulty::ALL.into_iter().enumerate() {
+            let (puzzle, solution) = generate_unique_puzzle(diff, 2026_11_29 + i as u64 * 97);
+            let clues = puzzle.iter().filter(|&&v| v != 0).count();
+            assert!(clues < 81 && clues >= 17, "clues={clues} for {diff:?}");
+            assert_eq!(
+                count_solutions_capped(&puzzle, 2),
+                1,
+                "puzzle for {diff:?} must have exact 1 unique solution"
+            );
+            assert_eq!(count_solutions_capped(&solution, 2), 1);
+            assert!(compute_conflicts(&solution).iter().all(|&c| !c));
+        }
+    }
+
+    #[test]
+    fn conflicts_peer_mark_autoclear_quick_dial_undo_and_save_roundtrip() {
+        // Verify 3x3 Quick-Dial mapping (`Center=5, UL=1, U=2, UR=3, L=4, R=6, DL=7, D=8, DR=9`)
+        assert_eq!(dial_digit_from_dir(-1, -1), 1);
+        assert_eq!(dial_digit_from_dir(0, -1), 2);
+        assert_eq!(dial_digit_from_dir(1, -1), 3);
+        assert_eq!(dial_digit_from_dir(-1, 0), 4);
+        assert_eq!(dial_digit_from_dir(0, 0), 5);
+        assert_eq!(dial_digit_from_dir(1, 0), 6);
+        assert_eq!(dial_digit_from_dir(-1, 1), 7);
+        assert_eq!(dial_digit_from_dir(0, 1), 8);
+        assert_eq!(dial_digit_from_dir(1, 1), 9);
+
+        let mut app = SudokuApp::new(777);
+        let open_idx = app.given.iter().position(|&v| v == 0).unwrap();
+        let r = open_idx / 9;
+        let c = open_idx % 9;
+        let true_d = app.solution[open_idx];
+
+        // Find a peer cell that is also not given (or just stamp notes on a peer index directly)
+        let peer_idx = peer_indices(open_idx)
+            .into_iter()
+            .find(|&p| app.given[p] == 0)
+            .unwrap();
+        let pr = peer_idx / 9;
+        let pc = peer_idx % 9;
+
+        // 1. Add pencil mark `true_d` on peer cell
+        app.notes_mode = true;
+        assert!(app.apply_digit_at(pr, pc, true_d));
+        assert_ne!(app.notes[peer_idx] & (1u16 << true_d), 0);
+
+        // 2. Place final Ink digit `true_d` on `(r, c)` -> peer's pencil mark `true_d` auto-clears!
+        app.notes_mode = false;
+        assert!(app.apply_digit_at(r, c, true_d));
+        assert_eq!(app.grid[open_idx], true_d);
+        assert_eq!(app.notes[peer_idx] & (1u16 << true_d), 0);
+
+        // 3. Undo restores both `(r, c)` AND the cleared peer pencil mark!
+        assert!(app.undo());
+        assert_eq!(app.grid[open_idx], 0);
+        assert_ne!(app.notes[peer_idx] & (1u16 << true_d), 0);
+
+        // 4. Conflict detection: place a digit already present in a peer cell
+        let given_peer = peer_indices(open_idx)
+            .into_iter()
+            .find(|&p| app.given[p] != 0)
+            .unwrap();
+        let dup_digit = app.given[given_peer];
+        assert!(app.apply_digit_at(r, c, dup_digit));
+        assert!(app.conflicts[open_idx]);
+        assert!(app.conflicts[given_peer]);
+
+        // 5. Save/load roundtrip preserves grid, notes, conflicts, and best times
+        app.best_times_sec = [120, 245, 0, 610];
+        let raw = app.serialize();
+        let restored = SudokuApp::deserialize(&raw).expect("sudoku roundtrip");
+        assert_eq!(restored.grid, app.grid);
+        assert_eq!(restored.notes, app.notes);
+        assert_eq!(restored.best_times_sec, [120, 245, 0, 610]);
+        assert!(restored.conflicts[open_idx]);
+    }
+}

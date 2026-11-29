@@ -17,8 +17,7 @@ use uipod_ui::{
 use crate::chapters::{ChapterTrack, DEFAULT_CHAPTER_SKIP_THRESH_MS};
 use crate::config::{DspConfig, UipodSettings};
 use crate::host::{
-    btn, AudioSinkKind, AudioTelemetry, FsEntry, HostModalRequest, MediaSource, PlatformHost,
-    TrackItem,
+    btn, AudioSinkKind, AudioTelemetry, FsEntry, HostModalRequest, PlatformHost, TrackItem,
 };
 use crate::i18n::{
     main_menu_label as core_main_menu_label, t, Lang, MainMenuId, StrKey, ALL_MAIN_TOGGLES,
@@ -141,7 +140,39 @@ pub(crate) enum TrackCtxAction {
     AddToQueue,
     AddToPlaylist,
     DownloadOffline,
+    RemoveOfflineCopy,
     NowPlaying,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PlaylistCtxAction {
+    Play,
+    Shuffle,
+    PlayNext,
+    AddToQueue,
+    DownloadOffline,
+    RemoveOfflineCopy,
+    Rename,
+    Delete,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PlaylistTrackCtxAction {
+    Play,
+    PlayNext,
+    AddToQueue,
+    AddToPlaylist,
+    DownloadOffline,
+    RemoveOfflineCopy,
+    RemoveFromPlaylist,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SourcesRowAction {
+    OfflineMode,
+    DownloadingProgress { done: u32, total: u32 },
+    Navidrome,
+    Jellyfin,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -159,8 +190,6 @@ pub(crate) enum SoundRowAction {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum PowerRowAction {
-    Brightness,
-    DisplayPoweroff,
     IdlePoweroff,
     SleepTimer,
     CpuFrequency,
@@ -204,6 +233,10 @@ pub enum Screen {
     Artists {
         sel: usize,
     },
+    ArtistAlbums {
+        artist: String,
+        sel: usize,
+    },
     ArtistSongs {
         artist: String,
         sel: usize,
@@ -212,6 +245,7 @@ pub enum Screen {
         sel: usize,
     },
     AlbumSongs {
+        artist: Option<String>,
         album: String,
         sel: usize,
     },
@@ -1230,12 +1264,7 @@ impl UIPodApp {
     }
 
     pub(crate) fn power_menu_rows(&self, host: &dyn PlatformHost) -> Vec<PowerRowAction> {
-        let mut out = vec![
-            PowerRowAction::Brightness,
-            PowerRowAction::DisplayPoweroff,
-            PowerRowAction::IdlePoweroff,
-            PowerRowAction::SleepTimer,
-        ];
+        let mut out = vec![PowerRowAction::IdlePoweroff, PowerRowAction::SleepTimer];
         if host.is_linux_brick() || !host.is_native_device() {
             out.push(PowerRowAction::CpuFrequency);
         }
@@ -1245,6 +1274,19 @@ impl UIPodApp {
         if host.is_linux_brick() {
             out.push(PowerRowAction::UsbMtp);
         }
+        out
+    }
+
+    pub(crate) fn sources_menu_rows(&self, host: &dyn PlatformHost) -> Vec<SourcesRowAction> {
+        let mut out = Vec::with_capacity(4);
+        out.push(SourcesRowAction::OfflineMode);
+        if let Some((done, total)) = host.offline_download_progress() {
+            if total > 0 {
+                out.push(SourcesRowAction::DownloadingProgress { done, total });
+            }
+        }
+        out.push(SourcesRowAction::Navidrome);
+        out.push(SourcesRowAction::Jellyfin);
         out
     }
 
@@ -1401,6 +1443,11 @@ impl UIPodApp {
         is_container: bool,
     ) -> Vec<TrackCtxAction> {
         if is_container {
+            let remote_cnt = tracks.iter().filter(|t| t.is_remote).count();
+            let uncached_cnt = tracks
+                .iter()
+                .filter(|t| t.is_remote && !t.is_cached)
+                .count();
             let mut out = vec![TrackCtxAction::Play];
             if tracks.len() > 1 {
                 out.push(TrackCtxAction::Shuffle);
@@ -1409,14 +1456,19 @@ impl UIPodApp {
                 TrackCtxAction::PlayNext,
                 TrackCtxAction::AddToQueue,
                 TrackCtxAction::AddToPlaylist,
-                TrackCtxAction::NowPlaying,
             ]);
+            if uncached_cnt > 0 {
+                out.push(TrackCtxAction::DownloadOffline);
+            } else if remote_cnt > 0 {
+                out.push(TrackCtxAction::RemoveOfflineCopy);
+            }
+            out.push(TrackCtxAction::NowPlaying);
             out
         } else {
-            let has_offline_dl = tracks
+            let (has_offline_dl, has_offline_remove) = tracks
                 .get(start_idx)
-                .map(|t| t.is_remote && !t.is_cached)
-                .unwrap_or(false);
+                .map(|t| (t.is_remote && !t.is_cached, t.is_remote && t.is_cached))
+                .unwrap_or((false, false));
             let mut out = vec![
                 TrackCtxAction::Play,
                 TrackCtxAction::PlayNext,
@@ -1428,9 +1480,115 @@ impl UIPodApp {
             }
             if has_offline_dl {
                 out.push(TrackCtxAction::DownloadOffline);
+            } else if has_offline_remove {
+                out.push(TrackCtxAction::RemoveOfflineCopy);
             }
             out.push(TrackCtxAction::NowPlaying);
             out
+        }
+    }
+
+    pub(crate) fn playlist_context_actions(
+        tracks: &[TrackItem],
+        is_remote: bool,
+    ) -> Vec<PlaylistCtxAction> {
+        let remote_cnt = tracks.iter().filter(|t| t.is_remote).count();
+        let uncached_cnt = tracks
+            .iter()
+            .filter(|t| t.is_remote && !t.is_cached)
+            .count();
+        let mut out = vec![
+            PlaylistCtxAction::Play,
+            PlaylistCtxAction::Shuffle,
+            PlaylistCtxAction::PlayNext,
+            PlaylistCtxAction::AddToQueue,
+        ];
+        if uncached_cnt > 0 {
+            out.push(PlaylistCtxAction::DownloadOffline);
+        } else if remote_cnt > 0 {
+            out.push(PlaylistCtxAction::RemoveOfflineCopy);
+        }
+        if !is_remote {
+            out.push(PlaylistCtxAction::Rename);
+            out.push(PlaylistCtxAction::Delete);
+        }
+        out
+    }
+
+    pub(crate) fn playlist_track_context_actions(
+        track: &TrackItem,
+        is_remote: bool,
+    ) -> Vec<PlaylistTrackCtxAction> {
+        let mut out = vec![
+            PlaylistTrackCtxAction::Play,
+            PlaylistTrackCtxAction::PlayNext,
+            PlaylistTrackCtxAction::AddToQueue,
+            PlaylistTrackCtxAction::AddToPlaylist,
+        ];
+        if track.is_remote && !track.is_cached {
+            out.push(PlaylistTrackCtxAction::DownloadOffline);
+        } else if track.is_remote && track.is_cached {
+            out.push(PlaylistTrackCtxAction::RemoveOfflineCopy);
+        }
+        if !is_remote {
+            out.push(PlaylistTrackCtxAction::RemoveFromPlaylist);
+        }
+        out
+    }
+
+    pub(crate) fn enqueue_offline_batch_with_toast(
+        &mut self,
+        tracks: &[TrackItem],
+        host: &mut dyn PlatformHost,
+        ui: Option<&mut UiEngine>,
+    ) {
+        let batch: Vec<(String, String)> = tracks
+            .iter()
+            .filter(|t| t.is_remote && !t.is_cached)
+            .map(|t| {
+                let key = if !t.id.is_empty() {
+                    t.id.clone()
+                } else {
+                    t.uri.clone()
+                };
+                (key, t.title.clone())
+            })
+            .collect();
+        if batch.is_empty() {
+            return;
+        }
+        let enqueued = host.offline_pin_batch(&batch);
+        let count = if enqueued > 0 { enqueued } else { batch.len() };
+        let msg = if self.is_uk() {
+            format!("Завантаження {count} треків")
+        } else if count == 1 {
+            "Downloading 1 track".to_string()
+        } else {
+            format!("Downloading {count} tracks")
+        };
+        self.hud_toast("dl_queued", &msg, 1800, ui);
+        self.state_dirty = true;
+    }
+
+    pub(crate) fn remove_offline_copies_with_toast(
+        &mut self,
+        tracks: &[TrackItem],
+        host: &mut dyn PlatformHost,
+        ui: Option<&mut UiEngine>,
+    ) {
+        let mut removed = 0usize;
+        for t in tracks {
+            if t.is_remote && t.is_cached {
+                let key = if !t.uri.is_empty() { &t.uri } else { &t.id };
+                if host.remove_offline_copy(key) || (!t.id.is_empty() && host.remove_offline_copy(&t.id)) {
+                    removed += 1;
+                }
+            }
+        }
+        if removed > 0 {
+            let msg = self.ts(StrKey::OfflineCopyRemoved);
+            self.hud_toast("dl_removed", msg, 1800, ui);
+            self.state_dirty = true;
         }
     }
 
@@ -1532,7 +1690,7 @@ impl UIPodApp {
                 self.viz_fade = 0.0;
                 self.stack = vec![
                     Screen::MainMenu { sel: 0 },
-                    Screen::SettingsMenu { sel: 6 },
+                    Screen::SettingsMenu { sel: 5 },
                     Screen::VisualizersMenu { sel: 0 },
                     Screen::VisualizerPresets {
                         sel: self.viz_preset,
@@ -1587,7 +1745,7 @@ impl UIPodApp {
             other if other.starts_with("plugin:") => {
                 let pid = &other[7..];
                 if host.uses_in_process_plugins() {
-                    let launched = if pid == "text_viewer" {
+                    let launched = if pid == "text_viewer" || pid == "about" {
                         host.wasm_plugin_launch_about(self.is_uk())
                     } else {
                         host.wasm_plugin_launch(pid, None, self.is_uk())
@@ -1667,7 +1825,13 @@ impl UIPodApp {
         );
 
         let after_tel = host.audio_telemetry();
+        let live_anim = after_tel.is_buffering
+            || (matches!(self.stack.last(), Some(Screen::SourcesMenu { .. }))
+                && host.offline_download_progress().is_some());
         self.sync_from_telemetry(after_tel);
+        if live_anim {
+            self.state_dirty = true;
+        }
 
         self.render_frame(pcm_interleaved, sample_rate, dt, win_w, win_h, host, ui, viz);
     }
@@ -1819,6 +1983,7 @@ impl UIPodApp {
                 | Screen::VideoContextMenu { sel }
                 | Screen::TrackContextMenu { sel, .. }
                 | Screen::Artists { sel }
+                | Screen::ArtistAlbums { sel, .. }
                 | Screen::ArtistSongs { sel, .. }
                 | Screen::Albums { sel }
                 | Screen::AlbumSongs { sel, .. }
@@ -1914,14 +2079,6 @@ pub fn output_sink_label(lang: Lang, sink: AudioSinkKind) -> &'static str {
         AudioSinkKind::SpeakerOrJack { jack_plugged: true } => t(lang, StrKey::OutputHeadphones),
         AudioSinkKind::Bluetooth => t(lang, StrKey::OutputBluetooth),
         AudioSinkKind::UsbDac => t(lang, StrKey::OutputUsbDac),
-    }
-}
-
-pub(crate) fn media_source_label(lang: Lang, src: MediaSource) -> &'static str {
-    match src {
-        MediaSource::Local => t(lang, StrKey::SourceLocal),
-        MediaSource::Navidrome => "Navidrome",
-        MediaSource::Jellyfin => "Jellyfin",
     }
 }
 

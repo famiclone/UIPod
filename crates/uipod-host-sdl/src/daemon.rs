@@ -1621,67 +1621,6 @@ pub use linux_impl::{read_brick_hold_locked, DaemonController, HeadlessChordPoll
 #[cfg(not(all(target_os = "linux", not(target_os = "android"))))]
 pub use non_linux_impl::{read_brick_hold_locked, DaemonController, HeadlessChordPoller};
 
-/// Blocks `SIGUSR1` on the calling thread (`pthread_sigmask(SIG_BLOCK, ...)`) BEFORE spawning
-/// PowerVR GLES (`libIMGegl.so` / `pvrsrvkm`), SDL2, ALSA, or Rust worker threads so Rockbox's
-/// `thread-unix.c` `SIGUSR1` coroutine trampoline can NEVER be delivered to any non-Rockbox thread.
-pub fn block_sigusr1_current_thread() {
-    #[cfg(target_os = "macos")]
-    unsafe {
-        const SIG_BLOCK: c_int = 1;
-        const SIGUSR1: c_int = 30;
-        extern "C" {
-            fn pthread_sigmask(how: c_int, set: *const u32, oset: *mut u32) -> c_int;
-        }
-        let mask: u32 = 1u32 << (SIGUSR1 - 1);
-        let _ = pthread_sigmask(SIG_BLOCK, &mask, core::ptr::null_mut());
-    }
-    #[cfg(all(unix, not(target_os = "macos")))]
-    unsafe {
-        const SIG_BLOCK: c_int = 0;
-        const SIGUSR1: c_int = 10;
-        #[repr(C, align(8))]
-        struct RawSigSet([u64; 16]);
-        extern "C" {
-            fn pthread_sigmask(how: c_int, set: *const RawSigSet, oset: *mut RawSigSet) -> c_int;
-        }
-        let mut mask = RawSigSet([0u64; 16]);
-        mask.0[0] = 1u64 << (SIGUSR1 - 1);
-        let _ = pthread_sigmask(SIG_BLOCK, &mask, core::ptr::null_mut());
-    }
-}
-
-/// Returns `true` if `SIGUSR1` is currently blocked in the calling thread's `pthread_sigmask`.
-pub fn is_sigusr1_blocked_current_thread() -> bool {
-    #[cfg(target_os = "macos")]
-    unsafe {
-        const SIG_BLOCK: c_int = 1;
-        const SIGUSR1: c_int = 30;
-        extern "C" {
-            fn pthread_sigmask(how: c_int, set: *const u32, oset: *mut u32) -> c_int;
-        }
-        let mut cur: u32 = 0;
-        pthread_sigmask(SIG_BLOCK, core::ptr::null(), &mut cur) == 0
-            && (cur & (1u32 << (SIGUSR1 - 1))) != 0
-    }
-    #[cfg(all(unix, not(target_os = "macos")))]
-    unsafe {
-        const SIG_BLOCK: c_int = 0;
-        const SIGUSR1: c_int = 10;
-        #[repr(C, align(8))]
-        struct RawSigSet([u64; 16]);
-        extern "C" {
-            fn pthread_sigmask(how: c_int, set: *const RawSigSet, oset: *mut RawSigSet) -> c_int;
-        }
-        let mut cur = RawSigSet([0u64; 16]);
-        pthread_sigmask(SIG_BLOCK, core::ptr::null(), &mut cur) == 0
-            && (cur.0[0] & (1u64 << (SIGUSR1 - 1))) != 0
-    }
-    #[cfg(not(unix))]
-    {
-        true
-    }
-}
-
 /// Writes and `fsync`s a timestamped boot checkpoint to `$PAK_DIR/uipod_boot.log` (or `/tmp/uipod.log`).
 pub fn boot_log(step: &str) {
     #[cfg(all(unix, not(target_os = "android")))]

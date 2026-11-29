@@ -6,7 +6,7 @@ use std::collections::{HashMap, VecDeque};
 use std::ffi::CString;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock};
 
 use uipod_core::config::UipodSettings;
 use uipod_core::host::{
@@ -14,7 +14,8 @@ use uipod_core::host::{
 };
 use uipod_jellyfin::tp_jellyfin_cover_path_for;
 use uipod_library::{
-    display_title_for, extract_embedded_cover_bytes, rewrite_playlists_with_map, LibraryCoordinator,
+    display_title_for, extract_embedded_cover_bytes, probe_audio_file, rewrite_playlists_with_map,
+    LibraryCoordinator,
 };
 use uipod_navidrome::tp_navidrome_ensure_cover_cached;
 use uipod_nsf::{
@@ -23,7 +24,7 @@ use uipod_nsf::{
 use uipod_plugins::find_viewer_plugin_for_path;
 use uipod_ui::image_decode::{decode_image_rgb24_256, ALBUM_ART_DIM};
 
-use crate::c_bridge::with_bridge;
+use crate::runtime_state::{ensure_merged_view_lock_free, with_runtime as with_bridge};
 
 const LRU_BOOKMARK_CAP: usize = 256;
 const ART_CACHE_CAP: usize = 24;
@@ -760,10 +761,82 @@ pub fn list_directory(dir_path: &str, lib_coord: &LibraryCoordinator) -> Result<
     Ok(entries)
 }
 
+const PROBED_TAG_CACHE_CAP: usize = 512;
+
+fn probed_tag_cache() -> &'static Mutex<HashMap<String, TrackItem>> {
+    static CACHE: OnceLock<Mutex<HashMap<String, TrackItem>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Normalizes `.` and `..` path segments lexically while preserving any `#<subtrack>` fragment
+/// and leaving `scheme://` URIs untouched.
+pub fn normalize_lexical_uri(uri: &str) -> String {
+    let trimmed = uri.trim();
+    if trimmed.is_empty() || trimmed.contains("://") {
+        return trimmed.to_string();
+    }
+    let parsed = parse_subtrack_uri(trimmed);
+    let raw_base = parsed.file_path;
+    let is_abs = raw_base.starts_with('/');
+    let mut parts: Vec<&str> = Vec::new();
+    for seg in raw_base.split(['/', '\\']) {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                if let Some(&last) = parts.last() {
+                    if last != ".." {
+                        parts.pop();
+                    } else if !is_abs {
+                        parts.push("..");
+                    }
+                } else if !is_abs {
+                    parts.push("..");
+                }
+            }
+            other => parts.push(other),
+        }
+    }
+    let norm_base = if is_abs {
+        format!("/{}", parts.join("/"))
+    } else if parts.is_empty() {
+        ".".to_string()
+    } else {
+        parts.join("/")
+    };
+    if let Some(sub) = parsed.subtrack_index {
+        format_subtrack_uri(&norm_base, sub)
+    } else {
+        norm_base
+    }
+}
+
 pub fn track_item_from_local_path(path: &Path, lib_coord: &LibraryCoordinator) -> TrackItem {
-    let full_str = path.to_string_lossy().into_owned();
+    track_item_from_local_path_with_sub(path, None, lib_coord)
+}
+
+pub fn track_item_from_local_path_with_sub(
+    path: &Path,
+    subtrack: Option<u16>,
+    lib_coord: &LibraryCoordinator,
+) -> TrackItem {
+    let full_str = normalize_lexical_uri(&path.to_string_lossy());
+    let target_uri = if let Some(sub) = subtrack {
+        format_subtrack_uri(&full_str, sub)
+    } else {
+        full_str.clone()
+    };
+
+    // 1. O(1) / indexed lookup in `LibraryIndex`
     let snap = lib_coord.snapshot();
-    if let Some(rec) = snap.tracks_for_file(&full_str).into_iter().next() {
+    let rec_opt = {
+        let mut candidates = snap.tracks_for_file(&full_str).into_iter();
+        if let Some(sub) = subtrack {
+            candidates.find(|r| r.subtrack_index == sub as i16)
+        } else {
+            candidates.next()
+        }
+    };
+    if let Some(rec) = rec_opt {
         let uri = snap.arena.get(rec.uri_path).to_string();
         let sr_hz = rec.sample_rate();
         return TrackItem {
@@ -793,51 +866,124 @@ pub fn track_item_from_local_path(path: &Path, lib_coord: &LibraryCoordinator) -
         };
     }
 
-    let stem = path
+    // 2. O(1) lookup in `MergedCatalogView`
+    let merged = ensure_merged_view_lock_free();
+    if let Some(m) = merged
+        .lookup_by_path(&target_uri)
+        .or_else(|| merged.lookup_by_path(&full_str))
+    {
+        return TrackItem {
+            id: target_uri.clone(),
+            uri: target_uri,
+            title: m.title.clone(),
+            artist: if !m.artist.is_empty() {
+                m.artist.clone()
+            } else {
+                m.browse_artist.clone()
+            },
+            album: m.album.clone(),
+            genre: m.genre.clone(),
+            codec: ext_uppercase_tag(&full_str),
+            duration_ms: m.duration_ms,
+            track_num: m.track_num as u32,
+            disc_num: m.disc_num as u32,
+            is_nsf: is_nsf_path(&full_str),
+            nsf_subtrack: subtrack,
+            is_remote: false,
+            is_cached: true,
+            ..Default::default()
+        };
+    }
+
+    // 3. Fast in-RAM cache of probed unindexed files
+    if let Ok(cache) = probed_tag_cache().lock() {
+        if let Some(cached) = cache.get(&target_uri) {
+            return cached.clone();
+        }
+    }
+
+    let norm_path = Path::new(&full_str);
+    let stem = norm_path
         .file_stem()
         .and_then(|s| s.to_str())
         .unwrap_or("Unknown")
         .to_string();
-    let folder = path
+    let folder = norm_path
         .parent()
         .and_then(|p| p.file_name())
         .and_then(|s| s.to_str())
         .unwrap_or("")
         .to_string();
 
-    if path
-        .extension()
-        .and_then(|e| e.to_str())
-        .is_some_and(|e| e.eq_ignore_ascii_case("gsf") || e.eq_ignore_ascii_case("minigsf"))
-    {
-        if let Some(gsf) = uipod_codecs::parse_gsf_metadata_from_file(path) {
-            return TrackItem {
-                id: full_str.clone(),
-                uri: full_str.clone(),
-                title: gsf.title.unwrap_or(stem),
-                artist: gsf.artist.unwrap_or_default(),
-                album: gsf.album.unwrap_or(folder),
-                genre: gsf.genre.unwrap_or_else(|| "Chiptune".to_string()),
+    // 4. Fast `lofty` / chiptune header probe (`read_cover_art(false)`) when file exists outside indexed folders
+    if norm_path.is_file() {
+        let probed_list = probe_audio_file(norm_path);
+        let picked = if let Some(sub) = subtrack {
+            probed_list
+                .iter()
+                .find(|p| p.subtrack_index == Some(sub))
+                .or_else(|| probed_list.first())
+                .cloned()
+        } else {
+            probed_list.into_iter().next()
+        };
+        if let Some(p) = picked {
+            let eff_artist = if !p.artist.trim().is_empty() {
+                p.artist
+            } else {
+                p.album_artist
+            };
+            let item = TrackItem {
+                id: target_uri.clone(),
+                uri: target_uri.clone(),
+                title: if p.title.trim().is_empty() {
+                    stem
+                } else {
+                    p.title
+                },
+                artist: eff_artist,
+                album: if p.album.trim().is_empty() {
+                    folder
+                } else {
+                    p.album
+                },
+                genre: p.genre,
                 codec: ext_uppercase_tag(&full_str),
-                samplerate: format!("{:.1} kHz", gsf.sample_rate as f32 / 1000.0),
-                duration_ms: gsf.duration_ms,
-                track_num: gsf.track_num.max(0) as u32,
-                disc_num: 1,
-                is_nsf: false,
+                samplerate: if p.sample_rate > 0 {
+                    format!("{:.1} kHz", p.sample_rate as f32 / 1000.0)
+                } else {
+                    String::new()
+                },
+                duration_ms: p.duration_ms,
+                track_num: p.track_num as u32,
+                disc_num: p.disc_num.max(1) as u32,
+                is_nsf: is_nsf_path(&full_str) || p.subtrack_index.is_some(),
+                nsf_subtrack: p.subtrack_index.or(subtrack),
+                nsf_is_sfx: p.track_kind != 0,
+                nsf_chip_flags: p.chip_flags,
+                nsf_loop_ms: p.loop_point_ms,
                 is_remote: false,
                 is_cached: true,
                 ..Default::default()
             };
+            if let Ok(mut cache) = probed_tag_cache().lock() {
+                if cache.len() >= PROBED_TAG_CACHE_CAP {
+                    cache.clear();
+                }
+                cache.insert(target_uri, item.clone());
+            }
+            return item;
         }
     }
 
     TrackItem {
-        id: full_str.clone(),
-        uri: full_str.clone(),
+        id: target_uri.clone(),
+        uri: target_uri,
         title: stem,
         album: folder,
         codec: ext_uppercase_tag(&full_str),
         is_nsf: is_nsf_path(&full_str),
+        nsf_subtrack: subtrack,
         is_remote: false,
         is_cached: true,
         ..Default::default()
@@ -1138,14 +1284,30 @@ pub fn scan_soundfonts(paths: &HostPaths, current_sf2: Option<&str>) -> Vec<Soun
 // Playlists (`<playlists_dir>/*.m3u8` + Server Synced `.m3u8`)
 // ============================================================================
 
-fn resolve_any_track_uri(uri: &str, lib_coord: &LibraryCoordinator) -> TrackItem {
-    // Check remote catalogs first
-    let (nav_arc, jf_arc) = with_bridge(|b| (Arc::clone(&b.nav_catalog), Arc::clone(&b.jf_catalog)));
+pub fn resolve_any_track_uri(uri: &str, lib_coord: &LibraryCoordinator) -> TrackItem {
+    let norm_uri = normalize_lexical_uri(uri);
+    let clean_id = norm_uri
+        .strip_prefix("uipod-nd://")
+        .or_else(|| norm_uri.strip_prefix("uipod-jf://"))
+        .unwrap_or(norm_uri.as_str());
+
+    // 1. Check remote catalogs by local cache path OR song ID (`O(1)`)
+    let (nav_arc, jf_arc) =
+        with_bridge(|b| (Arc::clone(&b.nav_catalog), Arc::clone(&b.jf_catalog)));
     if let Ok(nav) = nav_arc.lock() {
-        if let Some(r) = nav.lookup_by_path(uri) {
+        if let Some(r) = nav
+            .lookup_by_path(&norm_uri)
+            .or_else(|| nav.lookup_by_song_id(clean_id))
+        {
+            let canon_path = nav.arena.get(r.path);
+            let eff_uri = if !canon_path.is_empty() {
+                canon_path.to_string()
+            } else {
+                norm_uri.clone()
+            };
             return TrackItem {
-                id: uri.to_string(),
-                uri: uri.to_string(),
+                id: eff_uri.clone(),
+                uri: eff_uri.clone(),
                 title: nav.arena.get(r.title).to_string(),
                 artist: nav.arena.get(r.artist).to_string(),
                 album: nav.arena.get(r.album).to_string(),
@@ -1155,16 +1317,25 @@ fn resolve_any_track_uri(uri: &str, lib_coord: &LibraryCoordinator) -> TrackItem
                 track_num: r.track_num as u32,
                 disc_num: r.disc_num as u32,
                 is_remote: true,
-                is_cached: Path::new(uri).is_file(),
+                is_cached: Path::new(&eff_uri).is_file(),
                 ..Default::default()
             };
         }
     }
     if let Ok(jf) = jf_arc.lock() {
-        if let Some(r) = jf.lookup_track_by_path(uri) {
+        if let Some(r) = jf
+            .lookup_track_by_path(&norm_uri)
+            .or_else(|| jf.lookup_track_by_song_id(clean_id))
+        {
+            let canon_path = jf.arena.get(r.path);
+            let eff_uri = if !canon_path.is_empty() {
+                canon_path.to_string()
+            } else {
+                norm_uri.clone()
+            };
             return TrackItem {
-                id: uri.to_string(),
-                uri: uri.to_string(),
+                id: eff_uri.clone(),
+                uri: eff_uri.clone(),
                 title: jf.arena.get(r.title).to_string(),
                 artist: jf.arena.get(r.artist).to_string(),
                 album: jf.arena.get(r.album).to_string(),
@@ -1174,24 +1345,24 @@ fn resolve_any_track_uri(uri: &str, lib_coord: &LibraryCoordinator) -> TrackItem
                 track_num: r.track_num as u32,
                 disc_num: r.disc_num as u32,
                 is_remote: true,
-                is_cached: Path::new(uri).is_file(),
+                is_cached: Path::new(&eff_uri).is_file(),
                 ..Default::default()
             };
         }
     }
 
-    if uri.starts_with('/') {
-        let parsed = parse_subtrack_uri(uri);
-        let mut ti = track_item_from_local_path(Path::new(parsed.file_path), lib_coord);
-        ti.id = uri.to_string();
-        ti.uri = uri.to_string();
-        ti.nsf_subtrack = parsed.subtrack_index;
-        ti
+    if norm_uri.starts_with('/') {
+        let parsed = parse_subtrack_uri(&norm_uri);
+        track_item_from_local_path_with_sub(
+            Path::new(parsed.file_path),
+            parsed.subtrack_index,
+            lib_coord,
+        )
     } else {
         TrackItem {
-            id: uri.to_string(),
-            uri: uri.to_string(),
-            title: uri.to_string(),
+            id: norm_uri.clone(),
+            uri: norm_uri.clone(),
+            title: norm_uri,
             is_remote: true,
             is_cached: false,
             ..Default::default()
@@ -1200,9 +1371,10 @@ fn resolve_any_track_uri(uri: &str, lib_coord: &LibraryCoordinator) -> TrackItem
 }
 
 fn parse_m3u8_tracks(path: &Path, lib_coord: &LibraryCoordinator) -> Vec<TrackItem> {
-    let Ok(txt) = fs::read_to_string(path) else {
+    let Ok(raw_txt) = fs::read_to_string(path) else {
         return Vec::new();
     };
+    let txt = raw_txt.strip_prefix('\u{feff}').unwrap_or(&raw_txt);
     let parent = path.parent().unwrap_or_else(|| Path::new("/"));
     let mut pending_extinf: Option<(u32, String, String)> = None;
     let mut out = Vec::new();
@@ -1221,7 +1393,10 @@ fn parse_m3u8_tracks(path: &Path, lib_coord: &LibraryCoordinator) -> Vec<TrackIt
                     .filter(|&s| s > 0)
                     .map(|s| (s as u32).saturating_mul(1000))
                     .unwrap_or(0);
-                let (artist, title) = match disp.split_once(" - ") {
+                let (artist, title) = match disp
+                    .split_once(" - ")
+                    .or_else(|| disp.split_once(" — "))
+                {
                     Some((a, t)) => (a.trim().to_string(), t.trim().to_string()),
                     None => (String::new(), disp.trim().to_string()),
                 };
@@ -1234,21 +1409,27 @@ fn parse_m3u8_tracks(path: &Path, lib_coord: &LibraryCoordinator) -> Vec<TrackIt
         }
 
         let resolved_uri = if line.starts_with('/') || line.contains("://") {
-            line.to_string()
+            normalize_lexical_uri(line)
         } else {
-            parent.join(line).to_string_lossy().into_owned()
+            normalize_lexical_uri(&parent.join(line).to_string_lossy())
         };
 
         let mut item = resolve_any_track_uri(&resolved_uri, lib_coord);
         if let Some((dur_ms, artist, title)) = pending_extinf.take() {
-            let unindexed = item.duration_ms == 0;
-            if unindexed && dur_ms > 0 {
+            let base_file = parse_subtrack_uri(&item.uri).file_path;
+            let raw_stem = Path::new(base_file)
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("");
+            if item.duration_ms == 0 && dur_ms > 0 {
                 item.duration_ms = dur_ms;
             }
-            if (unindexed || item.artist.is_empty()) && !artist.is_empty() {
+            if item.artist.trim().is_empty() && !artist.is_empty() {
                 item.artist = artist;
             }
-            if (unindexed || item.title.is_empty() || item.title == item.uri) && !title.is_empty() {
+            if (item.title.trim().is_empty() || item.title == item.uri || item.title == raw_stem)
+                && !title.is_empty()
+            {
                 item.title = title;
             }
         }
@@ -1332,15 +1513,14 @@ pub fn list_all_playlists(paths: &HostPaths, source: MediaSource) -> Vec<Playlis
         out.extend(local_pls);
     }
 
-    // Include synced remote server `.m3u8` playlists when Navidrome or Jellyfin is active
-    let remote_dir_opt = match source {
-        MediaSource::Navidrome => Some(paths.remote_playlists_dir(false)),
-        MediaSource::Jellyfin => Some(paths.remote_playlists_dir(true)),
-        MediaSource::Local => None,
-    };
-    if let Some(rdir) = remote_dir_opt {
+    // Include synced remote server `.m3u8` playlists (Navidrome + Jellyfin) in unified view
+    let _ = source;
+    let mut rem_pls = Vec::new();
+    for rdir in [
+        paths.remote_playlists_dir(false),
+        paths.remote_playlists_dir(true),
+    ] {
         if let Ok(rd) = fs::read_dir(&rdir) {
-            let mut rem_pls = Vec::new();
             for item in rd.flatten() {
                 let p = item.path();
                 let is_m3u = p
@@ -1365,10 +1545,10 @@ pub fn list_all_playlists(paths: &HostPaths, source: MediaSource) -> Vec<Playlis
                     is_remote: true,
                 });
             }
-            rem_pls.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
-            out.extend(rem_pls);
         }
     }
+    rem_pls.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+    out.extend(rem_pls);
 
     out
 }

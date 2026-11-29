@@ -260,6 +260,7 @@ pub struct NavidromeCatalog {
     pub arena: StringArena,
     pub tracks: Vec<RemoteTrackRec>,
     by_path: HashMap<String, usize>,
+    by_song_id: HashMap<String, usize>,
     staging: Option<(bool, Vec<RemoteTrackInput>)>, // (replace_all, rows)
 }
 
@@ -289,6 +290,7 @@ impl NavidromeCatalog {
             arena: arena_b.finish(),
             tracks,
             by_path: HashMap::new(),
+            by_song_id: HashMap::new(),
             staging: None,
         };
         cat.rebuild_lookup();
@@ -298,10 +300,16 @@ impl NavidromeCatalog {
     fn rebuild_lookup(&mut self) {
         self.by_path.clear();
         self.by_path.reserve(self.tracks.len());
+        self.by_song_id.clear();
+        self.by_song_id.reserve(self.tracks.len());
         for (i, t) in self.tracks.iter().enumerate() {
             let p = self.arena.get(t.path);
             if !p.is_empty() {
                 self.by_path.insert(p.to_string(), i);
+            }
+            let sid = self.arena.get(t.song_id);
+            if !sid.is_empty() {
+                self.by_song_id.insert(sid.to_string(), i);
             }
         }
     }
@@ -394,6 +402,7 @@ impl NavidromeCatalog {
             arena,
             tracks,
             by_path: HashMap::new(),
+            by_song_id: HashMap::new(),
             staging: None,
         };
         out.rebuild_lookup();
@@ -402,6 +411,11 @@ impl NavidromeCatalog {
 
     pub fn lookup_by_path(&self, path: &str) -> Option<&RemoteTrackRec> {
         let &idx = self.by_path.get(path)?;
+        self.tracks.get(idx)
+    }
+
+    pub fn lookup_by_song_id(&self, song_id: &str) -> Option<&RemoteTrackRec> {
+        let &idx = self.by_song_id.get(song_id)?;
         self.tracks.get(idx)
     }
 
@@ -600,6 +614,7 @@ pub struct JellyfinCatalog {
     pub videos: Vec<JfVideoRec>,
     pub tracks: Vec<RemoteTrackRec>,
     track_by_path: HashMap<String, usize>,
+    track_by_song_id: HashMap<String, usize>,
     video_by_id: HashMap<String, usize>,
     staging: Option<JfStaging>,
 }
@@ -689,6 +704,7 @@ impl JellyfinCatalog {
             videos,
             tracks,
             track_by_path: HashMap::new(),
+            track_by_song_id: HashMap::new(),
             video_by_id: HashMap::new(),
             staging: None,
         };
@@ -698,10 +714,15 @@ impl JellyfinCatalog {
 
     fn rebuild_lookups(&mut self) {
         self.track_by_path.clear();
+        self.track_by_song_id.clear();
         for (i, t) in self.tracks.iter().enumerate() {
             let p = self.arena.get(t.path);
             if !p.is_empty() {
                 self.track_by_path.insert(p.to_string(), i);
+            }
+            let sid = self.arena.get(t.song_id);
+            if !sid.is_empty() {
+                self.track_by_song_id.insert(sid.to_string(), i);
             }
         }
         self.video_by_id.clear();
@@ -950,6 +971,7 @@ impl JellyfinCatalog {
             videos,
             tracks,
             track_by_path: HashMap::new(),
+            track_by_song_id: HashMap::new(),
             video_by_id: HashMap::new(),
             staging: None,
         };
@@ -967,6 +989,11 @@ impl JellyfinCatalog {
 
     pub fn lookup_track_by_path(&self, path: &str) -> Option<&RemoteTrackRec> {
         let &idx = self.track_by_path.get(path)?;
+        self.tracks.get(idx)
+    }
+
+    pub fn lookup_track_by_song_id(&self, song_id: &str) -> Option<&RemoteTrackRec> {
+        let &idx = self.track_by_song_id.get(song_id)?;
         self.tracks.get(idx)
     }
 
@@ -1208,6 +1235,7 @@ pub struct MergedCatalogView {
     pub remote_gen: u32,
     pub offline_mode: bool,
     pub tracks: Vec<MergedTrack>,
+    by_path: HashMap<String, usize>,
 }
 
 fn norm_dedup_token(src: &str) -> String {
@@ -1367,12 +1395,24 @@ impl MergedCatalogView {
             }
         }
 
+        let mut by_path = HashMap::with_capacity(tracks.len());
+        for (idx, trk) in tracks.iter().enumerate() {
+            by_path.insert(trk.path.clone(), idx);
+        }
+
         Self {
             local_gen,
             remote_gen,
             offline_mode,
             tracks,
+            by_path,
         }
+    }
+
+    #[inline]
+    pub fn lookup_by_path(&self, path: &str) -> Option<&MergedTrack> {
+        let &idx = self.by_path.get(path)?;
+        self.tracks.get(idx)
     }
 
     pub fn music_paths_shuffled_sample(&self, max_limit: usize, seed: u64) -> Vec<&str> {
@@ -1445,11 +1485,40 @@ impl MergedCatalogView {
             .collect();
         if browse_artist.is_some() {
             out.sort_by(|(alb_a, yr_a), (alb_b, yr_b)| {
-                yr_a.cmp(yr_b).then_with(|| cmp_natural_nocase(alb_a, alb_b))
+                (*yr_a <= 0)
+                    .cmp(&(*yr_b <= 0))
+                    .then_with(|| yr_a.cmp(yr_b))
+                    .then_with(|| cmp_natural_nocase(alb_a, alb_b))
             });
         } else {
             out.sort_by(|(alb_a, _), (alb_b, _)| cmp_natural_nocase(alb_a, alb_b));
         }
+        out
+    }
+
+    /// Returns `(album_title, year, track_count)` for a single artist sorted chronologically.
+    pub fn artist_albums_detailed(&self, category: u8, browse_artist: &str) -> Vec<(&str, i16, u32)> {
+        let mut groups: HashMap<&str, (i16, u32)> = HashMap::new();
+        for t in &self.tracks {
+            if t.category != category || t.browse_artist != browse_artist {
+                continue;
+            }
+            let e = groups.entry(t.album.as_str()).or_insert((0, 0));
+            if t.year > e.0 {
+                e.0 = t.year;
+            }
+            e.1 += 1;
+        }
+        let mut out: Vec<(&str, i16, u32)> = groups
+            .into_iter()
+            .map(|(alb, (yr, cnt))| (alb, yr, cnt))
+            .collect();
+        out.sort_by(|(alb_a, yr_a, _), (alb_b, yr_b, _)| {
+            (*yr_a <= 0)
+                .cmp(&(*yr_b <= 0))
+                .then_with(|| yr_a.cmp(yr_b))
+                .then_with(|| cmp_natural_nocase(alb_a, alb_b))
+        });
         out
     }
 

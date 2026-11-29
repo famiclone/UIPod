@@ -18,7 +18,8 @@ use crate::icons::{
     color_with_alpha, draw_arrow_down_64, draw_arrow_s, draw_battery, draw_chevron_left_s,
     draw_chevron_s, draw_filetype_icon, draw_fx_64, draw_header_source_icon, draw_hold_lock,
     draw_hud_card_frame, draw_icon_note_scaled, draw_infinity_badge, draw_play_mode_icon,
-    draw_scrollbar_v, draw_seekbar_track_h, draw_seekbar_track_h_with_loop, draw_toggle,
+    draw_scrollbar_v, draw_seekbar_buffering_h, draw_seekbar_track_h,
+    draw_seekbar_track_h_with_loop, draw_toggle,
     draw_volume_popup, draw_volume_popup_alpha, fill_rounded_rect, stroke_rounded_rect_inside,
 };
 use crate::layout::{
@@ -1597,18 +1598,31 @@ impl UiEngine {
                 }
             }
 
-            draw_seekbar_track_h_with_loop(
-                &mut self.canvas,
-                alt.seekbar_track.x,
-                alt.seekbar_track.y,
-                alt.seekbar_track.w,
-                alt.seekbar_track.h,
-                state.progress,
-                state.nsf_loop_progress,
-                pal.fg1,
-                pal.fg2,
-                pal.fg,
-            );
+            if state.is_buffering {
+                draw_seekbar_buffering_h(
+                    &mut self.canvas,
+                    alt.seekbar_track.x,
+                    alt.seekbar_track.y,
+                    alt.seekbar_track.w,
+                    alt.seekbar_track.h,
+                    state.buffering_phase,
+                    pal.fg1,
+                    pal.fg2,
+                );
+            } else {
+                draw_seekbar_track_h_with_loop(
+                    &mut self.canvas,
+                    alt.seekbar_track.x,
+                    alt.seekbar_track.y,
+                    alt.seekbar_track.w,
+                    alt.seekbar_track.h,
+                    state.progress,
+                    state.nsf_loop_progress,
+                    pal.fg1,
+                    pal.fg2,
+                    pal.fg,
+                );
+            }
 
             if !state.dj_status_label.trim().is_empty() {
                 use crate::layout::dj_status_spec as djs;
@@ -1903,18 +1917,31 @@ impl UiEngine {
         }
 
         // 4. Seekbar [640] (32, 594, 960, 84): horizontal track 960x24 (`fg1` border, `fg2` fill, optional loop tick)
-        draw_seekbar_track_h_with_loop(
-            &mut self.canvas,
-            np.seekbar_track.x,
-            np.seekbar_track.y,
-            np.seekbar_track.w,
-            np.seekbar_track.h,
-            state.progress,
-            state.nsf_loop_progress,
-            pal.fg1,
-            pal.fg2,
-            pal.fg,
-        );
+        if state.is_buffering {
+            draw_seekbar_buffering_h(
+                &mut self.canvas,
+                np.seekbar_track.x,
+                np.seekbar_track.y,
+                np.seekbar_track.w,
+                np.seekbar_track.h,
+                state.buffering_phase,
+                pal.fg1,
+                pal.fg2,
+            );
+        } else {
+            draw_seekbar_track_h_with_loop(
+                &mut self.canvas,
+                np.seekbar_track.x,
+                np.seekbar_track.y,
+                np.seekbar_track.w,
+                np.seekbar_track.h,
+                state.progress,
+                state.nsf_loop_progress,
+                pal.fg1,
+                pal.fg2,
+                pal.fg,
+            );
+        }
 
         let label_base_y = Self::cap_centered_baseline(np.seekbar_labels.center_y(), 32.0);
         let mut lp = Paint::color(pal.fg);

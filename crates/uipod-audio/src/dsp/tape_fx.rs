@@ -273,6 +273,49 @@ impl TapeDeckFx {
     }
 
     #[inline]
+    pub fn is_pause_fx_active(&self) -> bool {
+        self.is_tape_active() && self.pause_fx
+    }
+
+    #[inline]
+    pub fn is_steady_run(&self) -> bool {
+        if !self.is_tape_active() {
+            return true;
+        }
+        self.motor_mode == TapeMotorMode::Run
+            && self.seeded_frames >= TAPE_SEED_FRAMES
+            && !self.pause_req_pending
+    }
+
+    #[inline]
+    pub fn is_stopped_idle(&self) -> bool {
+        if !self.is_tape_active() {
+            return false;
+        }
+        self.motor_mode == TapeMotorMode::Stopped
+            && self.click_lo_env <= 0.0005
+            && !self.pause_req_pending
+    }
+
+    #[inline]
+    pub fn motor_rate(&self) -> f32 {
+        if !self.is_tape_active() {
+            1.0
+        } else {
+            self.motor_speed
+        }
+    }
+
+    #[inline]
+    pub fn park_stopped(&mut self) {
+        self.pause_req_pending = false;
+        self.motor_mode = TapeMotorMode::Stopped;
+        self.motor_speed = 0.0;
+        self.click_hi_env = 0.0;
+        self.click_lo_env = 0.0;
+    }
+
+    #[inline]
     pub fn delay_us(&self) -> u32 {
         if self.is_tape_active() {
             self.cur_delay_us
@@ -337,7 +380,7 @@ impl TapeDeckFx {
             self.motor_mode = TapeMotorMode::Run;
             self.motor_speed = 1.0;
             self.frames_until_first_crease = (2.8 * (self.sample_rate as f32)) as u32;
-        } else if prev_tape && !now_tape {
+        } else if (prev_tape && !now_tape) || (!self.pause_fx && self.motor_mode != TapeMotorMode::Run) {
             self.pause_req_pending = false;
             self.motor_mode = TapeMotorMode::Run;
             self.motor_speed = 1.0;
@@ -394,6 +437,10 @@ impl TapeDeckFx {
         if !self.is_tape_active() || !self.pause_fx {
             return false;
         }
+        if self.motor_mode == TapeMotorMode::Stopped || self.seeded_frames == 0 {
+            self.park_stopped();
+            return true;
+        }
         self.ramp_start_speed = if self.motor_speed > 0.08 {
             self.motor_speed
         } else {
@@ -418,6 +465,22 @@ impl TapeDeckFx {
         }
     }
 
+    pub fn begin_cold_start(&mut self) {
+        self.pause_req_pending = false;
+        if !self.is_tape_active() || !self.pause_fx {
+            self.motor_mode = TapeMotorMode::Run;
+            self.motor_speed = 1.0;
+            return;
+        }
+        let start_v = 0.14;
+        self.ramp_start_speed = start_v;
+        self.motor_speed = start_v;
+        self.ramp_prog = 0.0;
+        self.spinup_rate = 1.0 / (0.28 * (self.sample_rate as f32));
+        self.motor_mode = TapeMotorMode::SpinUp;
+        self.fire_mech_click(0.11);
+    }
+
     pub fn begin_resume(&mut self) {
         self.pause_req_pending = false;
         if !self.is_tape_active() || !self.pause_fx {
@@ -425,20 +488,26 @@ impl TapeDeckFx {
             self.motor_speed = 1.0;
             return;
         }
-        let mid_spindown =
-            self.motor_mode == TapeMotorMode::SpinDown && self.motor_speed > 0.14;
-        if !mid_spindown {
-            self.seeded_frames = 0;
-            self.in_accum = 0.0;
-            self.base_age = TAPE_SEED_FRAMES as f64;
+        if self.motor_mode == TapeMotorMode::Run && self.motor_speed >= 0.999 {
+            return;
         }
-        let start_v = if mid_spindown { self.motor_speed } else { 0.14 };
+        let reversing_active = matches!(
+            self.motor_mode,
+            TapeMotorMode::SpinDown | TapeMotorMode::SpinUp
+        ) && self.motor_speed > 0.0;
+        // Preserve `seeded_frames`, `base_age`, and `in_accum` whenever the ring is already
+        // seeded in the current epoch so resume accelerates from the exact parked sample!
+        let start_v = if reversing_active {
+            self.motor_speed.max(0.04)
+        } else {
+            0.14
+        };
         self.ramp_start_speed = start_v;
         self.motor_speed = start_v;
         self.ramp_prog = 0.0;
         self.spinup_rate = 1.0 / (0.28 * (self.sample_rate as f32));
         self.motor_mode = TapeMotorMode::SpinUp;
-        self.fire_mech_click(0.11);
+        self.fire_mech_click(if reversing_active { 0.06 } else { 0.11 });
     }
 
     pub fn on_seek_or_stop(&mut self) {
@@ -540,11 +609,42 @@ impl TapeDeckFx {
         }
     }
 
+    #[inline]
+    fn compute_wow_targets(&self) -> (f32, f32) {
+        let w = (self.wow_pct as f32) * 0.01;
+        if w <= 0.001 {
+            return (0.0, 0.0);
+        }
+        let wow_shape = 0.35 * w + 0.65 * w * w;
+        let wow_span = wow_shape * 520.0 * self.sr_scale;
+        let flut_span = wow_shape * 52.0 * self.sr_scale;
+
+        let wow_raw = 0.50 * fast_sin2pi(self.wow1_ph)
+            + 0.25 * fast_sin2pi(self.wow2_ph + 0.17)
+            + 0.25 * self.wow_drift;
+        let wow_u = (0.5 + 0.5 * wow_raw).max(0.0);
+
+        let fl_l = 0.5 + 0.35 * fast_sin2pi(self.flut1_ph) + 0.15 * fast_sin2pi(self.flut2_ph);
+        let fl_r = 0.5 + 0.35 * fast_sin2pi(self.flut1_ph + 0.07)
+            - 0.15 * fast_sin2pi(self.flut2_ph + 0.03);
+
+        let tgt_l = wow_u * wow_span + fl_l * flut_span;
+        let tgt_r = wow_u * (wow_span * 0.985) + fl_r * flut_span + w * 3.5 * self.sr_scale;
+        (tgt_l, tgt_r)
+    }
+
     fn update_wow_subblock(&mut self, capstan_v: f32) {
         let w = (self.wow_pct as f32) * 0.01;
-        if w <= 0.001 || capstan_v <= 0.001 {
+        if w <= 0.001 {
             self.dly_step_l = -self.dly_mod_l * (1.0 / LFO_SUBBLOCK as f32);
             self.dly_step_r = -self.dly_mod_r * (1.0 / LFO_SUBBLOCK as f32);
+            self.lfo_rem = LFO_SUBBLOCK;
+            return;
+        }
+        if capstan_v <= 0.001 {
+            // Freeze physical tape lookback offset while capstan is stopped so resume never snaps!
+            self.dly_step_l = 0.0;
+            self.dly_step_r = 0.0;
             self.lfo_rem = LFO_SUBBLOCK;
             return;
         }
@@ -568,22 +668,7 @@ impl TapeDeckFx {
             self.flut2_ph -= 1.0;
         }
 
-        let wow_shape = 0.35 * w + 0.65 * w * w;
-        let wow_span = wow_shape * 520.0 * self.sr_scale;
-        let flut_span = wow_shape * 52.0 * self.sr_scale;
-
-        let wow_raw = 0.50 * fast_sin2pi(self.wow1_ph)
-            + 0.25 * fast_sin2pi(self.wow2_ph + 0.17)
-            + 0.25 * self.wow_drift;
-        let wow_u = (0.5 + 0.5 * wow_raw).max(0.0);
-
-        let fl_l = 0.5 + 0.35 * fast_sin2pi(self.flut1_ph) + 0.15 * fast_sin2pi(self.flut2_ph);
-        let fl_r = 0.5 + 0.35 * fast_sin2pi(self.flut1_ph + 0.07)
-            - 0.15 * fast_sin2pi(self.flut2_ph + 0.03);
-
-        let tgt_l = wow_u * wow_span + fl_l * flut_span;
-        let tgt_r = wow_u * (wow_span * 0.985) + fl_r * flut_span + w * 3.5 * self.sr_scale;
-
+        let (tgt_l, tgt_r) = self.compute_wow_targets();
         self.dly_step_l = (tgt_l - self.dly_mod_l) * (1.0 / LFO_SUBBLOCK as f32);
         self.dly_step_r = (tgt_r - self.dly_mod_r) * (1.0 / LFO_SUBBLOCK as f32);
         self.lfo_rem = LFO_SUBBLOCK;
@@ -658,8 +743,9 @@ impl TapeDeckFx {
                 s_r += self.head_lp[1] * hb_gain;
             }
 
-            self.tone_lp[0] += self.tone_alpha * (s_l - self.tone_lp[0]);
-            self.tone_lp[1] += self.tone_alpha * (s_r - self.tone_lp[1]);
+            let eff_tone_alpha = self.tone_alpha * (0.25 + 0.75 * capstan_v.clamp(0.0, 1.0));
+            self.tone_lp[0] += eff_tone_alpha * (s_l - self.tone_lp[0]);
+            self.tone_lp[1] += eff_tone_alpha * (s_r - self.tone_lp[1]);
             s_l = self.tone_lp[0];
             s_r = self.tone_lp[1];
 
@@ -698,7 +784,8 @@ impl TapeDeckFx {
 
                 let air_l = (wn_l - self.hiss_hp_lp[0]) * 0.38 + self.hiss_lp[0] * 0.62;
                 let air_r = (wn_r - self.hiss_hp_lp[1]) * 0.38 + self.hiss_lp[1] * 0.62;
-                let speed_gate = capstan_v.min(1.0);
+                let v_gate = capstan_v.clamp(0.0, 1.0);
+                let speed_gate = v_gate * v_gate;
                 let hiss_gain = self.hiss_base_gain * speed_gate;
                 s_l += air_l * hiss_gain;
                 s_r += air_r * hiss_gain;
@@ -728,6 +815,132 @@ impl TapeDeckFx {
         (s_l, s_r)
     }
 
+    fn seed_initial_frame(&mut self, l0: f32, r0: f32, consumed_seed_frame: bool) {
+        let (tgt_l, tgt_r) = self.compute_wow_targets();
+        self.dly_mod_l = tgt_l;
+        self.dly_mod_r = tgt_r;
+        self.dly_step_l = 0.0;
+        self.dly_step_r = 0.0;
+        self.lfo_rem = 0;
+        self.tone_lp = [l0, r0];
+        let lookback_slots =
+            (tgt_l.max(tgt_r).ceil() as usize + (TAPE_SEED_FRAMES as usize) + 8)
+                .min(TAPE_RING_FRAMES / 2);
+        for _ in 0..lookback_slots {
+            let wp = self.write_pos;
+            self.ring_l[wp] = l0;
+            self.ring_r[wp] = r0;
+            self.write_pos = (wp + 1) & TAPE_RING_MASK;
+        }
+        self.seeded_frames = TAPE_SEED_FRAMES;
+        if consumed_seed_frame {
+            self.base_age = (TAPE_SEED_FRAMES as f64) + 1.0;
+            self.in_accum = -1.0;
+        } else {
+            self.base_age = TAPE_SEED_FRAMES as f64;
+            self.in_accum = 0.0;
+        }
+    }
+
+    #[inline]
+    pub fn needs_seed(&self) -> bool {
+        self.is_tape_active() && self.seeded_frames < TAPE_SEED_FRAMES
+    }
+
+    #[inline]
+    pub fn seed_from_pulled_frame(&mut self, l0: f32, r0: f32) {
+        self.seed_initial_frame(l0, r0, true);
+    }
+
+    #[inline]
+    pub fn in_demand(&self) -> f64 {
+        self.in_accum
+    }
+
+    #[inline]
+    pub fn push_varispeed_input(&mut self, l: f32, r: f32) {
+        let wp = self.write_pos;
+        self.ring_l[wp] = l;
+        self.ring_r[wp] = r;
+        self.write_pos = (wp + 1) & TAPE_RING_MASK;
+        self.base_age += 1.0;
+        self.in_accum -= 1.0;
+    }
+
+    #[inline]
+    pub fn step_varispeed_envelope(&mut self) -> (f32, f32) {
+        let capstan_v: f32;
+        let mut stop_fade = 1.0f32;
+
+        match self.motor_mode {
+            TapeMotorMode::SpinDown => {
+                self.ramp_prog += self.inv_fs * (1.0 / 0.34);
+                if self.ramp_prog >= 1.0 {
+                    self.ramp_prog = 1.0;
+                    self.motor_speed = 0.0;
+                    self.motor_mode = TapeMotorMode::Stopped;
+                    self.click_hi_env = 0.0;
+                    self.click_lo_env = 0.0;
+                    capstan_v = 0.0;
+                    stop_fade = 0.0;
+                } else {
+                    let rem = 1.0 - self.ramp_prog;
+                    capstan_v = self.ramp_start_speed * rem * (0.35 + 0.65 * rem);
+                    self.motor_speed = capstan_v;
+                    if rem < 0.18 {
+                        let u = rem * (1.0 / 0.18);
+                        stop_fade = u * u * (3.0 - 2.0 * u);
+                    }
+                }
+            }
+            TapeMotorMode::Stopped => {
+                capstan_v = 0.0;
+                stop_fade = 0.0;
+                self.motor_speed = 0.0;
+            }
+            TapeMotorMode::SpinUp => {
+                self.ramp_prog += self.spinup_rate;
+                if self.ramp_prog >= 1.0 {
+                    self.ramp_prog = 1.0;
+                    self.motor_mode = TapeMotorMode::Run;
+                    self.motor_speed = 1.0;
+                    capstan_v = 1.0;
+                } else {
+                    let u = self.ramp_prog;
+                    let s_curve = u * u * (3.0 - 2.0 * u);
+                    let bounce = fast_sin2pi(u * 0.5) * u * 0.038;
+                    capstan_v =
+                        self.ramp_start_speed + (1.0 - self.ramp_start_speed) * s_curve + bounce;
+                    self.motor_speed = capstan_v;
+                }
+            }
+            TapeMotorMode::Run => {
+                self.motor_speed = 1.0;
+                capstan_v = 1.0;
+            }
+        }
+
+        if stop_fade > 0.0 {
+            self.base_age -= capstan_v as f64;
+            self.in_accum += capstan_v as f64;
+        }
+        (capstan_v, stop_fade)
+    }
+
+    #[inline]
+    pub fn revert_varispeed_demand(&mut self, capstan_v: f32, stop_fade: f32) {
+        if stop_fade > 0.0 {
+            self.base_age += capstan_v as f64;
+            self.in_accum -= capstan_v as f64;
+        }
+    }
+
+    #[inline]
+    pub fn render_varispeed_sample(&mut self, capstan_v: f32, stop_fade: f32) -> (f32, f32) {
+        let age_f = self.base_age as f32;
+        self.process_core_sample(age_f, capstan_v, stop_fade)
+    }
+
     /// Process a steady-state (`1.0x` motor) cassette block in-place (`wasm32`-clean).
     pub fn process_steady_in_place(&mut self, interleaved: &mut [f32]) {
         if !self.is_tape_active() {
@@ -735,16 +948,7 @@ impl TapeDeckFx {
         }
         let frames = interleaved.len() / 2;
         if self.seeded_frames < TAPE_SEED_FRAMES && frames > 0 {
-            let l0 = interleaved[0];
-            let r0 = interleaved[1];
-            while self.seeded_frames < TAPE_SEED_FRAMES {
-                let wp = self.write_pos;
-                self.ring_l[wp] = l0;
-                self.ring_r[wp] = r0;
-                self.write_pos = (wp + 1) & TAPE_RING_MASK;
-                self.seeded_frames += 1;
-            }
-            self.base_age = TAPE_SEED_FRAMES as f64;
+            self.seed_initial_frame(interleaved[0], interleaved[1], false);
         }
 
         let age_f = self.base_age as f32;

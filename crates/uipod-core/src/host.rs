@@ -129,6 +129,7 @@ pub struct TrackItem {
 pub struct AudioTelemetry {
     pub playing: bool,
     pub paused: bool,
+    pub is_buffering: bool,
     pub pos_ms: u32,
     pub dur_ms: u32,
     pub seek_gen: u32,
@@ -208,6 +209,14 @@ impl FsEntry {
             format!("{} KB", ((self.size_bytes.max(1024) + 512) / 1024))
         }
     }
+}
+
+/// Album entry for a specific artist in `Library -> Artists -> ArtistAlbums`.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ArtistAlbumItem {
+    pub title: String,
+    pub year: i16,
+    pub track_count: u32,
 }
 
 /// Filter criteria for `PlatformHost::library_songs`.
@@ -596,6 +605,43 @@ pub trait PlatformHost {
     fn library_albums(&mut self, _artist_filter: Option<&str>) -> Vec<String> {
         Vec::new()
     }
+    fn library_artist_albums(&mut self, artist: &str) -> Vec<ArtistAlbumItem> {
+        let albums = self.library_albums(Some(artist));
+        let songs = self.library_songs(&LibrarySongFilter {
+            artist: Some(artist.to_string()),
+            ..Default::default()
+        });
+        if !albums.is_empty() {
+            albums
+                .into_iter()
+                .map(|alb| {
+                    let cnt = songs.iter().filter(|s| s.album == alb).count() as u32;
+                    ArtistAlbumItem {
+                        title: alb,
+                        year: 0,
+                        track_count: cnt,
+                    }
+                })
+                .collect()
+        } else {
+            let mut seen: Vec<String> = Vec::new();
+            for s in &songs {
+                if !seen.iter().any(|x| x == &s.album) {
+                    seen.push(s.album.clone());
+                }
+            }
+            seen.into_iter()
+                .map(|alb| {
+                    let cnt = songs.iter().filter(|s| s.album == alb).count() as u32;
+                    ArtistAlbumItem {
+                        title: alb,
+                        year: 0,
+                        track_count: cnt,
+                    }
+                })
+                .collect()
+        }
+    }
     fn library_genres(&mut self) -> Vec<String> {
         Vec::new()
     }
@@ -716,6 +762,25 @@ pub trait PlatformHost {
     fn sync_server(&mut self, _is_jellyfin: bool) {}
     fn download_item_for_offline(&mut self, _id: &str, _title: &str) -> Result<(), String> {
         Ok(())
+    }
+    fn offline_pin_batch(&mut self, items: &[(String, String)]) -> usize {
+        let mut count = 0usize;
+        for (id, title) in items {
+            if self.download_item_for_offline(id, title).is_ok() {
+                count += 1;
+            }
+        }
+        count
+    }
+    fn remove_offline_copy(&mut self, _uri: &str) -> bool {
+        false
+    }
+    /// Lock-free live `(completed, total)` progress of the active offline download batch, or `None` when idle.
+    fn offline_download_progress(&self) -> Option<(u32, u32)> {
+        None
+    }
+    fn cancel_all_downloads(&mut self) -> usize {
+        0
     }
 
     // Videos & Television

@@ -28,6 +28,8 @@ pub struct AudibleStateSnapshot {
     pub sample_rate_hz: u32,
     pub bitrate_kbps: u32,
     pub status: PlaybackStatus,
+    pub is_playing: bool,
+    pub is_buffering: bool,
     pub dj_telemetry: DjTelemetry,
 }
 
@@ -115,6 +117,8 @@ mod tests {
             sample_rate_hz: 48_000,
             bitrate_kbps: 960,
             status: PlaybackStatus::Playing,
+            is_playing: true,
+            is_buffering: false,
             dj_telemetry: DjTelemetry {
                 active: 1,
                 mix_kind: 2,

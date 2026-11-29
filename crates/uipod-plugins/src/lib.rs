@@ -323,7 +323,46 @@ impl PluginRegistry {
     }
 
     pub fn find_by_id(&self, id: &str) -> Option<PluginMeta> {
-        self.plugins.iter().find(|p| p.id == id).cloned()
+        let norm = id.replace('-', "_");
+        self.plugins
+            .iter()
+            .find(|p| p.id == id || p.id.replace('-', "_") == norm)
+            .cloned()
+    }
+
+    pub fn probe_direct_by_id(&self, id: &str) -> Option<PluginMeta> {
+        let snake = id.replace('-', "_");
+        let kebab = id.replace('_', "-");
+        let names = [
+            format!("{snake}.uipod"),
+            format!("{kebab}.uipod"),
+            format!("libuipod_plugin_{snake}.so"),
+            format!("libuipod_plugin_{snake}.dylib"),
+            format!("{snake}.so"),
+        ];
+        for udir in &self.user_dirs {
+            for n in &names {
+                let cand = udir.join(n);
+                if cand.is_file() {
+                    if let Ok(m) = probe_plugin_file(&cand, true) {
+                        if m.id == id || m.id.replace('-', "_") == snake {
+                            return Some(m);
+                        }
+                    }
+                }
+            }
+        }
+        for n in &names {
+            let cand = self.bundled_dir.join(n);
+            if cand.is_file() {
+                if let Ok(m) = probe_plugin_file(&cand, false) {
+                    if m.id == id || m.id.replace('-', "_") == snake {
+                        return Some(m);
+                    }
+                }
+            }
+        }
+        None
     }
 
     pub fn find_viewer_for_path(&self, file_path: &Path) -> Option<PluginMeta> {
@@ -386,7 +425,12 @@ pub fn list_plugins_in_category(cat: PluginCategory) -> Vec<PluginMeta> {
 
 pub fn find_plugin_by_id(id: &str) -> Option<PluginMeta> {
     let mut g = registry_slot().lock().unwrap_or_else(|e| e.into_inner());
-    g.ensure_scanned();
+    if !g.scanned {
+        if let Some(m) = g.probe_direct_by_id(id) {
+            return Some(m);
+        }
+        g.ensure_scanned();
+    }
     g.find_by_id(id)
 }
 
@@ -750,6 +794,11 @@ mod tests {
             ("libtetris", "tetris.uipod"),
             ("libsound_racer", "sound_racer.uipod"),
             ("libmusic_quiz", "music_quiz.uipod"),
+            ("libsolitaire", "solitaire.uipod"),
+            ("libchess", "chess.uipod"),
+            ("libsudoku", "sudoku.uipod"),
+            ("libnonogram", "nonogram.uipod"),
+            ("libmahjong", "mahjong.uipod"),
             ("libstopwatch", "stopwatch.uipod"),
             ("libtext_viewer", "text_viewer.uipod"),
             ("liblcd_plasma", "lcd_plasma.uipod"),
@@ -761,6 +810,11 @@ mod tests {
             || !target_debug.join(format!("libtetris.{ext}")).exists()
             || !target_debug.join(format!("libsound_racer.{ext}")).exists()
             || !target_debug.join(format!("libmusic_quiz.{ext}")).exists()
+            || !target_debug.join(format!("libsolitaire.{ext}")).exists()
+            || !target_debug.join(format!("libchess.{ext}")).exists()
+            || !target_debug.join(format!("libsudoku.{ext}")).exists()
+            || !target_debug.join(format!("libnonogram.{ext}")).exists()
+            || !target_debug.join(format!("libmahjong.{ext}")).exists()
         {
             return;
         }
@@ -779,11 +833,36 @@ mod tests {
         let mut reg = PluginRegistry::new();
         reg.configure_dirs(&tmp_dir, Path::new(""));
         let count = reg.rescan();
-        assert_eq!(count, 9);
-        assert_eq!(reg.by_category(PluginCategory::Game).len(), 6);
+        assert_eq!(count, 14);
+        assert_eq!(reg.by_category(PluginCategory::Game).len(), 11);
         assert_eq!(reg.by_category(PluginCategory::App).len(), 1);
         assert_eq!(reg.by_category(PluginCategory::Demo).len(), 1);
         assert_eq!(reg.by_category(PluginCategory::Viewer).len(), 1);
+
+        let non = reg.find_by_id("nonogram").unwrap();
+        assert_eq!(non.display_name(false), "Nonograms");
+        assert_eq!(non.display_name(true), "Нонограми");
+        assert_eq!(non.kind, PluginKind::MenuDriven);
+
+        let mah = reg.find_by_id("mahjong").unwrap();
+        assert_eq!(mah.display_name(false), "Mahjong");
+        assert_eq!(mah.display_name(true), "Маджонг");
+        assert_eq!(mah.kind, PluginKind::MenuDriven);
+
+        let sol = reg.find_by_id("solitaire").unwrap();
+        assert_eq!(sol.display_name(false), "Solitaire");
+        assert_eq!(sol.display_name(true), "Пасьянс");
+        assert_eq!(sol.kind, PluginKind::MenuDriven);
+
+        let chs = reg.find_by_id("chess").unwrap();
+        assert_eq!(chs.display_name(false), "Chess");
+        assert_eq!(chs.display_name(true), "Шахи");
+        assert_eq!(chs.kind, PluginKind::MenuDriven);
+
+        let sud = reg.find_by_id("sudoku").unwrap();
+        assert_eq!(sud.display_name(false), "Sudoku");
+        assert_eq!(sud.display_name(true), "Судоку");
+        assert_eq!(sud.kind, PluginKind::MenuDriven);
 
         let mq = reg.find_by_id("music_quiz").unwrap();
         assert_eq!(mq.display_name(false), "Music Quiz");

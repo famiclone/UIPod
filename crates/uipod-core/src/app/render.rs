@@ -10,10 +10,10 @@ use uipod_ui::{
 
 use super::keyboard::render_keyboard;
 use super::{
-    fmt_ms, has_leading_track_num, media_source_label, BrowseCtxAction, MainRowAction,
-    NpCtxAction, OwnedRight, PowerRowAction, QueueCtxAction, Screen, SoundRowAction,
-    TrackCtxAction, UIPodApp, CPU_FREQS, DISPLAY_OFF_TIMES, IDLE_OFF_TIMES, RG_TYPES,
-    SLEEP_TIMERS, VIZ_DELAYS, VIZ_TRANSITIONS,
+    fmt_ms, has_leading_track_num, BrowseCtxAction, MainRowAction, NpCtxAction, OwnedRight,
+    PlaylistCtxAction, PlaylistTrackCtxAction, PowerRowAction, QueueCtxAction, Screen,
+    SoundRowAction, SourcesRowAction, TrackCtxAction, UIPodApp, CPU_FREQS, DISPLAY_OFF_TIMES,
+    IDLE_OFF_TIMES, RG_TYPES, SLEEP_TIMERS, VIZ_DELAYS, VIZ_TRANSITIONS,
 };
 use crate::config::format_fx_speed;
 use crate::host::{
@@ -271,6 +271,502 @@ impl UIPodApp {
         self.effects_menu_items()
             .into_iter()
             .map(|(lbl, _, right)| (lbl, Self::right_summary_str(right)))
+            .collect()
+    }
+
+    pub fn settings_menu_items_summary(&self, host: &dyn PlatformHost) -> Vec<(String, String)> {
+        self.settings_menu_items(host)
+            .into_iter()
+            .map(|(lbl, _, right)| (lbl, Self::right_summary_str(right)))
+            .collect()
+    }
+
+    pub fn sources_menu_items_summary(&self, host: &dyn PlatformHost) -> Vec<(String, String)> {
+        self.sources_menu_items(host)
+            .into_iter()
+            .map(|(lbl, _, right)| (lbl, Self::right_summary_str(right)))
+            .collect()
+    }
+
+    pub fn display_menu_items_summary(&self) -> Vec<(String, String)> {
+        self.display_menu_items()
+            .into_iter()
+            .map(|(lbl, _, right)| (lbl, Self::right_summary_str(right)))
+            .collect()
+    }
+
+    pub fn power_menu_items_summary(&self, host: &dyn PlatformHost) -> Vec<(String, String)> {
+        self.power_menu_items(host)
+            .into_iter()
+            .map(|(lbl, _, right)| (lbl, Self::right_summary_str(right)))
+            .collect()
+    }
+
+    pub fn artist_albums_items_summary(
+        &self,
+        artist: &str,
+        host: &mut dyn PlatformHost,
+    ) -> Vec<(String, String)> {
+        self.artist_albums_items(artist, host)
+            .into_iter()
+            .map(|(lbl, _, right)| (lbl, Self::right_summary_str(right)))
+            .collect()
+    }
+
+    pub fn top_context_menu_items_summary(
+        &self,
+        host: &mut dyn PlatformHost,
+    ) -> Vec<(String, String)> {
+        match self.stack.last() {
+            Some(Screen::TrackContextMenu {
+                tracks,
+                start_idx,
+                is_container,
+                ..
+            }) => self
+                .track_context_items(tracks, *start_idx, *is_container)
+                .into_iter()
+                .map(|(lbl, _, right)| (lbl, Self::right_summary_str(right)))
+                .collect(),
+            Some(Screen::PlaylistContextMenu {
+                playlist_id,
+                is_remote,
+                ..
+            }) => {
+                let tracks = host.playlist_tracks(playlist_id);
+                self.playlist_context_items(&tracks, *is_remote)
+                    .into_iter()
+                    .map(|(lbl, _, right)| (lbl, Self::right_summary_str(right)))
+                    .collect()
+            }
+            Some(Screen::PlaylistTrackContextMenu {
+                track, is_remote, ..
+            }) => self
+                .playlist_track_context_items(track, *is_remote)
+                .into_iter()
+                .map(|(lbl, _, right)| (lbl, Self::right_summary_str(right)))
+                .collect(),
+            _ => Vec::new(),
+        }
+    }
+
+    pub fn now_playing_status_summary(&self) -> (String, String, String, bool, String) {
+        let tel = &self.last_telemetry;
+        let is_buf = tel.is_buffering && !self.seek_active;
+        let status = if is_buf {
+            self.ts(StrKey::Buffering).to_string()
+        } else {
+            String::new()
+        };
+        (
+            tel.title.clone(),
+            tel.artist.clone(),
+            tel.album.clone(),
+            is_buf,
+            status,
+        )
+    }
+
+    pub(crate) fn settings_menu_items(
+        &self,
+        host: &dyn PlatformHost,
+    ) -> Vec<(String, FileIconKind, OwnedRight)> {
+        let mut items = vec![
+            (
+                self.tr("Display", "Вигляд").to_string(),
+                FileIconKind::None,
+                OwnedRight::Chevron,
+            ),
+            (
+                self.ts(StrKey::Sound).to_string(),
+                FileIconKind::None,
+                OwnedRight::Chevron,
+            ),
+            (
+                self.ts(StrKey::Sources).to_string(),
+                FileIconKind::None,
+                OwnedRight::Chevron,
+            ),
+            (
+                self.ts(StrKey::Accounts).to_string(),
+                FileIconKind::None,
+                OwnedRight::Chevron,
+            ),
+            (
+                self.tr("Library", "Бібліотека").to_string(),
+                FileIconKind::None,
+                OwnedRight::Chevron,
+            ),
+            (
+                self.tr("Visualizers", "Візуалізатори").to_string(),
+                FileIconKind::None,
+                OwnedRight::Chevron,
+            ),
+            (
+                self.ts(StrKey::Power).to_string(),
+                FileIconKind::None,
+                OwnedRight::Chevron,
+            ),
+            (
+                self.tr("About", "Про програму").to_string(),
+                FileIconKind::None,
+                OwnedRight::Chevron,
+            ),
+        ];
+        if host.is_linux_brick() {
+            items.push((
+                self.ts(StrKey::MinimizeToBackground).to_string(),
+                FileIconKind::None,
+                OwnedRight::None,
+            ));
+        }
+        let quit_lbl = if host.is_native_device() {
+            self.ts(StrKey::QuitUipod)
+        } else {
+            self.ts(StrKey::Exit)
+        };
+        items.push((quit_lbl.to_string(), FileIconKind::None, OwnedRight::None));
+        items
+    }
+
+    pub(crate) fn sources_menu_items(
+        &self,
+        host: &dyn PlatformHost,
+    ) -> Vec<(String, FileIconKind, OwnedRight)> {
+        self.sources_menu_rows(host)
+            .into_iter()
+            .map(|act| match act {
+                SourcesRowAction::OfflineMode => (
+                    self.ts(StrKey::OfflineMode).to_string(),
+                    FileIconKind::None,
+                    OwnedRight::Toggle(host.offline_mode()),
+                ),
+                SourcesRowAction::DownloadingProgress { done, total } => (
+                    self.ts(StrKey::Downloading).to_string(),
+                    FileIconKind::None,
+                    OwnedRight::Value(format!("{done} / {total}")),
+                ),
+                SourcesRowAction::Navidrome => (
+                    "Navidrome".to_string(),
+                    FileIconKind::None,
+                    OwnedRight::Chevron,
+                ),
+                SourcesRowAction::Jellyfin => (
+                    "Jellyfin".to_string(),
+                    FileIconKind::None,
+                    OwnedRight::Chevron,
+                ),
+            })
+            .collect()
+    }
+
+    pub(crate) fn display_menu_items(&self) -> Vec<(String, FileIconKind, OwnedRight)> {
+        let theme_name = self
+            .settings
+            .theme_idx
+            .and_then(|i| THEME_PRESETS.get(i))
+            .map(|p| p.name.to_string())
+            .unwrap_or_else(|| self.ts(StrKey::Custom).to_string());
+        let tk = (self.settings.transition_kind as usize) % 6;
+        let tr_name = if self.is_uk() {
+            TRANSITION_NAMES_UK[tk]
+        } else {
+            TRANSITION_NAMES_EN[tk]
+        };
+        vec![
+            (
+                self.tr("Theme", "Тема").to_string(),
+                FileIconKind::None,
+                OwnedRight::CycleValue(theme_name),
+            ),
+            (
+                self.tr("Customize Theme", "Кастомізація теми").to_string(),
+                FileIconKind::None,
+                OwnedRight::Chevron,
+            ),
+            (
+                self.ts(StrKey::Brightness).to_string(),
+                FileIconKind::None,
+                OwnedRight::CycleValue(format!("{}%", self.brightness_pct)),
+            ),
+            (
+                self.ts(StrKey::DisplayPoweroff).to_string(),
+                FileIconKind::None,
+                OwnedRight::CycleValue(DISPLAY_OFF_TIMES[self.disp_off_idx].0.to_string()),
+            ),
+            (
+                self.tr("Screen Transition", "Анімація переходу").to_string(),
+                FileIconKind::None,
+                OwnedRight::CycleValue(tr_name.to_string()),
+            ),
+            (
+                self.tr("Language", "Мова").to_string(),
+                FileIconKind::None,
+                OwnedRight::CycleValue(
+                    if self.is_uk() {
+                        "Українська"
+                    } else {
+                        "English"
+                    }
+                    .to_string(),
+                ),
+            ),
+            (
+                self.tr("Monochrome album art", "Монохромна обкладинка")
+                    .to_string(),
+                FileIconKind::None,
+                OwnedRight::Toggle(self.settings.mono_album_art),
+            ),
+            (
+                self.tr("Invert Visualizer", "Інвертувати візуалізацію")
+                    .to_string(),
+                FileIconKind::None,
+                OwnedRight::Toggle(self.settings.invert_visualizer),
+            ),
+            (
+                self.tr("Main menu", "Головне меню").to_string(),
+                FileIconKind::None,
+                OwnedRight::Chevron,
+            ),
+        ]
+    }
+
+    pub(crate) fn power_menu_items(
+        &self,
+        host: &dyn PlatformHost,
+    ) -> Vec<(String, FileIconKind, OwnedRight)> {
+        let sleep_lbl = if let Some(rem_sec) = host.remaining_sleep_timer_sec() {
+            format!("{}:{:02}", rem_sec / 60, rem_sec % 60)
+        } else if self.sleep_idx == 0 {
+            self.ts(StrKey::Off).to_string()
+        } else {
+            SLEEP_TIMERS[self.sleep_idx].0.to_string()
+        };
+        let chg_pct = host.charge_limit_pct().unwrap_or(80);
+        let mtp_lbl = if host.usb_mtp_active() {
+            self.ts(StrKey::UsbMtpActive)
+        } else {
+            self.ts(StrKey::UsbMtpIdle)
+        };
+        self.power_menu_rows(host)
+            .into_iter()
+            .map(|act| match act {
+                PowerRowAction::IdlePoweroff => (
+                    self.ts(StrKey::IdlePoweroff).to_string(),
+                    FileIconKind::None,
+                    OwnedRight::CycleValue(IDLE_OFF_TIMES[self.idle_off_idx].0.to_string()),
+                ),
+                PowerRowAction::SleepTimer => (
+                    self.ts(StrKey::SleepTimer).to_string(),
+                    FileIconKind::None,
+                    OwnedRight::CycleValue(sleep_lbl.clone()),
+                ),
+                PowerRowAction::CpuFrequency => (
+                    self.ts(StrKey::CpuFrequency).to_string(),
+                    FileIconKind::None,
+                    OwnedRight::CycleValue(CPU_FREQS[self.cpu_idx].0.to_string()),
+                ),
+                PowerRowAction::ChargeLimit => (
+                    self.ts(StrKey::ChargeLimit).to_string(),
+                    FileIconKind::None,
+                    OwnedRight::CycleValue(format!("{chg_pct}%")),
+                ),
+                PowerRowAction::UsbMtp => (
+                    self.ts(StrKey::UsbMtp).to_string(),
+                    FileIconKind::None,
+                    OwnedRight::Value(mtp_lbl.to_string()),
+                ),
+            })
+            .collect()
+    }
+
+    pub(crate) fn artist_albums_items(
+        &self,
+        artist: &str,
+        host: &mut dyn PlatformHost,
+    ) -> Vec<(String, FileIconKind, OwnedRight)> {
+        let albums = host.library_artist_albums(artist);
+        let total_songs: u32 = albums.iter().map(|a| a.track_count).sum();
+        let mut items = Vec::with_capacity(1 + albums.len());
+        let all_right = if total_songs > 0 {
+            OwnedRight::ValueChevron(total_songs.to_string())
+        } else {
+            OwnedRight::Chevron
+        };
+        items.push((
+            self.ts(StrKey::AllSongs).to_string(),
+            FileIconKind::None,
+            all_right,
+        ));
+        for alb in albums {
+            let disp = if alb.title.is_empty() {
+                self.ts(StrKey::UnknownAlbum).to_string()
+            } else {
+                alb.title
+            };
+            let right = if alb.year > 0 && alb.track_count > 0 {
+                OwnedRight::ValueChevron(format!("{} · {}", alb.year, alb.track_count))
+            } else if alb.year > 0 {
+                OwnedRight::ValueChevron(alb.year.to_string())
+            } else if alb.track_count > 0 {
+                OwnedRight::ValueChevron(alb.track_count.to_string())
+            } else {
+                OwnedRight::Chevron
+            };
+            items.push((disp, FileIconKind::None, right));
+        }
+        items
+    }
+
+    pub(crate) fn track_context_items(
+        &self,
+        tracks: &[crate::host::TrackItem],
+        start_idx: usize,
+        is_container: bool,
+    ) -> Vec<(String, FileIconKind, OwnedRight)> {
+        Self::track_context_actions(tracks, start_idx, is_container)
+            .into_iter()
+            .map(|act| match act {
+                TrackCtxAction::Play => (
+                    self.ts(StrKey::Play).to_string(),
+                    FileIconKind::None,
+                    OwnedRight::None,
+                ),
+                TrackCtxAction::Shuffle => (
+                    self.ts(StrKey::Shuffle).to_string(),
+                    FileIconKind::None,
+                    OwnedRight::None,
+                ),
+                TrackCtxAction::PlayNext => (
+                    self.ts(StrKey::PlayNext).to_string(),
+                    FileIconKind::None,
+                    OwnedRight::None,
+                ),
+                TrackCtxAction::AddToQueue => (
+                    self.ts(StrKey::AddToQueue).to_string(),
+                    FileIconKind::None,
+                    OwnedRight::None,
+                ),
+                TrackCtxAction::AddToPlaylist => (
+                    self.ts(StrKey::AddToPlaylist).to_string(),
+                    FileIconKind::None,
+                    OwnedRight::None,
+                ),
+                TrackCtxAction::DownloadOffline => (
+                    self.ts(StrKey::Download).to_string(),
+                    FileIconKind::None,
+                    OwnedRight::None,
+                ),
+                TrackCtxAction::RemoveOfflineCopy => (
+                    self.ts(StrKey::RemoveOfflineCopy).to_string(),
+                    FileIconKind::None,
+                    OwnedRight::None,
+                ),
+                TrackCtxAction::NowPlaying => (
+                    self.ts(StrKey::NowPlaying).to_string(),
+                    FileIconKind::None,
+                    OwnedRight::Chevron,
+                ),
+            })
+            .collect()
+    }
+
+    pub(crate) fn playlist_context_items(
+        &self,
+        tracks: &[crate::host::TrackItem],
+        is_remote: bool,
+    ) -> Vec<(String, FileIconKind, OwnedRight)> {
+        Self::playlist_context_actions(tracks, is_remote)
+            .into_iter()
+            .map(|act| match act {
+                PlaylistCtxAction::Play => (
+                    self.ts(StrKey::Play).to_string(),
+                    FileIconKind::None,
+                    OwnedRight::None,
+                ),
+                PlaylistCtxAction::Shuffle => (
+                    self.ts(StrKey::Shuffle).to_string(),
+                    FileIconKind::None,
+                    OwnedRight::None,
+                ),
+                PlaylistCtxAction::PlayNext => (
+                    self.ts(StrKey::PlayNext).to_string(),
+                    FileIconKind::None,
+                    OwnedRight::None,
+                ),
+                PlaylistCtxAction::AddToQueue => (
+                    self.ts(StrKey::AddToQueue).to_string(),
+                    FileIconKind::None,
+                    OwnedRight::None,
+                ),
+                PlaylistCtxAction::DownloadOffline => (
+                    self.ts(StrKey::Download).to_string(),
+                    FileIconKind::None,
+                    OwnedRight::None,
+                ),
+                PlaylistCtxAction::RemoveOfflineCopy => (
+                    self.ts(StrKey::RemoveOfflineCopy).to_string(),
+                    FileIconKind::None,
+                    OwnedRight::None,
+                ),
+                PlaylistCtxAction::Rename => (
+                    self.ts(StrKey::RenamePlaylist).to_string(),
+                    FileIconKind::None,
+                    OwnedRight::None,
+                ),
+                PlaylistCtxAction::Delete => (
+                    self.ts(StrKey::DeletePlaylist).to_string(),
+                    FileIconKind::None,
+                    OwnedRight::None,
+                ),
+            })
+            .collect()
+    }
+
+    pub(crate) fn playlist_track_context_items(
+        &self,
+        track: &crate::host::TrackItem,
+        is_remote: bool,
+    ) -> Vec<(String, FileIconKind, OwnedRight)> {
+        Self::playlist_track_context_actions(track, is_remote)
+            .into_iter()
+            .map(|act| match act {
+                PlaylistTrackCtxAction::Play => (
+                    self.ts(StrKey::Play).to_string(),
+                    FileIconKind::None,
+                    OwnedRight::None,
+                ),
+                PlaylistTrackCtxAction::PlayNext => (
+                    self.ts(StrKey::PlayNext).to_string(),
+                    FileIconKind::None,
+                    OwnedRight::None,
+                ),
+                PlaylistTrackCtxAction::AddToQueue => (
+                    self.ts(StrKey::AddToQueue).to_string(),
+                    FileIconKind::None,
+                    OwnedRight::None,
+                ),
+                PlaylistTrackCtxAction::AddToPlaylist => (
+                    self.ts(StrKey::AddToPlaylist).to_string(),
+                    FileIconKind::None,
+                    OwnedRight::None,
+                ),
+                PlaylistTrackCtxAction::DownloadOffline => (
+                    self.ts(StrKey::Download).to_string(),
+                    FileIconKind::None,
+                    OwnedRight::None,
+                ),
+                PlaylistTrackCtxAction::RemoveOfflineCopy => (
+                    self.ts(StrKey::RemoveOfflineCopy).to_string(),
+                    FileIconKind::None,
+                    OwnedRight::None,
+                ),
+                PlaylistTrackCtxAction::RemoveFromPlaylist => (
+                    self.ts(StrKey::RemoveFromPlaylist).to_string(),
+                    FileIconKind::None,
+                    OwnedRight::None,
+                ),
+            })
             .collect()
     }
 
@@ -1103,46 +1599,7 @@ impl UIPodApp {
                 sel,
                 ..
             } => {
-                let items: Vec<_> = Self::track_context_actions(&tracks, start_idx, is_container)
-                    .into_iter()
-                    .map(|act| match act {
-                        TrackCtxAction::Play => (
-                            self.ts(StrKey::Play).to_string(),
-                            FileIconKind::None,
-                            OwnedRight::None,
-                        ),
-                        TrackCtxAction::Shuffle => (
-                            self.ts(StrKey::Shuffle).to_string(),
-                            FileIconKind::None,
-                            OwnedRight::None,
-                        ),
-                        TrackCtxAction::PlayNext => (
-                            self.ts(StrKey::PlayNext).to_string(),
-                            FileIconKind::None,
-                            OwnedRight::None,
-                        ),
-                        TrackCtxAction::AddToQueue => (
-                            self.ts(StrKey::AddToQueue).to_string(),
-                            FileIconKind::None,
-                            OwnedRight::None,
-                        ),
-                        TrackCtxAction::AddToPlaylist => (
-                            self.ts(StrKey::AddToPlaylist).to_string(),
-                            FileIconKind::None,
-                            OwnedRight::None,
-                        ),
-                        TrackCtxAction::DownloadOffline => (
-                            self.ts(StrKey::DownloadForOffline).to_string(),
-                            FileIconKind::None,
-                            OwnedRight::None,
-                        ),
-                        TrackCtxAction::NowPlaying => (
-                            self.ts(StrKey::NowPlaying).to_string(),
-                            FileIconKind::None,
-                            OwnedRight::Chevron,
-                        ),
-                    })
-                    .collect();
+                let items = self.track_context_items(&tracks, start_idx, is_container);
                 self.render_list(ui, host, &title, &items, sel);
             }
 
@@ -1166,6 +1623,16 @@ impl UIPodApp {
                     .map(|a| (a, FileIconKind::None, OwnedRight::Chevron))
                     .collect();
                 self.render_list(ui, host, self.tr("Artists", "Артисти"), &items, sel);
+            }
+
+            Screen::ArtistAlbums { artist, sel } => {
+                let items = self.artist_albums_items(&artist, host);
+                let hdr = if artist.is_empty() {
+                    self.ts(StrKey::UnknownArtist)
+                } else {
+                    artist.as_str()
+                };
+                self.render_list(ui, host, hdr, &items, sel);
             }
 
             Screen::ArtistSongs { artist, sel } => {
@@ -1195,8 +1662,13 @@ impl UIPodApp {
                 self.render_list(ui, host, self.tr("Albums", "Альбоми"), &items, sel);
             }
 
-            Screen::AlbumSongs { album, sel } => {
+            Screen::AlbumSongs {
+                artist,
+                album,
+                sel,
+            } => {
                 let songs = host.library_songs(&LibrarySongFilter {
+                    artist,
                     album: Some(album.clone()),
                     ..Default::default()
                 });
@@ -1210,7 +1682,12 @@ impl UIPodApp {
                         )
                     })
                     .collect();
-                self.render_list(ui, host, &album, &items, sel);
+                let hdr = if album.is_empty() {
+                    self.ts(StrKey::UnknownAlbum)
+                } else {
+                    album.as_str()
+                };
+                self.render_list(ui, host, hdr, &items, sel);
             }
 
             Screen::Genres { sel } => {
@@ -1359,45 +1836,13 @@ impl UIPodApp {
             }
 
             Screen::PlaylistContextMenu {
+                playlist_id,
                 title,
                 is_remote,
                 sel,
-                ..
             } => {
-                let mut items = vec![
-                    (
-                        self.ts(StrKey::Play).to_string(),
-                        FileIconKind::None,
-                        OwnedRight::None,
-                    ),
-                    (
-                        self.ts(StrKey::Shuffle).to_string(),
-                        FileIconKind::None,
-                        OwnedRight::None,
-                    ),
-                    (
-                        self.ts(StrKey::PlayNext).to_string(),
-                        FileIconKind::None,
-                        OwnedRight::None,
-                    ),
-                    (
-                        self.ts(StrKey::AddToQueue).to_string(),
-                        FileIconKind::None,
-                        OwnedRight::None,
-                    ),
-                ];
-                if !is_remote {
-                    items.push((
-                        self.ts(StrKey::RenamePlaylist).to_string(),
-                        FileIconKind::None,
-                        OwnedRight::None,
-                    ));
-                    items.push((
-                        self.ts(StrKey::DeletePlaylist).to_string(),
-                        FileIconKind::None,
-                        OwnedRight::None,
-                    ));
-                }
+                let tracks = host.playlist_tracks(&playlist_id);
+                let items = self.playlist_context_items(&tracks, is_remote);
                 self.render_list(ui, host, &title, &items, sel);
             }
 
@@ -1407,35 +1852,7 @@ impl UIPodApp {
                 sel,
                 ..
             } => {
-                let mut items = vec![
-                    (
-                        self.ts(StrKey::Play).to_string(),
-                        FileIconKind::None,
-                        OwnedRight::None,
-                    ),
-                    (
-                        self.ts(StrKey::PlayNext).to_string(),
-                        FileIconKind::None,
-                        OwnedRight::None,
-                    ),
-                    (
-                        self.ts(StrKey::AddToQueue).to_string(),
-                        FileIconKind::None,
-                        OwnedRight::None,
-                    ),
-                    (
-                        self.ts(StrKey::AddToPlaylist).to_string(),
-                        FileIconKind::None,
-                        OwnedRight::None,
-                    ),
-                ];
-                if !is_remote {
-                    items.push((
-                        self.ts(StrKey::RemoveFromPlaylist).to_string(),
-                        FileIconKind::None,
-                        OwnedRight::None,
-                    ));
-                }
+                let items = self.playlist_track_context_items(&track, is_remote);
                 self.render_list(ui, host, &track.title, &items, sel);
             }
 
@@ -1567,6 +1984,15 @@ impl UIPodApp {
                 };
                 let art_slice = tel.album_art_rgb.as_deref().or(host_art);
 
+                let is_buffering = tel.is_buffering && !self.seek_active;
+                let center_status = if is_buffering {
+                    self.ts(StrKey::Buffering)
+                } else {
+                    ""
+                };
+                let period = uipod_ui::layout::seekbar_buffering_spec::PERIOD_MS;
+                let buffering_phase = ((self.clock_ms % period) as f32) / (period as f32);
+
                 let state = NowPlayingState {
                     theme: self.theme,
                     header: hdr,
@@ -1581,7 +2007,7 @@ impl UIPodApp {
                     progress,
                     elapsed_label: &elapsed,
                     remaining_label: &remaining,
-                    center_status_label: "",
+                    center_status_label: center_status,
                     art_rgb24: art_slice,
                     mono_album_art: self.settings.mono_album_art,
                     alt_layout: self.settings.alt_now_playing,
@@ -1593,6 +2019,8 @@ impl UIPodApp {
                     dj_status_label: dj_label,
                     dj_progress: tel.dj_progress,
                     dj_bass_swap_flash: tel.dj_bass_swap_flash,
+                    is_buffering,
+                    buffering_phase,
                 };
                 ui.render_now_playing_to_fbo(&state);
             }
@@ -1718,128 +2146,12 @@ impl UIPodApp {
             }
 
             Screen::SettingsMenu { sel } => {
-                let mut items = vec![
-                    (
-                        self.tr("Display", "Вигляд").to_string(),
-                        FileIconKind::None,
-                        OwnedRight::Chevron,
-                    ),
-                    (
-                        self.ts(StrKey::Sound).to_string(),
-                        FileIconKind::None,
-                        OwnedRight::Chevron,
-                    ),
-                    (
-                        self.ts(StrKey::OfflineMode).to_string(),
-                        FileIconKind::None,
-                        OwnedRight::Toggle(host.offline_mode()),
-                    ),
-                    (
-                        self.ts(StrKey::Sources).to_string(),
-                        FileIconKind::None,
-                        OwnedRight::Chevron,
-                    ),
-                    (
-                        self.ts(StrKey::Accounts).to_string(),
-                        FileIconKind::None,
-                        OwnedRight::Chevron,
-                    ),
-                    (
-                        self.tr("Library", "Бібліотека").to_string(),
-                        FileIconKind::None,
-                        OwnedRight::Chevron,
-                    ),
-                    (
-                        self.tr("Visualizers", "Візуалізатори").to_string(),
-                        FileIconKind::None,
-                        OwnedRight::Chevron,
-                    ),
-                    (
-                        self.ts(StrKey::Power).to_string(),
-                        FileIconKind::None,
-                        OwnedRight::Chevron,
-                    ),
-                    (
-                        self.tr("About", "Про програму").to_string(),
-                        FileIconKind::None,
-                        OwnedRight::Chevron,
-                    ),
-                ];
-                if host.is_linux_brick() {
-                    items.push((
-                        self.ts(StrKey::MinimizeToBackground).to_string(),
-                        FileIconKind::None,
-                        OwnedRight::None,
-                    ));
-                }
-                let quit_lbl = if host.is_native_device() {
-                    self.ts(StrKey::QuitUipod)
-                } else {
-                    self.ts(StrKey::Exit)
-                };
-                items.push((quit_lbl.to_string(), FileIconKind::None, OwnedRight::None));
+                let items = self.settings_menu_items(host);
                 self.render_list(ui, host, self.ts(StrKey::Settings), &items, sel);
             }
 
             Screen::DisplayMenu { sel } => {
-                let theme_name = self
-                    .settings
-                    .theme_idx
-                    .and_then(|i| THEME_PRESETS.get(i))
-                    .map(|p| p.name.to_string())
-                    .unwrap_or_else(|| self.ts(StrKey::Custom).to_string());
-                let tk = (self.settings.transition_kind as usize) % 6;
-                let tr_name = if self.is_uk() {
-                    TRANSITION_NAMES_UK[tk]
-                } else {
-                    TRANSITION_NAMES_EN[tk]
-                };
-                let items = vec![
-                    (
-                        self.tr("Theme", "Тема").to_string(),
-                        FileIconKind::None,
-                        OwnedRight::CycleValue(theme_name),
-                    ),
-                    (
-                        self.tr("Customize Theme", "Кастомізація теми").to_string(),
-                        FileIconKind::None,
-                        OwnedRight::Chevron,
-                    ),
-                    (
-                        self.tr("Screen Transition", "Анімація переходу").to_string(),
-                        FileIconKind::None,
-                        OwnedRight::CycleValue(tr_name.to_string()),
-                    ),
-                    (
-                        self.tr("Language", "Мова").to_string(),
-                        FileIconKind::None,
-                        OwnedRight::CycleValue(
-                            if self.is_uk() {
-                                "Українська"
-                            } else {
-                                "English"
-                            }
-                            .to_string(),
-                        ),
-                    ),
-                    (
-                        self.tr("Monochrome album art", "Монохромна обкладинка")
-                            .to_string(),
-                        FileIconKind::None,
-                        OwnedRight::Toggle(self.settings.mono_album_art),
-                    ),
-                    (
-                        self.tr("Invert Visualizer", "Інвертувати візуалізацію")
-                            .to_string(),
-                        FileIconKind::None,
-                        OwnedRight::Toggle(self.settings.invert_visualizer),
-                    ),
-                    (
-                        self.tr("Main menu", "Головне меню").to_string(),
-                        FileIconKind::None,
-                        OwnedRight::Chevron,
-                    ),
-                ];
+                let items = self.display_menu_items();
                 self.render_list(ui, host, self.tr("Display", "Вигляд"), &items, sel);
             }
 
@@ -2311,29 +2623,7 @@ impl UIPodApp {
             }
 
             Screen::SourcesMenu { sel } => {
-                let src_lbl = media_source_label(self.lang(), host.media_source());
-                let items = vec![
-                    (
-                        self.ts(StrKey::ActiveSource).to_string(),
-                        FileIconKind::None,
-                        OwnedRight::CycleValue(src_lbl.to_string()),
-                    ),
-                    (
-                        self.ts(StrKey::OfflineMode).to_string(),
-                        FileIconKind::None,
-                        OwnedRight::Toggle(host.offline_mode()),
-                    ),
-                    (
-                        "Navidrome".to_string(),
-                        FileIconKind::None,
-                        OwnedRight::Chevron,
-                    ),
-                    (
-                        "Jellyfin".to_string(),
-                        FileIconKind::None,
-                        OwnedRight::Chevron,
-                    ),
-                ];
+                let items = self.sources_menu_items(host);
                 self.render_list(ui, host, self.ts(StrKey::Sources), &items, sel);
             }
 
@@ -2873,62 +3163,7 @@ impl UIPodApp {
             }
 
             Screen::PowerMenu { sel } => {
-                let sleep_lbl = if let Some(rem_sec) = host.remaining_sleep_timer_sec() {
-                    format!("{}:{:02}", rem_sec / 60, rem_sec % 60)
-                } else if self.sleep_idx == 0 {
-                    self.ts(StrKey::Off).to_string()
-                } else {
-                    SLEEP_TIMERS[self.sleep_idx].0.to_string()
-                };
-                let chg_pct = host.charge_limit_pct().unwrap_or(80);
-                let mtp_lbl = if host.usb_mtp_active() {
-                    self.ts(StrKey::UsbMtpActive)
-                } else {
-                    self.ts(StrKey::UsbMtpIdle)
-                };
-                let items: Vec<_> = self
-                    .power_menu_rows(host)
-                    .into_iter()
-                    .map(|act| match act {
-                        PowerRowAction::Brightness => (
-                            self.ts(StrKey::Brightness).to_string(),
-                            FileIconKind::None,
-                            OwnedRight::CycleValue(format!("{}%", self.brightness_pct)),
-                        ),
-                        PowerRowAction::DisplayPoweroff => (
-                            self.ts(StrKey::DisplayPoweroff).to_string(),
-                            FileIconKind::None,
-                            OwnedRight::CycleValue(
-                                DISPLAY_OFF_TIMES[self.disp_off_idx].0.to_string(),
-                            ),
-                        ),
-                        PowerRowAction::IdlePoweroff => (
-                            self.ts(StrKey::IdlePoweroff).to_string(),
-                            FileIconKind::None,
-                            OwnedRight::CycleValue(IDLE_OFF_TIMES[self.idle_off_idx].0.to_string()),
-                        ),
-                        PowerRowAction::SleepTimer => (
-                            self.ts(StrKey::SleepTimer).to_string(),
-                            FileIconKind::None,
-                            OwnedRight::CycleValue(sleep_lbl.clone()),
-                        ),
-                        PowerRowAction::CpuFrequency => (
-                            self.ts(StrKey::CpuFrequency).to_string(),
-                            FileIconKind::None,
-                            OwnedRight::CycleValue(CPU_FREQS[self.cpu_idx].0.to_string()),
-                        ),
-                        PowerRowAction::ChargeLimit => (
-                            self.ts(StrKey::ChargeLimit).to_string(),
-                            FileIconKind::None,
-                            OwnedRight::CycleValue(format!("{chg_pct}%")),
-                        ),
-                        PowerRowAction::UsbMtp => (
-                            self.ts(StrKey::UsbMtp).to_string(),
-                            FileIconKind::None,
-                            OwnedRight::Value(mtp_lbl.to_string()),
-                        ),
-                    })
-                    .collect();
+                let items = self.power_menu_items(host);
                 self.render_list(ui, host, self.ts(StrKey::Power), &items, sel);
             }
 

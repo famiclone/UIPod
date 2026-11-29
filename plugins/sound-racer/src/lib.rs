@@ -200,6 +200,9 @@ fn compute_track_hash(tr: &AudioTrackInfo) -> u64 {
 }
 
 fn compute_track_hash_with_intel(ctx: &HostContext, tr: &AudioTrackInfo) -> u64 {
+    if !tr.path.is_empty() {
+        return compute_track_hash(tr);
+    }
     if let Some(rec) = ctx.audio_track_analysis() {
         if rec.key_hash != 0 {
             return rec.key_hash;
@@ -631,6 +634,7 @@ impl CollectorTray {
 /// Cached HUD strings so zero `format!` or `measure_text` calls run on unchanged frames!
 struct HudCache {
     track_hash: u64,
+    track_raw_lbl: String,
     track_display: String,
     last_pos_sec: u32,
     last_dur_sec: u32,
@@ -651,6 +655,7 @@ impl HudCache {
     fn new() -> Self {
         Self {
             track_hash: 0,
+            track_raw_lbl: String::new(),
             track_display: String::new(),
             last_pos_sec: u32::MAX,
             last_dur_sec: u32::MAX,
@@ -723,15 +728,17 @@ impl HudCache {
 
     fn set_track_label(&mut self, ctx: &HostContext, hash: u64, tr: &AudioTrackInfo) {
         self.has_track = true;
-        if hash == self.track_hash && !self.track_display.is_empty() {
-            return;
-        }
-        self.track_hash = hash;
         let raw_lbl = if tr.artist.is_empty() {
             tr.title.clone()
         } else {
             format!("{} — {}", tr.artist, tr.title)
         };
+        if hash == self.track_hash && raw_lbl == self.track_raw_lbl && !self.track_display.is_empty()
+        {
+            return;
+        }
+        self.track_hash = hash;
+        self.track_raw_lbl = raw_lbl.clone();
         if ctx.measure_text(&raw_lbl, 25.0, FontWeight::SemiBold) <= 680.0 {
             self.track_display = raw_lbl;
         } else {
@@ -2090,6 +2097,7 @@ fn run_sound_racer(ctx: &mut HostContext, _file: Option<&Path>) -> i32 {
                     state.last_reported_pos_ms = tr.position_ms;
                     hud.set_track_label(ctx, h, &tr);
                 } else {
+                    hud.set_track_label(ctx, h, &tr);
                     if state.map.duration_ms == 0 && tr.duration_ms > 0 {
                         state.map.duration_ms = tr.duration_ms;
                     }

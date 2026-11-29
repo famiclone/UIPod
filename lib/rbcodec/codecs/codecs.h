@@ -29,16 +29,62 @@
 #include "rbcodecconfig.h"
 #include "metadata.h"
 #include "audio.h"
-#ifdef RB_PROFILE
-#include "profile.h"
-#include "thread.h"
-#endif
 #ifdef HAVE_RECORDING
 #include "enc_base.h"
 #endif
-#include "dsp_core.h"
-#include "dsp_misc.h"
 #include "dsp-util.h"
+
+struct dsp_config;
+
+enum dsp_settings
+{
+    DSP_RESET,
+    DSP_SET_FREQUENCY,
+    DSP_SET_SAMPLE_DEPTH,
+    DSP_SET_STEREO_MODE,
+    DSP_FLUSH,
+    DSP_SET_PITCH,
+    DSP_SET_OUT_FREQUENCY,
+    DSP_GET_OUT_FREQUENCY,
+    DSP_PROC_INIT,
+    DSP_PROC_CLOSE,
+    DSP_PROC_NEW_FORMAT,
+    DSP_PROC_SETTING,
+};
+
+enum dsp_stereo_modes
+{
+    STEREO_INTERLEAVED,
+    STEREO_NONINTERLEAVED,
+    STEREO_MONO,
+    STEREO_NUM_MODES,
+};
+
+enum replaygain_types
+{
+    REPLAYGAIN_TRACK = 0,
+    REPLAYGAIN_ALBUM,
+    REPLAYGAIN_SHUFFLE,
+    REPLAYGAIN_OFF
+};
+
+struct replaygain_settings
+{
+    bool noclip;
+    int type;
+    int preamp;
+};
+
+#define DSP_PROC_MISC_HANDLER 1
+#define REPLAYGAIN_SET_GAINS (DSP_PROC_SETTING + DSP_PROC_MISC_HANDLER)
+
+struct dsp_replay_gains
+{
+    long track_gain;
+    long album_gain;
+    long track_peak;
+    long album_peak;
+};
 
 #include "gcc_extensions.h"
 #include "load_code.h"

@@ -15,11 +15,14 @@ use uipod_jellyfin::{
 };
 use uipod_net::proxy::proxy_stop;
 
-use crate::c_bridge::{
-    c_audio_stop, c_hw_cpu_hold_dynamic, c_video_extract_srt, c_video_pause, c_video_probe,
-    c_video_seek, c_video_set_aspect, c_video_set_audio_track, c_video_start, c_video_status,
-    c_video_stop, with_bridge, RetrohhVideoInfo,
+use crate::hw_bridge::{
+    hw_cpu_hold_dynamic as c_hw_cpu_hold_dynamic, hw_video_extract_srt as c_video_extract_srt,
+    hw_video_pause as c_video_pause, hw_video_probe as c_video_probe, hw_video_seek as c_video_seek,
+    hw_video_set_aspect as c_video_set_aspect,
+    hw_video_set_audio_track as c_video_set_audio_track, hw_video_start as c_video_start,
+    hw_video_status as c_video_status, hw_video_stop as c_video_stop, RetrohhVideoInfo,
 };
+use crate::runtime_state::{active_engine, notify_audible_track_stopped, with_runtime as with_bridge};
 use crate::storage::{BookmarkLru, HostPaths};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -124,8 +127,12 @@ impl VideoController {
     pub fn start(&mut self, uri: &str, _title: &str) -> Result<(), String> {
         self.ensure_bookmarks_loaded();
         self.stop();
-        // Release ALSA/OpenSL audio before hardware video opens audio sink
-        c_audio_stop();
+        // Release ALSA (`hw:0,0`) / Android SDL audio cleanly before external video opens sink
+        if let Some(eng) = active_engine() {
+            eng.stop();
+            eng.set_sink_suspended(true);
+        }
+        notify_audible_track_stopped();
 
         let mut start_ms = self.bookmarks.get(uri).unwrap_or(0) as u32;
         let probe_local_path: Option<String>;
@@ -234,6 +241,9 @@ impl VideoController {
         c_hw_cpu_hold_dynamic(true);
         if !c_video_start(&launch_target, start_ms as i32) {
             c_hw_cpu_hold_dynamic(false);
+            if let Some(eng) = active_engine() {
+                eng.set_sink_suspended(false);
+            }
             if let Some(ref s) = jf_sess {
                 if s.using_proxy {
                     proxy_stop();
@@ -270,6 +280,9 @@ impl VideoController {
 
         c_video_stop();
         c_hw_cpu_hold_dynamic(false);
+        if let Some(eng) = active_engine() {
+            eng.set_sink_suspended(false);
+        }
 
         if let Some(s) = self.jf_session.take() {
             report_jf_session(2, &s, self.last_pos_ms, false);

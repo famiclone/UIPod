@@ -33,6 +33,6 @@ pub use decoder::{
     LegacyCodecRunner, Mp3Entry, QueueTrack, ResampledDeckStream, StreamDecoder, SymphoniaDecoder,
 };
 #[cfg(not(target_arch = "wasm32"))]
-pub use engine::{AudioCmd, AudioEngine, RenderCore, SharedEngineBridge};
+pub use engine::{AudioCmd, AudioEngine, RenderCore, SharedEngineBridge, StreamPrepareFn};
 #[cfg(not(target_arch = "wasm32"))]
 pub use sink::{AudioSink, NullTestSink, VisualizerTapRing};

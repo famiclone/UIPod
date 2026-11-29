@@ -22,7 +22,10 @@ pub use sink_alsa::{
 };
 
 #[cfg(target_os = "android")]
-pub use sink_sdl_android::SdlAndroidSink;
+pub use sink_sdl_android::{
+    ddb_from_android_steps, handle_android_system_volume_changed, register_android_volume_callback,
+    SdlAndroidSink,
+};
 
 pub const VIZ_PCM_FRAMES: usize = 16_384;
 const VIZ_PCM_MASK: usize = VIZ_PCM_FRAMES - 1;
@@ -125,6 +128,10 @@ impl VisualizerTapRing {
             }
             offset += chunk;
         }
+        if uipod_codecs::get_nsf_active_chip_flags().is_some() {
+            let apu = uipod_codecs::get_nsf_apu_telemetry();
+            uipod_track_intel::audio_tap_push_apu(&apu);
+        }
         self.write_frames.store(w, Ordering::Release);
     }
 
@@ -190,13 +197,18 @@ impl VisualizerTapRing {
 }
 
 /// Hardware or test audio sink lifecycle interface.
-pub trait AudioSink: Send {
+pub trait AudioSink: Send + Sync {
     fn sample_rate(&self) -> u32;
     fn hardware_latency_frames(&self) -> usize;
     fn set_volume_ddb(&self, vol_l_ddb: i32, vol_r_ddb: i32);
     fn set_background_mode(&self, background: bool);
     fn adjust_background_volume_steps(&self, delta_steps: i32);
     fn set_direct_dac_hw0(&self, enabled: bool);
+    fn set_suspended(&self, _suspended: bool) {}
+    fn notify_external_mixer_changed(&self) {}
+    fn active_sink_kind(&self) -> i32 {
+        0
+    }
     fn shutdown(&mut self);
 }
 

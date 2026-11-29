@@ -24,6 +24,11 @@
 #include "config.h"
 
 unsigned int power_get_battery_capacity(void);
+int  power_get_battery_capacity_int(void);
+bool charging_state(void);
+void retrohh_power_init(void);
+void trimui_safe_poweroff(void);
+void trimui_deep_sleep(void);
 bool retrohh_usb_host_connected(void);  /* a computer has the USB gadget up */
 /* Trimpod CPU Frequency (Settings -> Power -> CPU). power-target.c is the single
  * owner: defines, persists (cpu_freq.txt) and applies the choice. launch.sh only

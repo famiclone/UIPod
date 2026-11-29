@@ -23,8 +23,8 @@ use std::io::{Read, Seek, SeekFrom, Write};
 use std::os::raw::{c_char, c_int, c_long, c_short, c_uint, c_ulong, c_void};
 use std::os::unix::io::AsRawFd;
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -682,12 +682,20 @@ enum ActiveAlsaHandle {
 
 unsafe impl Send for ActiveAlsaHandle {}
 
+struct SuspendSync {
+    mtx: Mutex<bool>, // `true` = handle currently closed/released while suspended
+    cv: Condvar,
+}
+
 pub struct AlsaSink {
     running: Arc<AtomicBool>,
     want_direct_hw0: Arc<AtomicBool>,
     background_mode: Arc<AtomicBool>,
+    suspended: Arc<AtomicBool>,
+    suspend_sync: Arc<SuspendSync>,
     hw_delay_frames: Arc<AtomicU32>,
     active_rate: Arc<AtomicU32>,
+    active_sink: Arc<AtomicI32>,
     mixer: Arc<Mutex<BrickMixerDriver>>,
     writer_thread: Option<JoinHandle<()>>,
 }
@@ -703,18 +711,30 @@ impl AlsaSink {
             let _ = signal(SIGPIPE, SIG_IGN);
         }
 
+        let init_sink = read_brick_shared_sink_offset(SHM_SETTINGS_PATH);
+        bridge.update_hp35_route_is_codec(init_sink == TRIMPOD_SINK_SPEAKER);
+
         let running = Arc::new(AtomicBool::new(true));
         let want_direct_hw0 = Arc::new(AtomicBool::new(true));
         let background_mode = Arc::new(AtomicBool::new(false));
+        let suspended = Arc::new(AtomicBool::new(false));
+        let suspend_sync = Arc::new(SuspendSync {
+            mtx: Mutex::new(false),
+            cv: Condvar::new(),
+        });
         let hw_delay_frames = Arc::new(AtomicU32::new(2048));
         let active_rate = Arc::new(AtomicU32::new(DIRECT_HW_RATE));
+        let active_sink = Arc::new(AtomicI32::new(init_sink));
         let mixer = Arc::new(Mutex::new(BrickMixerDriver::new()));
 
         let run_w = Arc::clone(&running);
         let direct_w = Arc::clone(&want_direct_hw0);
         let bg_w = Arc::clone(&background_mode);
+        let susp_w = Arc::clone(&suspended);
+        let susp_sync_w = Arc::clone(&suspend_sync);
         let delay_w = Arc::clone(&hw_delay_frames);
         let rate_w = Arc::clone(&active_rate);
+        let sink_w = Arc::clone(&active_sink);
         let mixer_w = Arc::clone(&mixer);
 
         // Real 2 MB OS thread stack so alsa-lib mixer/config calls never overflow!
@@ -729,8 +749,11 @@ impl AlsaSink {
                     run_w,
                     direct_w,
                     bg_w,
+                    susp_w,
+                    susp_sync_w,
                     delay_w,
                     rate_w,
+                    sink_w,
                     mixer_w,
                     on_private_route_lost,
                 );
@@ -741,8 +764,11 @@ impl AlsaSink {
             running,
             want_direct_hw0,
             background_mode,
+            suspended,
+            suspend_sync,
             hw_delay_frames,
             active_rate,
+            active_sink,
             mixer,
             writer_thread: Some(writer_thread),
         }
@@ -756,13 +782,17 @@ impl AlsaSink {
         running: Arc<AtomicBool>,
         want_direct_hw0: Arc<AtomicBool>,
         background_mode: Arc<AtomicBool>,
+        suspended: Arc<AtomicBool>,
+        suspend_sync: Arc<SuspendSync>,
         hw_delay_frames: Arc<AtomicU32>,
         active_rate: Arc<AtomicU32>,
+        active_sink: Arc<AtomicI32>,
         mixer: Arc<Mutex<BrickMixerDriver>>,
         on_private_route_lost: Option<Arc<dyn Fn() + Send + Sync>>,
     ) {
         let mut handle = ActiveAlsaHandle::None;
         let mut cur_shm_sink = read_brick_shared_sink_offset(SHM_SETTINGS_PATH);
+        active_sink.store(cur_shm_sink, Ordering::Release);
         let mut route_poll_at = Instant::now() + Duration::from_millis(ROUTE_POLL_MS);
         let mut retry_at = Instant::now();
         let mut last_active_at = Instant::now();
@@ -777,6 +807,28 @@ impl AlsaSink {
         let mut pending_rem = 0usize;
 
         while running.load(Ordering::Acquire) {
+            if suspended.load(Ordering::Acquire) {
+                if !matches!(handle, ActiveAlsaHandle::None) {
+                    Self::close_handle(&mut handle);
+                    pending_off = 0;
+                    pending_rem = 0;
+                }
+                if let Ok(mut g) = suspend_sync.mtx.lock() {
+                    if !*g {
+                        *g = true;
+                        suspend_sync.cv.notify_all();
+                    }
+                }
+                thread::sleep(Duration::from_millis(20));
+                continue;
+            } else if let Ok(mut g) = suspend_sync.mtx.lock() {
+                if *g {
+                    *g = false;
+                    direct_hw_fallback = false;
+                    direct_busy_retries = 0;
+                }
+            }
+
             let now = Instant::now();
             let is_active = bridge.is_audio_active();
             if is_active {
@@ -796,10 +848,11 @@ impl AlsaSink {
                         } | ActiveAlsaHandle::BtPipe { .. }
                     );
                     cur_shm_sink = next_sink;
+                    active_sink.store(cur_shm_sink, Ordering::Release);
                     bridge.update_hp35_route_is_codec(cur_shm_sink == TRIMPOD_SINK_SPEAKER);
                     if was_private && !route_lost_sent {
                         route_lost_sent = true;
-                        bridge.pause_immediately();
+                        bridge.pause_immediately_hard();
                         if let Some(ref cb) = on_private_route_lost {
                             cb();
                         }
@@ -1400,7 +1453,45 @@ impl AudioSink for AlsaSink {
         self.want_direct_hw0.store(enabled, Ordering::Release);
     }
 
+    fn set_suspended(&self, suspended: bool) {
+        self.suspended.store(suspended, Ordering::Release);
+        if suspended {
+            if let Ok(mut g) = self.suspend_sync.mtx.lock() {
+                let deadline = Instant::now() + Duration::from_millis(250);
+                while !*g && self.running.load(Ordering::Acquire) {
+                    let now = Instant::now();
+                    if now >= deadline {
+                        break;
+                    }
+                    let (ng, _) = self
+                        .suspend_sync
+                        .cv
+                        .wait_timeout(g, deadline.duration_since(now))
+                        .unwrap();
+                    g = ng;
+                }
+            }
+        } else if let Ok(mut m) = self.mixer.lock() {
+            m.overwritten = true;
+            let (vl, vr) = (m.fg_vol_l_ddb, m.fg_vol_r_ddb);
+            m.apply_volume(vl, vr);
+        }
+    }
+
+    fn notify_external_mixer_changed(&self) {
+        if let Ok(mut m) = self.mixer.lock() {
+            m.overwritten = true;
+            let (vl, vr) = (m.fg_vol_l_ddb, m.fg_vol_r_ddb);
+            m.apply_volume(vl, vr);
+        }
+    }
+
+    fn active_sink_kind(&self) -> i32 {
+        self.active_sink.load(Ordering::Acquire)
+    }
+
     fn shutdown(&mut self) {
+        self.suspended.store(false, Ordering::Release);
         self.running.store(false, Ordering::Release);
         if let Some(th) = self.writer_thread.take() {
             let _ = th.join();

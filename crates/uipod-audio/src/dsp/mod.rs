@@ -105,4 +105,11 @@ impl DspChain {
         self.studio_fx.process_in_place(interleaved);
         self.tape.apply_scrub_and_ff_motor_in_place(interleaved);
     }
+
+    /// Process post-Tape stereo `f32` samples through Studio FX and Scrub/FF when `eq_spatial`
+    /// already ran upstream of varispeed `TapeDeckFx` capstan consumption.
+    pub fn process_post_tape_in_place(&mut self, interleaved: &mut [f32]) {
+        self.studio_fx.process_in_place(interleaved);
+        self.tape.apply_scrub_and_ff_motor_in_place(interleaved);
+    }
 }

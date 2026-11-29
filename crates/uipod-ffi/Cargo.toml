@@ -17,6 +17,7 @@ uipod-codecs = { path = "../uipod-codecs" }
 uipod-nsf = { path = "../uipod-nsf" }
 uipod-dj = { path = "../uipod-dj" }
 uipod-track-intel = { path = "../uipod-track-intel" }
+uipod-audio = { path = "../uipod-audio" }
 uipod-net = { path = "../uipod-net" }
 uipod-plugin-sdk = { path = "../uipod-plugin-sdk" }
 uipod-navidrome = { path = "../uipod-navidrome" }

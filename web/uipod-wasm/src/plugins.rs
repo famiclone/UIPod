@@ -59,6 +59,11 @@ pub enum PluginId {
     Snake,
     Game2048,
     BrickBreaker,
+    Solitaire,
+    Chess,
+    Sudoku,
+    Nonogram,
+    Mahjong,
     Stopwatch,
     DjMixer,
     TextViewer,
@@ -171,6 +176,11 @@ pub enum ActivePlugin {
     Snake(SnakePlugin),
     Game2048(Plugin2048),
     BrickBreaker(BrickBreakerPlugin),
+    Solitaire(WasmSolitairePlugin),
+    Chess(WasmChessPlugin),
+    Sudoku(WasmSudokuPlugin),
+    Nonogram(WasmNonogramPlugin),
+    Mahjong(WasmMahjongPlugin),
     Stopwatch(StopwatchApp),
     DjMixer(DjMixerWasmPlugin),
     TextViewer(TextViewerApp),
@@ -182,6 +192,17 @@ impl ActivePlugin {
         library_tracks: &[WasmQuizTrack],
     ) -> Self {
         Self::MusicQuiz(MusicQuizGame::new_with_sources(queue_tracks, library_tracks))
+    }
+
+    pub fn launch_puzzle(id: PluginId, saved_bytes: Option<&[u8]>, seed: u64) -> Option<Self> {
+        match id {
+            PluginId::Solitaire => Some(Self::Solitaire(WasmSolitairePlugin::new(saved_bytes, seed))),
+            PluginId::Chess => Some(Self::Chess(WasmChessPlugin::new(saved_bytes, seed))),
+            PluginId::Sudoku => Some(Self::Sudoku(WasmSudokuPlugin::new(saved_bytes, seed))),
+            PluginId::Nonogram => Some(Self::Nonogram(WasmNonogramPlugin::new(saved_bytes, seed))),
+            PluginId::Mahjong => Some(Self::Mahjong(WasmMahjongPlugin::new(saved_bytes, seed))),
+            _ => None,
+        }
     }
 
     pub fn launch(id: PluginId, track_labels: &[(String, u32)], pos_ms: u32) -> Self {
@@ -204,6 +225,11 @@ impl ActivePlugin {
             PluginId::Snake => Self::Snake(SnakePlugin::new()),
             PluginId::Game2048 => Self::Game2048(Plugin2048::new()),
             PluginId::BrickBreaker => Self::BrickBreaker(BrickBreakerPlugin::new()),
+            PluginId::Solitaire => Self::Solitaire(WasmSolitairePlugin::new(None, pos_ms as u64 ^ 0xA55A)),
+            PluginId::Chess => Self::Chess(WasmChessPlugin::new(None, pos_ms as u64 ^ 0xC4E5)),
+            PluginId::Sudoku => Self::Sudoku(WasmSudokuPlugin::new(None, pos_ms as u64 ^ 0x5D0C)),
+            PluginId::Nonogram => Self::Nonogram(WasmNonogramPlugin::new(None, pos_ms as u64 ^ 0x4E4F)),
+            PluginId::Mahjong => Self::Mahjong(WasmMahjongPlugin::new(None, pos_ms as u64 ^ 0x4D4A)),
             PluginId::Stopwatch => Self::Stopwatch(StopwatchApp::new()),
             PluginId::DjMixer => Self::DjMixer(DjMixerWasmPlugin::new(track_labels)),
             PluginId::TextViewer => Self::TextViewer(TextViewerApp::new_about(
@@ -223,6 +249,11 @@ impl ActivePlugin {
             Self::Snake(_) => (if uk { "Змійка" } else { "Snake" }).to_string(),
             Self::Game2048(_) => "2048".to_string(),
             Self::BrickBreaker(_) => (if uk { "Цеглинки" } else { "Brick Breaker" }).to_string(),
+            Self::Solitaire(_) => (if uk { "Пасьянс" } else { "Solitaire" }).to_string(),
+            Self::Chess(_) => (if uk { "Шахи" } else { "Chess" }).to_string(),
+            Self::Sudoku(_) => (if uk { "Судоку" } else { "Sudoku" }).to_string(),
+            Self::Nonogram(_) => (if uk { "Нонограми" } else { "Nonograms" }).to_string(),
+            Self::Mahjong(_) => (if uk { "Маджонг" } else { "Mahjong" }).to_string(),
             Self::Stopwatch(s) => s.title(uk).to_string(),
             Self::DjMixer(_) => (if uk { "DJ Мікшер" } else { "DJ Mixer" }).to_string(),
             Self::TextViewer(v) => v.title(uk),
@@ -234,6 +265,11 @@ impl ActivePlugin {
     pub fn captures_b_button(&self) -> bool {
         matches!(self, Self::BeatStack(g) if !g.menu_open)
             || matches!(self, Self::DjMixer(d) if !d.menu_open && !d.loader_open)
+            || matches!(self, Self::Solitaire(g) if !g.inner.is_menu_open())
+            || matches!(self, Self::Chess(g) if !g.inner.is_menu_open())
+            || matches!(self, Self::Sudoku(g) if !g.inner.is_menu_open())
+            || matches!(self, Self::Nonogram(g) if !g.inner.is_menu_open())
+            || matches!(self, Self::Mahjong(g) if !g.inner.is_menu_open())
     }
 
     pub fn update(
@@ -253,6 +289,11 @@ impl ActivePlugin {
             Self::Snake(g) => g.update(dt, pressed, held, uk),
             Self::Game2048(g) => g.update(dt, pressed, uk),
             Self::BrickBreaker(g) => g.update(dt, pressed, held, uk),
+            Self::Solitaire(g) => g.update(dt, pressed, held, pcm, audio),
+            Self::Chess(g) => g.update(dt, pressed, held, pcm, audio),
+            Self::Sudoku(g) => g.update(dt, pressed, held, pcm, audio),
+            Self::Nonogram(g) => g.update(dt, pressed, held, pcm, audio),
+            Self::Mahjong(g) => g.update(dt, pressed, held, pcm, audio),
             Self::Stopwatch(a) => a.update(dt, pressed),
             Self::DjMixer(d) => d.update(dt, pressed, held, uk),
             Self::TextViewer(v) => v.update(dt, pressed, held, uk),
@@ -295,6 +336,21 @@ impl ActivePlugin {
             }
             Self::BrickBreaker(g) => {
                 flush_plugin_splash_to_hud(ui, &mut g.splash);
+                g.render(ui, theme, header, uk);
+            }
+            Self::Solitaire(g) => {
+                g.render(ui, theme, header, uk);
+            }
+            Self::Chess(g) => {
+                g.render(ui, theme, header, uk);
+            }
+            Self::Sudoku(g) => {
+                g.render(ui, theme, header, uk);
+            }
+            Self::Nonogram(g) => {
+                g.render(ui, theme, header, uk);
+            }
+            Self::Mahjong(g) => {
                 g.render(ui, theme, header, uk);
             }
             Self::Stopwatch(a) => {
@@ -9369,6 +9425,480 @@ impl DjMixerWasmPlugin {
                 t.fg1_rgb,
             );
         }
+    }
+}
+
+/* ============================================================================
+ * 11–13. SOLITAIRE, CHESS & SUDOKU — 100% Shared Crate Parity (`plugins/{solitaire,chess,sudoku}`)
+ * ========================================================================== */
+
+struct WasmUiCanvas<'a>(&'a mut UiEngine);
+
+impl uipod_plugin_sdk::puzzle_kit::PluginCanvas for WasmUiCanvas<'_> {
+    #[inline]
+    fn fill_rect(&mut self, x: f32, y: f32, w: f32, h: f32, radius: f32, rgb: u32) {
+        self.0.plugin_fill_rect(x, y, w, h, radius, rgb);
+    }
+
+    #[inline]
+    fn stroke_rect(
+        &mut self,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        radius: f32,
+        stroke_w: f32,
+        rgb: u32,
+    ) {
+        self.0.plugin_stroke_rect(x, y, w, h, radius, stroke_w, rgb);
+    }
+
+    #[inline]
+    fn fill_circle(&mut self, cx: f32, cy: f32, r: f32, rgb: u32) {
+        self.0.plugin_fill_circle(cx, cy, r, rgb);
+    }
+
+    #[inline]
+    fn draw_line(&mut self, x0: f32, y0: f32, x1: f32, y1: f32, stroke_w: f32, rgb: u32) {
+        self.0.plugin_draw_line(x0, y0, x1, y1, stroke_w, rgb);
+    }
+
+    #[inline]
+    fn draw_text(
+        &mut self,
+        x: f32,
+        y: f32,
+        text: &str,
+        font_size: f32,
+        weight: uipod_plugin_sdk::FontWeight,
+        align: uipod_plugin_sdk::TextAlign,
+        rgb: u32,
+    ) -> f32 {
+        self.0
+            .plugin_draw_text(x, y, text, font_size, weight as u8, align as u8, rgb)
+    }
+
+    #[inline]
+    fn measure_text(
+        &mut self,
+        text: &str,
+        font_size: f32,
+        weight: uipod_plugin_sdk::FontWeight,
+    ) -> f32 {
+        self.0.plugin_measure_text(text, font_size, weight as u8)
+    }
+
+    #[inline]
+    fn draw_rgba_image(
+        &mut self,
+        tex_key: u64,
+        src_w: u32,
+        src_h: u32,
+        rgba: &[u8],
+        dst_x: f32,
+        dst_y: f32,
+        dst_w: f32,
+        dst_h: f32,
+        radius: f32,
+    ) {
+        self.0.plugin_draw_rgba_image(
+            tex_key, src_w, src_h, rgba, dst_x, dst_y, dst_w, dst_h, radius,
+        );
+    }
+}
+
+#[inline]
+fn to_sdk_theme(t: ThemeColors) -> uipod_plugin_sdk::PluginTheme {
+    uipod_plugin_sdk::PluginTheme {
+        bg: t.bg_rgb,
+        fg: t.fg_rgb,
+        fg1: t.fg1_rgb,
+        fg2: t.fg2_rgb,
+    }
+}
+
+#[inline]
+fn map_wasm_mask(mask: u32) -> u32 {
+    if (mask & btn::MENU) != 0 {
+        (mask & !btn::MENU) | uipod_plugin_sdk::btn::MENU
+    } else {
+        mask
+    }
+}
+
+fn render_sdk_native_menu(
+    ui: &mut UiEngine,
+    theme: ThemeColors,
+    header: &HeaderState<'_>,
+    menu: &uipod_plugin_sdk::puzzle_kit::NativeMenuDesc,
+) {
+    let rows: Vec<PluginMenuRow> = menu
+        .rows
+        .iter()
+        .map(|r| PluginMenuRow {
+            label: r.label.clone(),
+            right: r.value.clone(),
+            has_chevron: r.has_chevron,
+        })
+        .collect();
+    render_native_plugin_menu(ui, theme, header, &menu.title, &rows, menu.sel);
+}
+
+pub struct WasmSolitairePlugin {
+    pub inner: solitaire::SolitaireSuite,
+    cache: solitaire::render::SolitaireRenderCache,
+    audio: uipod_plugin_sdk::puzzle_kit::HudAudioState,
+    repeater: uipod_plugin_sdk::puzzle_kit::KeyRepeat,
+    now_ms: u64,
+    pub dirty_save: bool,
+}
+
+impl WasmSolitairePlugin {
+    pub fn new(saved: Option<&[u8]>, seed: u64) -> Self {
+        let inner = saved
+            .and_then(solitaire::SolitaireSuite::deserialize)
+            .unwrap_or_else(|| solitaire::SolitaireSuite::new(seed ^ 0xA5A5_5A5A_1357_2468));
+        Self {
+            inner,
+            cache: solitaire::render::SolitaireRenderCache::default(),
+            audio: uipod_plugin_sdk::puzzle_kit::HudAudioState::default(),
+            repeater: uipod_plugin_sdk::puzzle_kit::KeyRepeat::default(),
+            now_ms: 1_000,
+            dirty_save: false,
+        }
+    }
+
+    fn update(
+        &mut self,
+        dt: f32,
+        pressed: u32,
+        held: u32,
+        pcm: &[i16],
+        audio: AudioSnapshot<'_>,
+    ) -> PluginAction {
+        let dt_ms = ((dt * 1000.0).round() as u32).clamp(1, 100);
+        self.now_ms = self.now_ms.wrapping_add(dt_ms as u64);
+        self.audio
+            .sync_from_wasm(audio.playing, audio.track_title, pcm, self.now_ms);
+        let p_sdk = map_wasm_mask(pressed);
+        let h_sdk = map_wasm_mask(held);
+        let menu_req = (pressed & btn::MENU) != 0;
+        let eff = self.repeater.filter(p_sdk, h_sdk, self.now_ms, false);
+        match self.inner.step(dt_ms, eff, menu_req, self.now_ms) {
+            solitaire::StepOutcome::Continue => PluginAction::Continue,
+            solitaire::StepOutcome::StateMutated => {
+                self.dirty_save = true;
+                PluginAction::Click
+            }
+            solitaire::StepOutcome::Exit => {
+                self.dirty_save = true;
+                PluginAction::Exit
+            }
+        }
+    }
+
+    fn render(&mut self, ui: &mut UiEngine, theme: ThemeColors, header: &HeaderState<'_>, uk: bool) {
+        if let Some(menu) = self.inner.native_menu(uk) {
+            render_sdk_native_menu(ui, theme, header, &menu);
+            return;
+        }
+        ui.plugin_begin(theme, theme.bg_rgb, None);
+        let mut c = WasmUiCanvas(ui);
+        self.inner.render(
+            &mut c,
+            to_sdk_theme(theme),
+            &self.audio,
+            &mut self.cache,
+            self.now_ms,
+            uk,
+        );
+    }
+}
+
+pub struct WasmChessPlugin {
+    pub inner: chess::ChessApp,
+    cache: chess::render::ChessRenderCache,
+    audio: uipod_plugin_sdk::puzzle_kit::HudAudioState,
+    repeater: uipod_plugin_sdk::puzzle_kit::KeyRepeat,
+    now_ms: u64,
+    pub dirty_save: bool,
+}
+
+impl WasmChessPlugin {
+    pub fn new(saved: Option<&[u8]>, seed: u64) -> Self {
+        let inner = saved
+            .and_then(chess::ChessApp::deserialize)
+            .unwrap_or_else(|| chess::ChessApp::new(seed ^ 0xC4E5_5A17_9876_5432));
+        Self {
+            inner,
+            cache: chess::render::ChessRenderCache::default(),
+            audio: uipod_plugin_sdk::puzzle_kit::HudAudioState::default(),
+            repeater: uipod_plugin_sdk::puzzle_kit::KeyRepeat::default(),
+            now_ms: 1_000,
+            dirty_save: false,
+        }
+    }
+
+    fn update(
+        &mut self,
+        dt: f32,
+        pressed: u32,
+        held: u32,
+        pcm: &[i16],
+        audio: AudioSnapshot<'_>,
+    ) -> PluginAction {
+        let dt_ms = ((dt * 1000.0).round() as u32).clamp(1, 100);
+        self.now_ms = self.now_ms.wrapping_add(dt_ms as u64);
+        self.audio
+            .sync_from_wasm(audio.playing, audio.track_title, pcm, self.now_ms);
+        let p_sdk = map_wasm_mask(pressed);
+        let h_sdk = map_wasm_mask(held);
+        let menu_req = (pressed & btn::MENU) != 0;
+        let eff = self.repeater.filter(p_sdk, h_sdk, self.now_ms, false);
+        match self.inner.step(dt_ms, eff, menu_req, self.now_ms) {
+            chess::StepOutcome::Continue => PluginAction::Continue,
+            chess::StepOutcome::StateMutated => {
+                self.dirty_save = true;
+                PluginAction::Click
+            }
+            chess::StepOutcome::Exit => {
+                self.dirty_save = true;
+                PluginAction::Exit
+            }
+        }
+    }
+
+    fn render(&mut self, ui: &mut UiEngine, theme: ThemeColors, header: &HeaderState<'_>, uk: bool) {
+        if let Some(menu) = self.inner.native_menu(uk) {
+            render_sdk_native_menu(ui, theme, header, &menu);
+            return;
+        }
+        ui.plugin_begin(theme, theme.bg_rgb, None);
+        let mut c = WasmUiCanvas(ui);
+        self.inner.render(
+            &mut c,
+            to_sdk_theme(theme),
+            &self.audio,
+            &mut self.cache,
+            self.now_ms,
+            uk,
+        );
+    }
+}
+
+pub struct WasmSudokuPlugin {
+    pub inner: sudoku::SudokuApp,
+    cache: sudoku::render::SudokuRenderCache,
+    audio: uipod_plugin_sdk::puzzle_kit::HudAudioState,
+    repeater: uipod_plugin_sdk::puzzle_kit::KeyRepeat,
+    now_ms: u64,
+    pub dirty_save: bool,
+}
+
+impl WasmSudokuPlugin {
+    pub fn new(saved: Option<&[u8]>, seed: u64) -> Self {
+        let inner = saved
+            .and_then(sudoku::SudokuApp::deserialize)
+            .unwrap_or_else(|| sudoku::SudokuApp::new(seed ^ 0x5D0C_1122_3344_5566));
+        Self {
+            inner,
+            cache: sudoku::render::SudokuRenderCache::default(),
+            audio: uipod_plugin_sdk::puzzle_kit::HudAudioState::default(),
+            repeater: uipod_plugin_sdk::puzzle_kit::KeyRepeat::default(),
+            now_ms: 1_000,
+            dirty_save: false,
+        }
+    }
+
+    fn update(
+        &mut self,
+        dt: f32,
+        pressed: u32,
+        held: u32,
+        pcm: &[i16],
+        audio: AudioSnapshot<'_>,
+    ) -> PluginAction {
+        let dt_ms = ((dt * 1000.0).round() as u32).clamp(1, 100);
+        self.now_ms = self.now_ms.wrapping_add(dt_ms as u64);
+        self.audio
+            .sync_from_wasm(audio.playing, audio.track_title, pcm, self.now_ms);
+        let p_sdk = map_wasm_mask(pressed);
+        let h_sdk = map_wasm_mask(held);
+        let menu_req = (pressed & btn::MENU) != 0;
+        let suppress = self.inner.is_dial_suppressing_dpad()
+            || (h_sdk & uipod_plugin_sdk::btn::A) != 0;
+        let eff = self.repeater.filter(p_sdk, h_sdk, self.now_ms, suppress);
+        match self.inner.step(dt_ms, eff, h_sdk, menu_req, self.now_ms) {
+            sudoku::StepOutcome::Continue => PluginAction::Continue,
+            sudoku::StepOutcome::StateMutated => {
+                self.dirty_save = true;
+                PluginAction::Click
+            }
+            sudoku::StepOutcome::Exit => {
+                self.dirty_save = true;
+                PluginAction::Exit
+            }
+        }
+    }
+
+    fn render(&mut self, ui: &mut UiEngine, theme: ThemeColors, header: &HeaderState<'_>, uk: bool) {
+        if let Some(menu) = self.inner.native_menu(uk) {
+            render_sdk_native_menu(ui, theme, header, &menu);
+            return;
+        }
+        ui.plugin_begin(theme, theme.bg_rgb, None);
+        let mut c = WasmUiCanvas(ui);
+        self.inner.render(
+            &mut c,
+            to_sdk_theme(theme),
+            &self.audio,
+            &mut self.cache,
+            self.now_ms,
+            uk,
+        );
+    }
+}
+
+pub struct WasmNonogramPlugin {
+    pub inner: nonogram::NonogramApp,
+    cache: nonogram::render::NonogramRenderCache,
+    audio: uipod_plugin_sdk::puzzle_kit::HudAudioState,
+    repeater: uipod_plugin_sdk::puzzle_kit::KeyRepeat,
+    now_ms: u64,
+    pub dirty_save: bool,
+}
+
+impl WasmNonogramPlugin {
+    pub fn new(saved: Option<&[u8]>, seed: u64) -> Self {
+        let inner = saved
+            .and_then(nonogram::NonogramApp::deserialize)
+            .unwrap_or_else(|| nonogram::NonogramApp::new(seed ^ 0x4E4F_4E4F_2026));
+        Self {
+            inner,
+            cache: nonogram::render::NonogramRenderCache::default(),
+            audio: uipod_plugin_sdk::puzzle_kit::HudAudioState::default(),
+            repeater: uipod_plugin_sdk::puzzle_kit::KeyRepeat::default(),
+            now_ms: 1_000,
+            dirty_save: false,
+        }
+    }
+
+    fn update(
+        &mut self,
+        dt: f32,
+        pressed: u32,
+        held: u32,
+        pcm: &[i16],
+        audio: AudioSnapshot<'_>,
+    ) -> PluginAction {
+        let dt_ms = ((dt * 1000.0).round() as u32).clamp(1, 100);
+        self.now_ms = self.now_ms.wrapping_add(dt_ms as u64);
+        self.audio
+            .sync_from_wasm(audio.playing, audio.track_title, pcm, self.now_ms);
+        let p_sdk = map_wasm_mask(pressed);
+        let h_sdk = map_wasm_mask(held);
+        let menu_req = (pressed & btn::MENU) != 0;
+        let eff = nonogram::filter_dpad_repeat(&mut self.repeater, p_sdk, h_sdk, self.now_ms);
+        match self.inner.step(dt_ms, eff, h_sdk, menu_req, self.now_ms) {
+            nonogram::StepOutcome::Continue => PluginAction::Continue,
+            nonogram::StepOutcome::StateMutated => {
+                self.dirty_save = true;
+                PluginAction::Click
+            }
+            nonogram::StepOutcome::Exit => {
+                self.dirty_save = true;
+                PluginAction::Exit
+            }
+        }
+    }
+
+    fn render(&mut self, ui: &mut UiEngine, theme: ThemeColors, header: &HeaderState<'_>, uk: bool) {
+        if let Some(menu) = self.inner.native_menu(uk) {
+            render_sdk_native_menu(ui, theme, header, &menu);
+            return;
+        }
+        ui.plugin_begin(theme, theme.bg_rgb, None);
+        let mut c = WasmUiCanvas(ui);
+        self.inner.render(
+            &mut c,
+            to_sdk_theme(theme),
+            &self.audio,
+            &mut self.cache,
+            self.now_ms,
+            uk,
+        );
+    }
+}
+
+pub struct WasmMahjongPlugin {
+    pub inner: mahjong::MahjongApp,
+    cache: mahjong::render::MahjongRenderCache,
+    audio: uipod_plugin_sdk::puzzle_kit::HudAudioState,
+    repeater: uipod_plugin_sdk::puzzle_kit::KeyRepeat,
+    now_ms: u64,
+    pub dirty_save: bool,
+}
+
+impl WasmMahjongPlugin {
+    pub fn new(saved: Option<&[u8]>, seed: u64) -> Self {
+        let inner = saved
+            .and_then(mahjong::MahjongApp::deserialize)
+            .unwrap_or_else(|| mahjong::MahjongApp::new(seed ^ 0x4D41_484A_2026));
+        Self {
+            inner,
+            cache: mahjong::render::MahjongRenderCache::default(),
+            audio: uipod_plugin_sdk::puzzle_kit::HudAudioState::default(),
+            repeater: uipod_plugin_sdk::puzzle_kit::KeyRepeat::default(),
+            now_ms: 1_000,
+            dirty_save: false,
+        }
+    }
+
+    fn update(
+        &mut self,
+        dt: f32,
+        pressed: u32,
+        held: u32,
+        pcm: &[i16],
+        audio: AudioSnapshot<'_>,
+    ) -> PluginAction {
+        let dt_ms = ((dt * 1000.0).round() as u32).clamp(1, 100);
+        self.now_ms = self.now_ms.wrapping_add(dt_ms as u64);
+        self.audio
+            .sync_from_wasm(audio.playing, audio.track_title, pcm, self.now_ms);
+        let p_sdk = map_wasm_mask(pressed);
+        let h_sdk = map_wasm_mask(held);
+        let menu_req = (pressed & btn::MENU) != 0;
+        let eff = mahjong::filter_dpad_repeat(&mut self.repeater, p_sdk, h_sdk, self.now_ms);
+        match self.inner.step(dt_ms, eff, menu_req, self.now_ms) {
+            mahjong::StepOutcome::Continue => PluginAction::Continue,
+            mahjong::StepOutcome::StateMutated => {
+                self.dirty_save = true;
+                PluginAction::Click
+            }
+            mahjong::StepOutcome::Exit => {
+                self.dirty_save = true;
+                PluginAction::Exit
+            }
+        }
+    }
+
+    fn render(&mut self, ui: &mut UiEngine, theme: ThemeColors, header: &HeaderState<'_>, uk: bool) {
+        if let Some(menu) = self.inner.native_menu(uk) {
+            render_sdk_native_menu(ui, theme, header, &menu);
+            return;
+        }
+        ui.plugin_begin(theme, theme.bg_rgb, None);
+        let mut c = WasmUiCanvas(ui);
+        self.inner.render(
+            &mut c,
+            to_sdk_theme(theme),
+            &self.audio,
+            &mut self.cache,
+            self.now_ms,
+            uk,
+        );
     }
 }
 

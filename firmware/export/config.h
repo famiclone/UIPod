@@ -584,7 +584,6 @@ Lyre prototype 1 */
 #define HAVE_WAKEUP_EXT_CB
 
 #if defined(ASSEMBLER_THREADS) \
-    || defined(HAVE_SIGALTSTACK_THREADS) \
     || defined(CTRU)
 #define HAVE_PRIORITY_SCHEDULING
 #endif
@@ -699,12 +698,6 @@ Lyre prototype 1 */
 
 #if (!defined(SIMULATOR) && !defined(HAVE_HOSTFS) && !(CONFIG_STORAGE & STORAGE_HOSTFS))
 #define STORAGE_GET_INFO
-#endif
-
-#if defined(HAVE_SIGALTSTACK_THREADS)
-#ifndef _XOPEN_SOURCE
-#define _XOPEN_SOURCE 600   /* For sigaltstack */
-#endif
 #endif
 
 

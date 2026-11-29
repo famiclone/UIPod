@@ -619,8 +619,43 @@ dependencies = [
 ]
 
 [[package]]
+name = "uipod-plugin-chess"
+version = "0.1.0"
+dependencies = [
+ "uipod-plugin-sdk",
+]
+
+[[package]]
+name = "uipod-plugin-mahjong"
+version = "0.1.0"
+dependencies = [
+ "uipod-plugin-sdk",
+]
+
+[[package]]
+name = "uipod-plugin-nonogram"
+version = "0.1.0"
+dependencies = [
+ "uipod-plugin-sdk",
+]
+
+[[package]]
 name = "uipod-plugin-sdk"
 version = "0.1.0"
+
+[[package]]
+name = "uipod-plugin-solitaire"
+version = "0.1.0"
+dependencies = [
+ "uipod-plugin-sdk",
+]
+
+[[package]]
+name = "uipod-plugin-sudoku"
+version = "0.1.0"
+dependencies = [
+ "uipod-plugin-sdk",
+]
 
 [[package]]
 name = "uipod-track-intel"
@@ -658,7 +693,12 @@ dependencies = [
  "uipod-dj",
  "uipod-ebook",
  "uipod-nsf",
+ "uipod-plugin-chess",
+ "uipod-plugin-mahjong",
+ "uipod-plugin-nonogram",
  "uipod-plugin-sdk",
+ "uipod-plugin-solitaire",
+ "uipod-plugin-sudoku",
  "uipod-track-intel",
  "uipod-ui",
  "wasm-bindgen",

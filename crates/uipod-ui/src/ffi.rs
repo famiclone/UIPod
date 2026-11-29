@@ -884,6 +884,8 @@ pub unsafe extern "C" fn uipod_rs_ui_render_now_playing_gpu(
         dj_status_label: &dj_status,
         dj_progress: n.dj_progress,
         dj_bass_swap_flash: n.dj_bass_swap_flash,
+        is_buffering: false,
+        buffering_phase: 0.0,
     };
 
     wrap.0.render_now_playing_to_fbo_sized(&state, win_w, win_h);

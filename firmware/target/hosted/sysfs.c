@@ -26,8 +26,11 @@
 #include <string.h>
 
 #include "config.h"
-#include "debug.h"
 #include "sysfs.h"
+
+#ifndef DEBUGF
+#define DEBUGF(...) do {} while (0)
+#endif
 
 
 static FILE* open_read(const char *file_name)

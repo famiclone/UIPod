@@ -24,7 +24,6 @@
 #include "codecs.h"
 #include "codeclib.h"
 #include "metadata.h"
-#include "dsp_proc_entry.h"
 
 /* The following variables are used by codec_malloc() to make use of free RAM
  * within the statically allocated codec buffer. */

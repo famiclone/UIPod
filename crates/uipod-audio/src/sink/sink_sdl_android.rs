@@ -1,9 +1,10 @@
 //! Lock-free Android SDL2 Audio (`AAudio` / `OpenSLES` / `AudioTrack`) callback sink
 //! (`48,000 Hz`, `allowed_changes = 0`, `1024`-frame period, hardware latency & `TrackIntel` tap).
 
+use std::ffi::CString;
 use std::os::raw::{c_char, c_int, c_uchar, c_ushort, c_void};
-use std::sync::atomic::{AtomicI32, AtomicU32, Ordering};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering};
+use std::sync::{Arc, OnceLock};
 
 use crate::engine::{RenderCore, SharedEngineBridge};
 use crate::sink::{ddb_to_linear_gain, monotonic_now_ms, quantize_f32_to_s16_dithered, AudioSink};
@@ -13,6 +14,63 @@ const AUDIO_S16LSB: u16 = 0x8010;
 const ANDROID_DEFAULT_RATE: u32 = 48_000;
 const ANDROID_PERIOD_FRAMES: u16 = 1024;
 const AAUDIO_PIPELINE_BASE_DELAY_US: u32 = 15_000;
+const VOL_MIN_DDB: i32 = -600;
+const VOL_MAX_DDB: i32 = 0;
+const VOL_STEP_DDB: i32 = 10;
+
+static ANDROID_VOL_FIXED: AtomicBool = AtomicBool::new(false);
+static ANDROID_INITIAL_QUERIED: AtomicBool = AtomicBool::new(false);
+static ANDROID_LAST_SYNCED_DDB: AtomicI32 = AtomicI32::new(i32::MIN);
+static ANDROID_ENGINE_READY: AtomicBool = AtomicBool::new(false);
+static ANDROID_VOL_HOOK: OnceLock<Arc<dyn Fn(i32) + Send + Sync>> = OnceLock::new();
+
+/// Register host callback invoked when Android's hardware `STREAM_MUSIC` volume changes.
+pub fn register_android_volume_callback(cb: Arc<dyn Fn(i32) + Send + Sync>) {
+    let _ = ANDROID_VOL_HOOK.set(cb);
+}
+
+fn permille_from_ddb(vol_ddb: i32) -> i32 {
+    if vol_ddb <= VOL_MIN_DDB {
+        return 0;
+    }
+    if vol_ddb >= VOL_MAX_DDB {
+        return 1000;
+    }
+    let min_norm = 10.0f64.powf(((VOL_MIN_DDB - VOL_MAX_DDB) as f64) / 600.0);
+    let norm = 10.0f64.powf(((vol_ddb - VOL_MAX_DDB) as f64) / 600.0);
+    let u = ((norm - min_norm) / (1.0 - min_norm)).clamp(0.0, 1.0);
+    (u * 1000.0).round() as i32
+}
+
+pub fn ddb_from_android_steps(cur: i32, min_v: i32, max_v: i32) -> i32 {
+    if max_v <= min_v || cur >= max_v {
+        return VOL_MAX_DDB;
+    }
+    if cur <= min_v {
+        return VOL_MIN_DDB;
+    }
+    let u = ((cur - min_v) as f64) / ((max_v - min_v) as f64);
+    let min_norm = 10.0f64.powf(((VOL_MIN_DDB - VOL_MAX_DDB) as f64) / 600.0);
+    let lin = min_norm + u * (1.0 - min_norm);
+    let ddb_f = (VOL_MAX_DDB as f64) + 600.0 * lin.log10();
+    let ddb = ((ddb_f / (VOL_STEP_DDB as f64)).round() as i32) * VOL_STEP_DDB;
+    ddb.clamp(VOL_MIN_DDB + VOL_STEP_DDB, VOL_MAX_DDB)
+}
+
+/// Handle `UIPodActivity.nativeOnAndroidVolumeChanged(cur, min_v, max_v, is_fixed)` from JNI.
+pub fn handle_android_system_volume_changed(cur: i32, min_v: i32, max_v: i32, is_fixed: bool) {
+    ANDROID_VOL_FIXED.store(is_fixed, Ordering::Release);
+    if is_fixed {
+        return;
+    }
+    let ddb = ddb_from_android_steps(cur, min_v, max_v);
+    ANDROID_LAST_SYNCED_DDB.store(ddb, Ordering::Release);
+    if ANDROID_ENGINE_READY.load(Ordering::Acquire) {
+        if let Some(cb) = ANDROID_VOL_HOOK.get() {
+            cb(ddb);
+        }
+    }
+}
 
 type SdlAudioDeviceId = u32;
 type SdlAudioCallback = Option<unsafe extern "C" fn(userdata: *mut c_void, stream: *mut u8, len: c_int)>;
@@ -43,6 +101,70 @@ extern "C" {
     ) -> SdlAudioDeviceId;
     fn SDL_PauseAudioDevice(dev: SdlAudioDeviceId, pause_on: c_int);
     fn SDL_CloseAudioDevice(dev: SdlAudioDeviceId);
+    fn SDL_AndroidGetJNIEnv() -> *mut *const *const c_void;
+}
+
+// Official Android NDK `<jni.h>` `JNINativeInterface` slot indices:
+const JNI_FIND_CLASS: usize = 6;
+const JNI_EXCEPTION_CLEAR: usize = 17;
+const JNI_DELETE_LOCAL_REF: usize = 23;
+const JNI_GET_STATIC_METHOD_ID: usize = 113;
+const JNI_CALL_STATIC_VOID_METHOD_A: usize = 143;
+
+#[repr(C)]
+union JValue {
+    i: c_int,
+    j: i64,
+    l: *mut c_void,
+}
+
+unsafe fn jni_call_activity_void(method: &str, sig: &str, int_arg: Option<c_int>) {
+    let env = SDL_AndroidGetJNIEnv();
+    if env.is_null() || (*env).is_null() {
+        return;
+    }
+    let vtbl = *env;
+    let find_class: unsafe extern "C" fn(*mut *const *const c_void, *const c_char) -> *mut c_void =
+        std::mem::transmute(*vtbl.add(JNI_FIND_CLASS));
+    let exception_clear: unsafe extern "C" fn(*mut *const *const c_void) =
+        std::mem::transmute(*vtbl.add(JNI_EXCEPTION_CLEAR));
+    let delete_local_ref: unsafe extern "C" fn(*mut *const *const c_void, *mut c_void) =
+        std::mem::transmute(*vtbl.add(JNI_DELETE_LOCAL_REF));
+    let get_static_mid: unsafe extern "C" fn(
+        *mut *const *const c_void,
+        *mut c_void,
+        *const c_char,
+        *const c_char,
+    ) -> *mut c_void = std::mem::transmute(*vtbl.add(JNI_GET_STATIC_METHOD_ID));
+    let call_static_void_a: unsafe extern "C" fn(
+        *mut *const *const c_void,
+        *mut c_void,
+        *mut c_void,
+        *const JValue,
+    ) = std::mem::transmute(*vtbl.add(JNI_CALL_STATIC_VOID_METHOD_A));
+
+    let Ok(cls_c) = CString::new("dev/famiclone/uipod/UIPodActivity") else {
+        return;
+    };
+    let cls = find_class(env, cls_c.as_ptr());
+    if cls.is_null() {
+        exception_clear(env);
+        return;
+    }
+    if let (Ok(m_c), Ok(s_c)) = (CString::new(method), CString::new(sig)) {
+        let mid = get_static_mid(env, cls, m_c.as_ptr(), s_c.as_ptr());
+        if !mid.is_null() {
+            if let Some(v) = int_arg {
+                let args = [JValue { i: v }];
+                call_static_void_a(env, cls, mid, args.as_ptr());
+            } else {
+                call_static_void_a(env, cls, mid, std::ptr::null());
+            }
+        } else {
+            exception_clear(env);
+        }
+    }
+    delete_local_ref(env, cls);
 }
 
 struct CallbackContext {
@@ -118,6 +240,7 @@ pub struct SdlAndroidSink {
 }
 
 unsafe impl Send for SdlAndroidSink {}
+unsafe impl Sync for SdlAndroidSink {}
 
 impl SdlAndroidSink {
     pub fn open(render_core: RenderCore, bridge: Arc<SharedEngineBridge>) -> Result<Self, String> {
@@ -199,27 +322,68 @@ impl AudioSink for SdlAndroidSink {
     }
 
     fn set_volume_ddb(&self, vol_l_ddb: i32, vol_r_ddb: i32) {
-        self.vol_l_ddb.store(vol_l_ddb, Ordering::Release);
-        self.vol_r_ddb.store(vol_r_ddb, Ordering::Release);
+        let vl = vol_l_ddb.clamp(VOL_MIN_DDB, VOL_MAX_DDB);
+        let vr = vol_r_ddb.clamp(VOL_MIN_DDB, VOL_MAX_DDB);
+        self.vol_l_ddb.store(vl, Ordering::Release);
+        self.vol_r_ddb.store(vr, Ordering::Release);
+
+        ANDROID_ENGINE_READY.store(true, Ordering::Release);
+        if !ANDROID_INITIAL_QUERIED.swap(true, Ordering::AcqRel) {
+            unsafe {
+                jni_call_activity_void("queryAndPushStreamVolume", "()V", None);
+            }
+            if !ANDROID_VOL_FIXED.load(Ordering::Acquire)
+                && ANDROID_LAST_SYNCED_DDB.load(Ordering::Acquire) != i32::MIN
+            {
+                return;
+            }
+        }
+
+        if ANDROID_VOL_FIXED.load(Ordering::Acquire) {
+            let gl = ddb_to_linear_gain(vl);
+            let gr = ddb_to_linear_gain(vr);
+            self.sw_gain_l_bits.store(gl.to_bits(), Ordering::Release);
+            self.sw_gain_r_bits.store(gr.to_bits(), Ordering::Release);
+            return;
+        }
+
         // Preserve L/R balance offset in software while Android `STREAM_MUSIC` handles coarse loudness
-        let common = vol_l_ddb.max(vol_r_ddb);
-        let (gl, gr) = if common <= -600 {
+        let common = vl.max(vr);
+        let (gl, gr) = if common <= VOL_MIN_DDB {
             (0.0, 0.0)
         } else {
-            let bl = if vol_l_ddb <= -600 {
+            let bl = if vl <= VOL_MIN_DDB {
                 0.0
             } else {
-                ddb_to_linear_gain(vol_l_ddb - common)
+                ddb_to_linear_gain(vl - common)
             };
-            let br = if vol_r_ddb <= -600 {
+            let br = if vr <= VOL_MIN_DDB {
                 0.0
             } else {
-                ddb_to_linear_gain(vol_r_ddb - common)
+                ddb_to_linear_gain(vr - common)
             };
             (bl, br)
         };
         self.sw_gain_l_bits.store(gl.to_bits(), Ordering::Release);
         self.sw_gain_r_bits.store(gr.to_bits(), Ordering::Release);
+
+        if common <= VOL_MIN_DDB {
+            if ANDROID_LAST_SYNCED_DDB.swap(VOL_MIN_DDB, Ordering::AcqRel) != VOL_MIN_DDB {
+                unsafe {
+                    jni_call_activity_void("setStreamVolumePermille", "(I)V", Some(0));
+                }
+            }
+            return;
+        }
+
+        let prev = ANDROID_LAST_SYNCED_DDB.load(Ordering::Acquire);
+        if prev == i32::MIN || (common - prev).abs() >= VOL_STEP_DDB {
+            ANDROID_LAST_SYNCED_DDB.store(common, Ordering::Release);
+            let permille = permille_from_ddb(common);
+            unsafe {
+                jni_call_activity_void("setStreamVolumePermille", "(I)V", Some(permille));
+            }
+        }
     }
 
     fn set_background_mode(&self, _background: bool) {}
@@ -227,6 +391,14 @@ impl AudioSink for SdlAndroidSink {
     fn adjust_background_volume_steps(&self, _delta_steps: i32) {}
 
     fn set_direct_dac_hw0(&self, _enabled: bool) {}
+
+    fn set_suspended(&self, suspended: bool) {
+        if self.dev_id != 0 {
+            unsafe {
+                SDL_PauseAudioDevice(self.dev_id, if suspended { 1 } else { 0 });
+            }
+        }
+    }
 
     fn shutdown(&mut self) {
         if self.dev_id != 0 {

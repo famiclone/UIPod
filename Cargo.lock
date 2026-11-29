@@ -840,6 +840,7 @@ dependencies = [
 name = "uipod-ffi"
 version = "0.1.0"
 dependencies = [
+ "uipod-audio",
  "uipod-codecs",
  "uipod-core",
  "uipod-dj",
@@ -861,6 +862,7 @@ dependencies = [
 name = "uipod-host-sdl"
 version = "0.1.0"
 dependencies = [
+ "uipod-audio",
  "uipod-codecs",
  "uipod-core",
  "uipod-dj",
@@ -956,6 +958,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "uipod-plugin-chess"
+version = "0.1.0"
+dependencies = [
+ "uipod-plugin-sdk",
+]
+
+[[package]]
 name = "uipod-plugin-lcd-plasma"
 version = "0.1.0"
 dependencies = [
@@ -963,7 +972,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "uipod-plugin-mahjong"
+version = "0.1.0"
+dependencies = [
+ "uipod-plugin-sdk",
+]
+
+[[package]]
 name = "uipod-plugin-music-quiz"
+version = "0.1.0"
+dependencies = [
+ "uipod-plugin-sdk",
+]
+
+[[package]]
+name = "uipod-plugin-nonogram"
 version = "0.1.0"
 dependencies = [
  "uipod-plugin-sdk",
@@ -988,6 +1011,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "uipod-plugin-solitaire"
+version = "0.1.0"
+dependencies = [
+ "uipod-plugin-sdk",
+]
+
+[[package]]
 name = "uipod-plugin-sound-racer"
 version = "0.2.0"
 dependencies = [
@@ -996,6 +1026,13 @@ dependencies = [
 
 [[package]]
 name = "uipod-plugin-stopwatch"
+version = "0.1.0"
+dependencies = [
+ "uipod-plugin-sdk",
+]
+
+[[package]]
+name = "uipod-plugin-sudoku"
 version = "0.1.0"
 dependencies = [
  "uipod-plugin-sdk",

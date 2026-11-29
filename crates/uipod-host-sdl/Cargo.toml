@@ -15,7 +15,9 @@ uipod-ui = { path = "../uipod-ui" }
 uipod-library = { path = "../uipod-library" }
 uipod-codecs = { path = "../uipod-codecs" }
 uipod-nsf = { path = "../uipod-nsf" }
+uipod-dj = { path = "../uipod-dj" }
 uipod-track-intel = { path = "../uipod-track-intel" }
+uipod-audio = { path = "../uipod-audio" }
 uipod-net = { path = "../uipod-net" }
 uipod-navidrome = { path = "../uipod-navidrome" }
 uipod-jellyfin = { path = "../uipod-jellyfin" }
@@ -23,9 +25,3 @@ uipod-lastfm = { path = "../uipod-lastfm" }
 uipod-listenbrainz = { path = "../uipod-listenbrainz" }
 uipod-plugin-sdk = { path = "../uipod-plugin-sdk" }
 uipod-plugins = { path = "../uipod-plugins" }
-
-[target.'cfg(not(any(target_os = "linux", target_os = "android")))'.dependencies]
-uipod-dj = { path = "../uipod-dj" }
-
-[dev-dependencies]
-uipod-dj = { path = "../uipod-dj" }

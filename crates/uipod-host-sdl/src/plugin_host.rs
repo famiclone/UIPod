@@ -1,9 +1,8 @@
 //! Pure-Rust 55-Field (`ABI v12`) `UIPodPluginApi` Host Runtime.
 //!
 //! Executes `.uipod` / `libuipod_plugin_*.so` plugins synchronously on the main SDL/OpenGL
-//! thread while pumping Rockbox's cooperative audio/codec coroutines (`c_audio_pump(2000)`)
-//! and Track Intelligence (`c_intel_tick_live()`) inside `canvas_present`, `fb_present`,
-//! `poll_input`, `sleep_ms`, `show_menu`, and `keyboard_input`.
+//! thread while preemptive `uipod_audio::AudioEngine` OS threads decode/render audio in the
+//! background and `tick_live_intel` updates 60 Hz beat/spectrum telemetry.
 
 use std::cell::Cell;
 use std::ffi::{c_char, CStr};
@@ -11,6 +10,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 
+use uipod_audio::seqlock::PlaybackStatus;
 use uipod_codecs::{get_nsf_active_chip_flags, get_nsf_apu_telemetry};
 use uipod_core::btn as core_btn;
 use uipod_core::host::{PlatformHost, TrackItem};
@@ -28,20 +28,18 @@ use uipod_ui::{
     FileIconKind, HeaderState, ListRow, ListScreenState, PlayMode, RightAccessory, ThemeColors,
 };
 
-use crate::c_bridge::{
-    build_minimal_track_item, c_arr_to_string, c_audio_get_track_status, c_audio_next,
-    c_audio_pause, c_audio_play_current, c_audio_prev, c_audio_pump, c_audio_read_viz_pcm,
-    c_audio_resume, c_audio_seek_ms, c_audio_status, c_audio_stop, c_audio_trigger_click,
-    c_dj_deck_cue, c_dj_deck_load, c_dj_deck_seek_beats, c_dj_deck_set_filter, c_dj_deck_set_loop,
-    c_dj_deck_set_playing, c_dj_deck_set_sync, c_dj_deck_set_tempo, c_dj_get_telemetry,
-    c_dj_session_acquire, c_dj_session_release, c_dj_set_crossfader, c_dj_source_track_at,
-    c_dj_source_track_count, c_hw_cpu_hold_dynamic, c_hw_is_panel_dark,
-    c_intel_ensure_for_plugin, c_intel_get_analysis, c_intel_get_live, c_intel_tick_live,
-    cstr_to_string, ensure_merged_view_lock_free, is_analog_dpad_suppressed, is_remote_track_uri,
-    uipod_rs_host_library_music_at, uipod_rs_host_library_music_count,
-    uipod_rs_host_set_analog_dpad_suppressed, with_bridge, write_c_buf,
-};
 use crate::host::SdlNativeHost;
+use crate::hw_bridge::{hw_cpu_hold_dynamic, hw_is_panel_dark};
+use crate::runtime_state::{
+    active_engine, build_minimal_track_item, cstr_to_string, dj_deck_cue, dj_deck_load,
+    dj_deck_seek_beats, dj_deck_set_filter, dj_deck_set_loop, dj_deck_set_playing,
+    dj_deck_set_sync, dj_deck_set_tempo, dj_get_telemetry, dj_session_acquire, dj_session_release,
+    dj_set_crossfader, dj_source_track_at, dj_source_track_count, enrich_track_item_in_place,
+    ensure_intel_for_plugin, ensure_merged_view_lock_free, get_active_intel_analysis,
+    get_live_intel_telemetry, is_analog_dpad_suppressed, is_remote_track_uri, library_music_at,
+    library_music_count, set_analog_dpad_suppressed, sync_audible_track_for_plugin,
+    tick_live_intel, with_runtime, write_c_buf,
+};
 use crate::sdl_sys::{sdl_sleep_ms, sdl_ticks_ms, SdlDisplayContext, LOGICAL_H, LOGICAL_W};
 use crate::storage::HostPaths;
 
@@ -67,8 +65,6 @@ fn resolve_plugin_dirs(paths: &HostPaths) -> (PathBuf, PathBuf) {
     (bundled, user_sd)
 }
 
-/// Fast `< 1 µs` directory registration called during `SdlNativeHost::new` so zero `dlopen`
-/// or SD directory walks block Frame 1 (`[06] -> [07]`).
 pub fn configure_host_plugins_deferred(paths: &HostPaths) {
     let (bundled, user_sd) = resolve_plugin_dirs(paths);
     configure_plugin_dirs(&bundled, &user_sd);
@@ -112,9 +108,9 @@ struct ActivePluginScopeGuard {
 impl Drop for ActivePluginScopeGuard {
     fn drop(&mut self) {
         ACTIVE_CTX.with(|c| c.set(self.prev));
-        c_dj_session_release();
-        uipod_rs_host_set_analog_dpad_suppressed(false);
-        c_hw_cpu_hold_dynamic(false);
+        dj_session_release();
+        set_analog_dpad_suppressed(false);
+        hw_cpu_hold_dynamic(false);
     }
 }
 
@@ -131,14 +127,79 @@ unsafe fn with_active_ctx<R>(f: impl FnOnce(&mut ActivePluginCtx) -> R) -> Optio
 #[derive(Clone, Debug, Default)]
 struct PrePluginQueueSnapshot {
     ordered_tracks: Vec<TrackItem>,
-    quiz_tracks: Vec<TrackItem>,
+    quiz_tracks: Option<Vec<TrackItem>>,
     cursor: usize,
     repeat_mode: u8,
     shuffle: bool,
     queue_context: Option<String>,
-    status_flags: u32,
+    status: PlaybackStatus,
     elapsed_ms: u32,
     mutated_by_preview: bool,
+}
+
+impl PrePluginQueueSnapshot {
+    fn ensure_quiz_tracks(&mut self) -> &[TrackItem] {
+        if self.quiz_tracks.is_none() {
+            let lib_coord = with_runtime(|rt| std::sync::Arc::clone(&rt.lib_coord));
+            let lib_snap = lib_coord.snapshot();
+            let merged = ensure_merged_view_lock_free();
+
+            let mut quiz = Vec::with_capacity(self.ordered_tracks.len());
+            for trk in &self.ordered_tracks {
+                if trk.uri.trim().is_empty() {
+                    continue;
+                }
+                let base_path = trk.uri.split('#').next().unwrap_or(&trk.uri);
+                if !is_remote_track_uri(&trk.uri) && !Path::new(base_path).is_file() {
+                    continue;
+                }
+                let mut enriched = trk.clone();
+                let stem = fallback_stem_from_uri(&trk.uri);
+                let need_tags = enriched.title.trim().is_empty()
+                    || enriched.title == stem
+                    || enriched.artist.trim().is_empty()
+                    || enriched.duration_ms == 0;
+                if need_tags {
+                    if let Some(m) = merged.lookup_by_path(&trk.uri) {
+                        if !m.title.trim().is_empty() {
+                            enriched.title = m.title.clone();
+                        }
+                        if enriched.artist.trim().is_empty() && !m.artist.trim().is_empty() {
+                            enriched.artist = m.artist.clone();
+                        }
+                        if enriched.duration_ms == 0 && m.duration_ms > 0 {
+                            enriched.duration_ms = m.duration_ms;
+                        }
+                    } else if let Some(rec) = lib_snap
+                        .tracks_for_file(base_path)
+                        .into_iter()
+                        .find(|r| lib_snap.arena.get(r.uri_path) == trk.uri)
+                        .or_else(|| lib_snap.tracks_for_file(base_path).into_iter().next())
+                    {
+                        let rec_title = lib_snap.arena.get(rec.title);
+                        let rec_artist = lib_snap.arena.get(rec.artist);
+                        if !rec_title.trim().is_empty() {
+                            enriched.title = rec_title.to_string();
+                        }
+                        if enriched.artist.trim().is_empty() && !rec_artist.trim().is_empty() {
+                            enriched.artist = rec_artist.to_string();
+                        }
+                        if enriched.duration_ms == 0 && rec.duration_ms > 0 {
+                            enriched.duration_ms = rec.duration_ms;
+                        }
+                    } else {
+                        enrich_track_item_in_place(&mut enriched);
+                    }
+                }
+                if enriched.title.trim().is_empty() {
+                    enriched.title = stem;
+                }
+                quiz.push(enriched);
+            }
+            self.quiz_tracks = Some(quiz);
+        }
+        self.quiz_tracks.as_deref().unwrap_or(&[])
+    }
 }
 
 fn frozen_queue_slot() -> &'static Mutex<Option<PrePluginQueueSnapshot>> {
@@ -157,97 +218,44 @@ fn fallback_stem_from_uri(uri: &str) -> String {
 }
 
 fn capture_pre_plugin_queue_snapshot(host: &SdlNativeHost) -> PrePluginQueueSnapshot {
-    let c_st = c_audio_get_track_status();
-    let status_flags = c_st.as_ref().map(|s| s.status_flags).unwrap_or_else(c_audio_status);
-    let elapsed_ms = c_st
-        .as_ref()
-        .map(|s| s.elapsed_ms)
-        .or_else(|| crate::storage::load_resume_queue(host.paths()).map(|r| r.elapsed_ms))
-        .unwrap_or(0);
+    let snap = host.audio_engine().audible_state();
+    let status = snap.status;
+    let elapsed_ms = if status != PlaybackStatus::Stopped {
+        snap.audible_elapsed_ms
+    } else {
+        crate::storage::load_resume_queue(host.paths())
+            .map(|r| r.elapsed_ms)
+            .unwrap_or(0)
+    };
 
-    let (ordered_tracks, cursor, repeat_mode, shuffle, queue_context, lib_coord) = with_bridge(|b| {
-        let ordered: Vec<TrackItem> = b
+    let (ordered_tracks, cursor, repeat_mode, shuffle, queue_context) = with_runtime(|rt| {
+        let ordered: Vec<TrackItem> = rt
             .order
             .iter()
-            .filter_map(|&phys| b.tracks.get(phys).cloned())
+            .filter_map(|&phys| rt.tracks.get(phys).cloned())
             .collect();
         let cur = if ordered.is_empty() {
             0
         } else {
-            b.cursor.min(ordered.len() - 1)
+            rt.cursor.min(ordered.len() - 1)
         };
         (
             ordered,
             cur,
-            b.repeat_mode,
-            b.shuffle,
-            b.queue_context.clone(),
-            std::sync::Arc::clone(&b.lib_coord),
+            rt.repeat_mode,
+            rt.shuffle,
+            rt.queue_context.clone(),
         )
     });
 
-    let lib_snap = lib_coord.snapshot();
-    let merged = ensure_merged_view_lock_free();
-
-    let mut quiz_tracks = Vec::with_capacity(ordered_tracks.len());
-    for trk in &ordered_tracks {
-        if trk.uri.trim().is_empty() {
-            continue;
-        }
-        let base_path = trk.uri.split('#').next().unwrap_or(&trk.uri);
-        if !is_remote_track_uri(&trk.uri) && !Path::new(base_path).is_file() {
-            continue;
-        }
-        let mut enriched = trk.clone();
-        let stem = fallback_stem_from_uri(&trk.uri);
-        let need_tags = enriched.title.trim().is_empty()
-            || enriched.title == stem
-            || enriched.artist.trim().is_empty()
-            || enriched.duration_ms == 0;
-        if need_tags {
-            if let Some(m) = merged.tracks.iter().find(|t| t.path == trk.uri) {
-                if !m.title.trim().is_empty() {
-                    enriched.title = m.title.clone();
-                }
-                if enriched.artist.trim().is_empty() && !m.artist.trim().is_empty() {
-                    enriched.artist = m.artist.clone();
-                }
-                if enriched.duration_ms == 0 && m.duration_ms > 0 {
-                    enriched.duration_ms = m.duration_ms;
-                }
-            } else if let Some(rec) = lib_snap
-                .tracks_for_file(base_path)
-                .into_iter()
-                .find(|r| lib_snap.arena.get(r.uri_path) == trk.uri)
-                .or_else(|| lib_snap.tracks_for_file(base_path).into_iter().next())
-            {
-                let rec_title = lib_snap.arena.get(rec.title);
-                let rec_artist = lib_snap.arena.get(rec.artist);
-                if !rec_title.trim().is_empty() {
-                    enriched.title = rec_title.to_string();
-                }
-                if enriched.artist.trim().is_empty() && !rec_artist.trim().is_empty() {
-                    enriched.artist = rec_artist.to_string();
-                }
-                if enriched.duration_ms == 0 && rec.duration_ms > 0 {
-                    enriched.duration_ms = rec.duration_ms;
-                }
-            }
-        }
-        if enriched.title.trim().is_empty() {
-            enriched.title = stem;
-        }
-        quiz_tracks.push(enriched);
-    }
-
     PrePluginQueueSnapshot {
         ordered_tracks,
-        quiz_tracks,
+        quiz_tracks: None,
         cursor,
         repeat_mode,
         shuffle,
         queue_context,
-        status_flags,
+        status,
         elapsed_ms,
         mutated_by_preview: false,
     }
@@ -257,20 +265,24 @@ fn restore_pre_plugin_queue_snapshot(host: &SdlNativeHost, snap: PrePluginQueueS
     if !snap.mutated_by_preview {
         return;
     }
-    c_audio_stop();
-    with_bridge(|b| {
-        b.repeat_mode = snap.repeat_mode;
-        b.shuffle = snap.shuffle;
-        b.set_ordered_queue(
+    let eng = host.audio_engine();
+    eng.stop();
+    let q_tracks = with_runtime(|rt| {
+        rt.repeat_mode = snap.repeat_mode;
+        rt.shuffle = snap.shuffle;
+        rt.set_ordered_queue(
             snap.ordered_tracks.clone(),
             snap.cursor,
             snap.queue_context.clone(),
         );
+        rt.build_engine_queue_tracks()
     });
-    if !snap.ordered_tracks.is_empty() && (snap.status_flags & 1) != 0 {
-        let _ = c_audio_play_current(snap.elapsed_ms);
-        if (snap.status_flags & 2) != 0 {
-            c_audio_pause();
+    eng.set_queue(q_tracks, snap.shuffle, snap.repeat_mode);
+    if !snap.ordered_tracks.is_empty() && snap.status != PlaybackStatus::Stopped {
+        let clamped_idx = snap.cursor.min(snap.ordered_tracks.len() - 1);
+        eng.play_index(clamped_idx, snap.elapsed_ms);
+        if snap.status == PlaybackStatus::Paused {
+            eng.pause();
         }
     }
     let saved = crate::storage::SavedResumeQueue {
@@ -313,12 +325,22 @@ impl Drop for FrozenQueueScopeGuard<'_> {
     }
 }
 
-/// Runs a callback inside a frozen pre-plugin `PlaybackQueue` snapshot session, exposing the
-/// live `UIPodPluginApi` v12 table and automatically restoring the user's queue upon return.
 pub fn with_frozen_plugin_queue_session<R>(
     host: &SdlNativeHost,
     f: impl FnOnce(&UIPodPluginApi) -> R,
 ) -> R {
+    with_frozen_plugin_queue_session_for_plugin(host, None, f)
+}
+
+pub fn with_frozen_plugin_queue_session_for_plugin<R>(
+    host: &SdlNativeHost,
+    plugin_id: Option<&str>,
+    f: impl FnOnce(&UIPodPluginApi) -> R,
+) -> R {
+    let _ = sync_audible_track_for_plugin();
+    if let Some(pid) = plugin_id {
+        ensure_intel_for_plugin(pid);
+    }
     let _q_guard = FrozenQueueScopeGuard::enter(host);
     let api = build_plugin_api_table();
     f(&api)
@@ -351,11 +373,11 @@ pub fn run_native_plugin_modal(
 
     let menu_driven = is_plugin_menu_driven(plugin_id, open_path.map(std::path::Path::new));
 
-    // Pre-warm track analysis for audio-reactive / rhythm / DJ plugins
+    let _ = sync_audible_track_for_plugin();
     if let Some(pid) = plugin_id {
-        c_intel_ensure_for_plugin(pid);
+        ensure_intel_for_plugin(pid);
     }
-    c_hw_cpu_hold_dynamic(true);
+    hw_cpu_hold_dynamic(true);
     sdl.drain_and_suppress_held_inputs(sdl_ticks_ms(), 50);
 
     let mut ctx = ActivePluginCtx {
@@ -399,7 +421,6 @@ pub fn run_native_plugin_modal(
         }
     };
 
-    // Drain & suppress held inputs for 150 ms so exit button releases never leak into `UIPodApp`
     sdl.drain_and_suppress_held_inputs(sdl_ticks_ms(), 150);
 
     rc?;
@@ -471,10 +492,6 @@ pub fn build_plugin_api_table() -> UIPodPluginApi {
     }
 }
 
-// ============================================================================
-// Button Mapping & Header Helper
-// ============================================================================
-
 #[inline]
 fn core_mask_to_sdk(mask: u32) -> u32 {
     if (mask & core_btn::MENU) != 0 {
@@ -485,13 +502,10 @@ fn core_mask_to_sdk(mask: u32) -> u32 {
 }
 
 fn current_play_mode() -> PlayMode {
-    let st = c_audio_status();
-    if (st & 1) != 0 && (st & 2) == 0 {
-        PlayMode::Play
-    } else if (st & 1) != 0 {
-        PlayMode::Pause
-    } else {
-        PlayMode::Stop
+    match active_engine().map(|e| e.audible_state().status) {
+        Some(PlaybackStatus::Playing) => PlayMode::Play,
+        Some(PlaybackStatus::Paused) => PlayMode::Pause,
+        _ => PlayMode::Stop,
     }
 }
 
@@ -540,7 +554,7 @@ unsafe fn apply_volume_or_brightness_in_plugin(ctx: &mut ActivePluginCtx, delta:
 }
 
 // ============================================================================
-// 52 `extern "C"` Implementations
+// 54 `extern "C"` Implementations (`ABI v12`)
 // ============================================================================
 
 extern "C" fn api_get_ticks_ms() -> u64 {
@@ -548,22 +562,18 @@ extern "C" fn api_get_ticks_ms() -> u64 {
 }
 
 extern "C" fn api_sleep_ms(ms: u32) {
-    c_audio_pump(2_000);
-    c_intel_tick_live();
+    tick_live_intel(sdl_ticks_ms());
     let mut rem = ms;
     while rem > 0 {
         let step = rem.min(4);
         sdl_sleep_ms(step);
         rem -= step;
-        c_audio_pump(1_500);
-        c_intel_tick_live();
+        tick_live_intel(sdl_ticks_ms());
     }
 }
 
 extern "C" fn api_get_language() -> u32 {
-    unsafe {
-        with_active_ctx(|ctx| u32::from(ctx.lang_uk)).unwrap_or(0)
-    }
+    unsafe { with_active_ctx(|ctx| u32::from(ctx.lang_uk)).unwrap_or(0) }
 }
 
 unsafe extern "C" fn api_get_data_dir(out: *mut c_char, cap: usize) -> usize {
@@ -824,7 +834,7 @@ extern "C" fn api_canvas_present() {
         with_active_ctx(|ctx| {
             let sdl = &mut *ctx.sdl;
             let (win_w, win_h) = (sdl.drawable_w, sdl.drawable_h);
-            let skip_screen = sdl.app_in_background || c_hw_is_panel_dark();
+            let skip_screen = sdl.app_in_background || hw_is_panel_dark();
             if let Some(ref mut ui) = sdl.ui {
                 ui.hud_set_clock(now_ms);
                 if skip_screen {
@@ -838,8 +848,7 @@ extern "C" fn api_canvas_present() {
             }
         });
     }
-    c_audio_pump(2_000);
-    c_intel_tick_live();
+    tick_live_intel(now_ms);
 }
 
 extern "C" fn api_fb_ptr() -> *mut u8 {
@@ -859,7 +868,7 @@ extern "C" fn api_fb_present() {
     unsafe {
         with_active_ctx(|ctx| {
             let sdl = &mut *ctx.sdl;
-            if !sdl.app_in_background && !c_hw_is_panel_dark() && ctx.raw_bgr_fb.len() >= RAW_FB_BYTES
+            if !sdl.app_in_background && !hw_is_panel_dark() && ctx.raw_bgr_fb.len() >= RAW_FB_BYTES
             {
                 sdl.present_raw_bgr(&ctx.raw_bgr_fb);
                 let (win_w, win_h) = (sdl.drawable_w, sdl.drawable_h);
@@ -871,17 +880,15 @@ extern "C" fn api_fb_present() {
             }
         });
     }
-    c_audio_pump(2_000);
-    c_intel_tick_live();
+    tick_live_intel(now_ms);
 }
 
 extern "C" fn api_poll_input(timeout_ms: u32) -> PluginInput {
     let start_ms = sdl_ticks_ms();
     loop {
-        c_audio_pump(1_800);
-        c_intel_tick_live();
-
         let now_ms = sdl_ticks_ms();
+        tick_live_intel(now_ms);
+
         let out = unsafe {
             with_active_ctx(|ctx| {
                 let sdl = &mut *ctx.sdl;
@@ -897,16 +904,18 @@ extern "C" fn api_poll_input(timeout_ms: u32) -> PluginInput {
                     ctx.force_exit = true;
                 }
                 if batch.jack_unplugged_pause {
-                    c_audio_pause();
+                    if let Some(eng) = active_engine() {
+                        eng.pause();
+                    }
                 }
                 if batch.remote_play_pause {
                     api_audio_toggle_play_pause();
                 }
                 if batch.remote_next {
-                    c_audio_next(false);
+                    api_audio_next();
                 }
                 if batch.remote_prev {
-                    c_audio_prev();
+                    api_audio_prev();
                 }
 
                 let mut pressed_core = 0u32;
@@ -921,7 +930,6 @@ extern "C" fn api_poll_input(timeout_ms: u32) -> PluginInput {
                     ctx.held_core = (ctx.held_core | batch.pressed_mask) & !batch.released_mask;
                     pressed_core = batch.pressed_mask;
 
-                    // D-pad / shoulder auto-repeat for utility/viewer plugins
                     let rep_mask = core_btn::UP
                         | core_btn::DOWN
                         | core_btn::LEFT
@@ -940,8 +948,6 @@ extern "C" fn api_poll_input(timeout_ms: u32) -> PluginInput {
                         }
                     }
 
-                    // 650ms Hold-B -> `should_exit` in Utility/Viewer/Demo plugins;
-                    // short release (< 650ms) emits `pressed |= B` (matching pre-PR-1.4 `uipod_plugins.c`).
                     if !ctx.is_menu_driven {
                         if (pressed_core & core_btn::B) != 0 {
                             pressed_core &= !core_btn::B;
@@ -964,10 +970,8 @@ extern "C" fn api_poll_input(timeout_ms: u32) -> PluginInput {
                 let pressed_sdk = core_mask_to_sdk(pressed_core);
                 let held_sdk = core_mask_to_sdk(ctx.held_core);
                 let menu_req = if ctx.is_menu_driven {
-                    let menu_or_start_released =
-                        (batch.released_mask & (core_btn::MENU | core_btn::START)) != 0
-                            && (ctx.held_core & (core_btn::MENU | core_btn::START)) == 0;
-                    menu_or_start_released
+                    (batch.released_mask & (core_btn::MENU | core_btn::START)) != 0
+                        && (ctx.held_core & (core_btn::MENU | core_btn::START)) == 0
                 } else {
                     (batch.released_mask & core_btn::MENU) != 0
                         && (ctx.held_core & core_btn::START) == 0
@@ -1025,10 +1029,17 @@ unsafe extern "C" fn api_show_menu(
     let mut rep_dir: i32 = 0;
     let mut rep_next_ms: u64 = 0;
 
+    let trigger_click_if = |on: bool| {
+        if on {
+            if let Some(eng) = active_engine() {
+                eng.trigger_menu_click();
+            }
+        }
+    };
+
     loop {
-        c_audio_pump(2_000);
-        c_intel_tick_live();
         let now_ms = sdl_ticks_ms();
+        tick_live_intel(now_ms);
 
         let step_res = unsafe {
             with_active_ctx(|ctx| -> Option<i32> {
@@ -1068,33 +1079,27 @@ unsafe extern "C" fn api_show_menu(
 
                     if (nav & core_btn::UP) != 0 {
                         sel = (sel + count - 1) % count;
-                        if ctx.menu_click {
-                            c_audio_trigger_click();
-                        }
+                        trigger_click_if(ctx.menu_click);
                     } else if (nav & core_btn::DOWN) != 0 {
                         sel = (sel + 1) % count;
-                        if ctx.menu_click {
-                            c_audio_trigger_click();
-                        }
+                        trigger_click_if(ctx.menu_click);
                     } else if (nav & core_btn::L1) != 0 {
                         sel = sel.saturating_sub(LIST_VISIBLE_ROWS);
-                        if ctx.menu_click {
-                            c_audio_trigger_click();
-                        }
+                        trigger_click_if(ctx.menu_click);
                     } else if (nav & core_btn::R1) != 0 {
                         sel = (sel + LIST_VISIBLE_ROWS).min(count - 1);
-                        if ctx.menu_click {
-                            c_audio_trigger_click();
-                        }
+                        trigger_click_if(ctx.menu_click);
                     } else if (nav & core_btn::A) != 0 {
-                        if ctx.menu_click {
-                            c_audio_trigger_click();
-                        }
+                        trigger_click_if(ctx.menu_click);
                         return Some(sel as i32);
-                    } else if (nav & core_btn::MENU) != 0 {
-                        if ctx.menu_click {
-                            c_audio_trigger_click();
-                        }
+                    } else if (nav & core_btn::RIGHT) != 0 && rows_owned[sel].1.is_some() {
+                        trigger_click_if(ctx.menu_click);
+                        return Some(1000 + (sel as i32));
+                    } else if (nav & core_btn::LEFT) != 0 && rows_owned[sel].1.is_some() {
+                        trigger_click_if(ctx.menu_click);
+                        return Some(-1000 - (sel as i32));
+                    } else if (nav & (core_btn::MENU | core_btn::START)) != 0 {
+                        trigger_click_if(ctx.menu_click);
                         return Some(-1);
                     }
 
@@ -1108,15 +1113,12 @@ unsafe extern "C" fn api_show_menu(
                         }
                         if (batch.released_mask & core_btn::B) != 0 {
                             b_down_ms = None;
-                            if ctx.menu_click {
-                                c_audio_trigger_click();
-                            }
+                            trigger_click_if(ctx.menu_click);
                             return Some(-1);
                         }
                     }
                 }
 
-                // Render native 4-shade `ListScreenState`
                 let vis = LIST_VISIBLE_ROWS;
                 let start = if count <= vis {
                     0
@@ -1209,9 +1211,8 @@ unsafe extern "C" fn api_keyboard_input(
     ];
 
     loop {
-        c_audio_pump(2_000);
-        c_intel_tick_live();
         let now_ms = sdl_ticks_ms();
+        tick_live_intel(now_ms);
 
         let grid = if uk_mode && allow_symbols {
             &UK_ROWS
@@ -1302,7 +1303,6 @@ unsafe extern "C" fn api_keyboard_input(
                     }
                 }
 
-                // Render crisp 4-shade GPU Virtual Keyboard
                 let (win_w, win_h) = (sdl.drawable_w, sdl.drawable_h);
                 if let Some(ref mut ui) = sdl.ui {
                     let theme = ctx.theme;
@@ -1393,37 +1393,74 @@ unsafe extern "C" fn api_show_splash(message: *const c_char, duration_ms: u32) {
 // ---- Audio & Library C Callbacks ----
 
 extern "C" fn api_audio_status() -> u32 {
-    let raw = c_audio_status();
-    if (raw & 1) != 0 && (raw & 2) == 0 {
-        1
-    } else if (raw & 1) != 0 {
-        2
-    } else {
-        0
+    match active_engine().map(|e| e.audible_state().status) {
+        Some(PlaybackStatus::Playing) => 1,
+        Some(PlaybackStatus::Paused) => 2,
+        _ => 0,
     }
 }
 
 extern "C" fn api_audio_toggle_play_pause() {
-    let raw = c_audio_status();
-    if (raw & 1) != 0 && (raw & 2) == 0 {
-        c_audio_pause();
-    } else if (raw & 1) != 0 {
-        c_audio_resume();
-    } else {
-        let _ = c_audio_play_current(0);
+    let Some(eng) = active_engine() else { return };
+    match eng.audible_state().status {
+        PlaybackStatus::Playing => eng.pause(),
+        PlaybackStatus::Paused => eng.resume(),
+        PlaybackStatus::Stopped => {
+            let (q_tracks, shuf, rep, cur_ord) = with_runtime(|rt| {
+                let ord = if rt.order.is_empty() {
+                    None
+                } else {
+                    Some(rt.cursor.min(rt.order.len() - 1))
+                };
+                (rt.build_engine_queue_tracks(), rt.shuffle, rt.repeat_mode, ord)
+            });
+            if let Some(ord) = cur_ord {
+                eng.set_queue(q_tracks, shuf, rep);
+                eng.play_index(ord, 0);
+            }
+        }
     }
 }
 
 extern "C" fn api_audio_next() {
-    c_audio_next(false);
+    let Some(eng) = active_engine() else { return };
+    let _ = sync_audible_track_for_plugin();
+    let next_ord = with_runtime(|rt| {
+        let ord = rt.resolve_steps(1, true)?;
+        rt.cursor = ord;
+        Some(ord)
+    });
+    if let Some(ord) = next_ord {
+        eng.play_index(ord, 0);
+        let _ = sync_audible_track_for_plugin();
+    } else {
+        eng.stop();
+        let _ = sync_audible_track_for_plugin();
+    }
 }
 
 extern "C" fn api_audio_prev() {
-    c_audio_prev();
+    let Some(eng) = active_engine() else { return };
+    let _ = sync_audible_track_for_plugin();
+    let prev_ord = with_runtime(|rt| {
+        if rt.order.is_empty() {
+            None
+        } else {
+            let ord = rt.resolve_steps(-1, true).unwrap_or(0).min(rt.order.len() - 1);
+            rt.cursor = ord;
+            Some(ord)
+        }
+    });
+    if let Some(ord) = prev_ord {
+        eng.play_index(ord, 0);
+        let _ = sync_audible_track_for_plugin();
+    }
 }
 
 extern "C" fn api_audio_seek_ms(pos_ms: u32) {
-    c_audio_seek_ms(pos_ms);
+    if let Some(eng) = active_engine() {
+        eng.seek_ms(pos_ms);
+    }
 }
 
 unsafe extern "C" fn api_audio_current_track(
@@ -1436,68 +1473,37 @@ unsafe extern "C" fn api_audio_current_track(
     pos_ms_out: *mut u32,
     len_ms_out: *mut u32,
 ) -> bool {
-    if let Some(st) = c_audio_get_track_status() {
-        let p = c_arr_to_string(&st.path);
-        let mut tit = c_arr_to_string(&st.title);
-        let mut art = c_arr_to_string(&st.artist);
-        let mut len_ms = st.length_ms;
-        if tit.is_empty() || len_ms == 0 {
-            with_bridge(|b| {
-                if let Some(cur) = b.current_track() {
-                    if tit.is_empty() {
-                        tit = cur.title.clone();
-                    }
-                    if art.is_empty() {
-                        art = cur.artist.clone();
-                    }
-                    if len_ms == 0 {
-                        len_ms = cur.duration_ms;
-                    }
-                }
-            });
+    let Some((trk, pos_ms, len_ms)) = sync_audible_track_for_plugin() else {
+        return false;
+    };
+    unsafe {
+        let _ = write_c_buf(path_out, path_cap, &trk.uri);
+        let _ = write_c_buf(title_out, title_cap, &trk.title);
+        let _ = write_c_buf(artist_out, artist_cap, &trk.artist);
+        if !pos_ms_out.is_null() {
+            *pos_ms_out = pos_ms;
         }
-        unsafe {
-            let _ = write_c_buf(path_out, path_cap, &p);
-            let _ = write_c_buf(title_out, title_cap, &tit);
-            let _ = write_c_buf(artist_out, artist_cap, &art);
-            if !pos_ms_out.is_null() {
-                *pos_ms_out = st.elapsed_ms;
-            }
-            if !len_ms_out.is_null() {
-                *len_ms_out = len_ms;
-            }
+        if !len_ms_out.is_null() {
+            *len_ms_out = len_ms;
         }
-        return true;
     }
-
-    with_bridge(|b| {
-        let cur = b.current_track()?;
-        unsafe {
-            let _ = write_c_buf(path_out, path_cap, &cur.uri);
-            let _ = write_c_buf(title_out, title_cap, &cur.title);
-            let _ = write_c_buf(artist_out, artist_cap, &cur.artist);
-            if !pos_ms_out.is_null() {
-                *pos_ms_out = 0;
-            }
-            if !len_ms_out.is_null() {
-                *len_ms_out = cur.duration_ms;
-            }
-        }
-        Some(true)
-    })
-    .unwrap_or(false)
+    true
 }
 
 unsafe extern "C" fn api_audio_read_pcm(
-    ahead_ms: u32,
+    _ahead_ms: u32,
     out_stereo: *mut i16,
     max_frames: usize,
 ) -> usize {
     if out_stereo.is_null() || max_frames == 0 {
         return 0;
     }
+    let Some(eng) = active_engine() else {
+        return 0;
+    };
     let slice = unsafe { std::slice::from_raw_parts_mut(out_stereo, max_frames * 2) };
-    c_audio_read_viz_pcm(ahead_ms, slice)
+    let (got, _) = eng.visualizer_tap().read_synced(slice, sdl_ticks_ms());
+    got
 }
 
 unsafe extern "C" fn api_audio_play_track(path: *const c_char, start_ms: u32) -> bool {
@@ -1505,25 +1511,36 @@ unsafe extern "C" fn api_audio_play_track(path: *const c_char, start_ms: u32) ->
     if uri.is_empty() {
         return false;
     }
+    let Some(eng) = active_engine() else {
+        return false;
+    };
     if let Ok(mut slot) = frozen_queue_slot().lock() {
         if let Some(ref mut snap) = *slot {
             snap.mutated_by_preview = true;
         }
     }
     let item = build_minimal_track_item(&uri);
-    with_bridge(|b| {
-        if let Some(pos) = b.order.iter().position(|&phys| {
-            b.tracks
+    let (q_tracks, shuf, rep, cur_ord) = with_runtime(|rt| {
+        if let Some(pos) = rt.order.iter().position(|&phys| {
+            rt.tracks
                 .get(phys)
                 .map(|t| t.uri == uri)
                 .unwrap_or(false)
         }) {
-            b.cursor = pos;
+            rt.cursor = pos;
         } else {
-            b.set_queue(vec![item], 0, 1);
+            rt.set_queue(vec![item], 0, 1);
         }
+        (
+            rt.build_engine_queue_tracks(),
+            rt.shuffle,
+            rt.repeat_mode,
+            rt.cursor,
+        )
     });
-    c_audio_play_current(start_ms)
+    eng.set_queue(q_tracks, shuf, rep);
+    eng.play_index(cur_ord, start_ms);
+    true
 }
 
 extern "C" fn api_audio_stop() {
@@ -1532,11 +1549,13 @@ extern "C" fn api_audio_stop() {
             snap.mutated_by_preview = true;
         }
     }
-    c_audio_stop();
+    if let Some(eng) = active_engine() {
+        eng.stop();
+    }
 }
 
 extern "C" fn api_library_track_count() -> usize {
-    uipod_rs_host_library_music_count().max(0) as usize
+    library_music_count()
 }
 
 unsafe extern "C" fn api_library_track_at(
@@ -1550,8 +1569,8 @@ unsafe extern "C" fn api_library_track_at(
     duration_ms_out: *mut u32,
 ) -> bool {
     unsafe {
-        uipod_rs_host_library_music_at(
-            index as std::ffi::c_int,
+        library_music_at(
+            index,
             path_out,
             path_cap,
             artist_out,
@@ -1564,10 +1583,7 @@ unsafe extern "C" fn api_library_track_at(
 }
 
 unsafe extern "C" fn api_audio_get_apu_telemetry(out: *mut PluginApuTelemetry) -> bool {
-    if out.is_null() {
-        return false;
-    }
-    if get_nsf_active_chip_flags().is_none() {
+    if out.is_null() || get_nsf_active_chip_flags().is_none() {
         return false;
     }
     let src = get_nsf_apu_telemetry();
@@ -1597,46 +1613,46 @@ unsafe extern "C" fn api_audio_get_apu_telemetry(out: *mut PluginApuTelemetry) -
 }
 
 unsafe extern "C" fn api_audio_get_track_analysis(out: *mut PluginTrackAnalysis) -> bool {
-    unsafe { c_intel_get_analysis(out) }
+    unsafe { get_active_intel_analysis(out) }
 }
 
 unsafe extern "C" fn api_audio_get_live_telemetry(out: *mut PluginLiveTelemetry) -> bool {
-    unsafe { c_intel_get_live(out) }
+    unsafe { get_live_intel_telemetry(out) }
 }
 
-// ---- Manual Dual-Deck DJ (`ABI v11`) ----
+// ---- Manual Dual-Deck DJ (`ABI v11+`) ----
 
 extern "C" fn api_dj_session_acquire() -> bool {
-    let ok = c_dj_session_acquire();
+    let ok = dj_session_acquire();
     if ok {
-        uipod_rs_host_set_analog_dpad_suppressed(true);
+        set_analog_dpad_suppressed(true);
     }
     ok
 }
 
 extern "C" fn api_dj_session_release() {
-    c_dj_session_release();
-    uipod_rs_host_set_analog_dpad_suppressed(false);
+    dj_session_release();
+    set_analog_dpad_suppressed(false);
 }
 
 unsafe extern "C" fn api_dj_deck_load(deck: u8, path: *const c_char, start_paused: bool) -> bool {
-    unsafe { c_dj_deck_load(deck, path, start_paused) }
+    unsafe { dj_deck_load(deck, path, start_paused) }
 }
 
 extern "C" fn api_dj_deck_set_playing(deck: u8, playing: bool, quantize: bool) {
-    c_dj_deck_set_playing(deck, playing, quantize);
+    dj_deck_set_playing(deck, playing, quantize);
 }
 
 extern "C" fn api_dj_deck_cue(deck: u8, cue_action: u8) {
-    c_dj_deck_cue(deck, cue_action);
+    dj_deck_cue(deck, cue_action);
 }
 
 extern "C" fn api_dj_deck_seek_beats(deck: u8, delta_beats: i32) {
-    c_dj_deck_seek_beats(deck, delta_beats);
+    dj_deck_seek_beats(deck, delta_beats);
 }
 
 extern "C" fn api_dj_set_crossfader(position: f32, bass_swap_enabled: bool) {
-    c_dj_set_crossfader(position, bass_swap_enabled);
+    dj_set_crossfader(position, bass_swap_enabled);
 }
 
 extern "C" fn api_dj_deck_set_tempo(
@@ -1645,27 +1661,27 @@ extern "C" fn api_dj_deck_set_tempo(
     tempo_mode: u8,
     momentary_bend: f32,
 ) {
-    c_dj_deck_set_tempo(deck, target_bpm_ratio, tempo_mode, momentary_bend);
+    dj_deck_set_tempo(deck, target_bpm_ratio, tempo_mode, momentary_bend);
 }
 
 extern "C" fn api_dj_deck_set_sync(deck: u8, enabled: bool) {
-    c_dj_deck_set_sync(deck, enabled);
+    dj_deck_set_sync(deck, enabled);
 }
 
 extern "C" fn api_dj_deck_set_loop(deck: u8, loop_beats: u8) {
-    c_dj_deck_set_loop(deck, loop_beats);
+    dj_deck_set_loop(deck, loop_beats);
 }
 
 extern "C" fn api_dj_deck_set_filter(deck: u8, filter_value: f32) {
-    c_dj_deck_set_filter(deck, filter_value);
+    dj_deck_set_filter(deck, filter_value);
 }
 
 unsafe extern "C" fn api_dj_get_telemetry(out: *mut PluginDjTelemetry) -> bool {
-    unsafe { c_dj_get_telemetry(out) }
+    unsafe { dj_get_telemetry(out) }
 }
 
 extern "C" fn api_dj_source_track_count(source_kind: u8) -> usize {
-    c_dj_source_track_count(source_kind)
+    dj_source_track_count(source_kind)
 }
 
 unsafe extern "C" fn api_dj_source_track_at(
@@ -1680,7 +1696,7 @@ unsafe extern "C" fn api_dj_source_track_at(
     duration_ms_out: *mut u32,
 ) -> bool {
     unsafe {
-        c_dj_source_track_at(
+        dj_source_track_at(
             source_kind,
             index,
             path_out,
@@ -1697,12 +1713,12 @@ unsafe extern "C" fn api_dj_source_track_at(
 // ---- Frozen Pre-Plugin Playback Queue (`ABI v12`, `Music Quiz` Queue Mode) ----
 
 extern "C" fn api_queue_music_count() -> usize {
-    if let Ok(slot) = frozen_queue_slot().lock() {
-        if let Some(ref snap) = *slot {
-            return snap.quiz_tracks.len();
+    if let Ok(mut slot) = frozen_queue_slot().lock() {
+        if let Some(ref mut snap) = *slot {
+            return snap.ensure_quiz_tracks().len();
         }
     }
-    with_bridge(|b| b.order.len())
+    with_runtime(|rt| rt.order.len())
 }
 
 unsafe extern "C" fn api_queue_music_at(
@@ -1715,9 +1731,9 @@ unsafe extern "C" fn api_queue_music_at(
     title_cap: usize,
     out_duration_ms: *mut u32,
 ) -> bool {
-    let found = if let Ok(slot) = frozen_queue_slot().lock() {
-        if let Some(ref snap) = *slot {
-            snap.quiz_tracks.get(index).cloned()
+    let found = if let Ok(mut slot) = frozen_queue_slot().lock() {
+        if let Some(ref mut snap) = *slot {
+            snap.ensure_quiz_tracks().get(index).cloned()
         } else {
             None
         }
@@ -1725,10 +1741,10 @@ unsafe extern "C" fn api_queue_music_at(
         None
     }
     .or_else(|| {
-        with_bridge(|b| {
-            b.order
+        with_runtime(|rt| {
+            rt.order
                 .get(index)
-                .and_then(|&phys| b.tracks.get(phys))
+                .and_then(|&phys| rt.tracks.get(phys))
                 .cloned()
         })
     });
@@ -1757,7 +1773,6 @@ mod tests {
         assert_eq!(api.api_version, UIPOD_PLUGIN_API_VERSION);
         assert_eq!(api.api_version, 12);
         assert_eq!((api.get_language)(), 0);
-        // Verify ABI v12 struct holds exactly 55 pointer-sized slots (1 `u32` + pad + 54 fn ptrs = 55 * 8 on 64-bit)
         assert_eq!(
             core::mem::size_of::<UIPodPluginApi>(),
             55 * core::mem::size_of::<usize>()
@@ -1766,6 +1781,9 @@ mod tests {
 
     #[test]
     fn plugin_input_drains_preheld_buttons_suppresses_exit_150ms_and_ignores_usb() {
+        let _guard = crate::runtime_state::TEST_HOST_SERIAL
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let tmp = std::env::temp_dir().join(format!(
             "uipod_plugin_input_test_{}",
             std::process::id()
@@ -1775,7 +1793,6 @@ mod tests {
         let mut host = SdlNativeHost::new(paths);
         let mut sdl = SdlDisplayContext::new_uninitialized(PathBuf::new());
 
-        // Simulate user still holding `A | START` at `t = 1000ms` when launching a plugin!
         sdl.set_test_joy_mask(core_btn::A | core_btn::START);
         sdl.drain_and_suppress_held_inputs(1_000, 50);
 
@@ -1806,34 +1823,26 @@ mod tests {
         });
         let _guard = ActivePluginScopeGuard { prev };
 
-        // Frame 0 inside plugin while `A | START` is still physically held:
-        // `should_exit` MUST be false (never killed by USB cable!) and `pressed` MUST be 0!
         let inp0 = api_poll_input(0);
         assert!(!inp0.should_exit, "plugin must not exit immediately on frame 0");
         assert!(!inp0.menu_requested, "pre-held START must not trigger menu_requested");
         assert_eq!(inp0.pressed, 0, "pre-held A|START must be suppressed on entry");
 
-        // User releases `A | START` and taps `B` briefly (< 650 ms) in a Utility plugin:
-        // button-down does NOT emit `B`; short release DOES emit `pressed == sdk_btn::B` without `should_exit`!
         unsafe { (*ctx.sdl).set_test_joy_mask(0) };
         let _ = unsafe { (*ctx.sdl).poll_input(1_100, false) };
         unsafe { (*ctx.sdl).set_test_joy_mask(core_btn::B) };
         let b_down = unsafe { (*ctx.sdl).poll_input(1_120, false) };
         assert_eq!(b_down.pressed_mask, core_btn::B);
 
-        // Now test 150 ms exit guard: user exits while holding `B` at `t = 2000ms`
         unsafe {
             let s = &mut *ctx.sdl;
             s.set_test_joy_mask(core_btn::B);
             s.drain_and_suppress_held_inputs(2_000, 150);
-            // Within 150 ms guard window (`t = 2080ms`), even new presses are suppressed
             s.set_test_joy_mask(core_btn::A);
             let during_guard = s.poll_input(2_080, false);
             assert_eq!(during_guard.pressed_mask, 0);
-            // After 150 ms (`t = 2200ms`), still-held `A` remains suppressed until released!
             let still_held = s.poll_input(2_200, false);
             assert_eq!(still_held.pressed_mask, 0);
-            // Once released and pressed fresh, `A` registers normally
             s.set_test_joy_mask(0);
             let _ = s.poll_input(2_220, false);
             s.set_test_joy_mask(core_btn::A);

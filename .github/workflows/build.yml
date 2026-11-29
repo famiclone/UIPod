@@ -42,7 +42,7 @@ jobs:
             --user "$(id -u):$(id -g)" -e HOME=/tmp \
             -e CARGO_HOME=/build/build-uipod/.cargo-cache \
             -v "$PWD":/build -w /build uipod-toolchain:latest \
-            bash -lc "export PATH=/opt/cargo/bin:\$PATH; cargo test --locked --workspace --lib"
+            bash -lc "export PATH=/opt/cargo/bin:/usr/local/bin:/usr/bin:/bin:\$PATH; unset CC CXX AR LD AS NM RANLIB STRIP CFLAGS CXXFLAGS CPPFLAGS LDFLAGS PKG_CONFIG_PATH PKG_CONFIG_LIBDIR PKG_CONFIG_SYSROOT_DIR; export CC=/usr/bin/gcc AR=/usr/bin/ar; cargo test --locked --workspace --lib"
 
       - name: Cross-compile UIPod for TrimUI Brick (tg5040)
         run: |

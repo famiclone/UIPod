@@ -1,10 +1,10 @@
 # UIPod — User Manual & About
 
-Version: v0.12.0
+Version: v0.13.0
 Target: TrimUI Brick / Hammer (tg5040, NextUI) & Android Handhelds (arm64-v8a)
 Repository: github.com/famiclone/UIPod
 
-UIPod is an iPod Mini-inspired offline, Navidrome, and Jellyfin media player built on a customized Rockbox audio core with a pure-Rust OpenGL ES 3.0 GPU UI engine, dynamic native-HiDPI multi-screen layout (16:9, 16:10, 3:2, 4:3, 1:1, and portrait), 4-shade monochrome themes, AutoEQ headphone profiles, Bayer-dithered 4-shade GPU audio visualizers, and native Rust (.uipod) games & utilities.
+UIPod is an iPod Mini-inspired offline, Navidrome, and Jellyfin media player powered by a standalone preemptive pure-Rust audio, DJ, and OpenGL ES 3.0 GPU UI engine with dynamic native-HiDPI multi-screen layout (16:9, 16:10, 3:2, 4:3, 1:1, and portrait), 4-shade monochrome themes, AutoEQ headphone profiles, Bayer-dithered 4-shade GPU audio visualizers, and native Rust (.uipod) games & utilities.
 
 ## 1. Global Controls
 
@@ -36,7 +36,7 @@ UIPod merges local SD-card folders and your personal streaming servers into a si
 • Last.fm Scrobbling (Settings -> Accounts -> Last.fm) — Sign in quickly via on-screen QR Code (or username/password / custom API keys in lastfm.cfg). Supports real-time Now Playing status, local & streaming scrobbling, and a persistent offline scrobble cache that automatically syncs when back online.
 • ListenBrainz Scrobbling (Settings -> Accounts -> ListenBrainz) — Enter your ListenBrainz User Token in-app or via listenbrainz.cfg (and optionally a custom Server URL for self-hosted Maloja or Koito instances). Supports live Now Playing updates, local/chiptune/streaming scrobbling, and an independent persistent offline scrobble cache that syncs concurrently alongside Last.fm.
 • Offline Mode — Toggle Settings -> Offline Mode to browse and play strictly local and already-downloaded media without network requests.
-• Downloads Queue — Press Hold A / MENU -> Download on any remote track, album, or video to save it permanently to /mnt/SDCARD/Media/. Monitor or manage active transfers in Extras -> Downloads (live DONE/TOTAL progress also appears in the top bar).
+• Downloads Queue — Press Hold A / MENU -> Download on any remote track, album, or video to save it permanently to /mnt/SDCARD/Media/ (or Remove Offline Copy to free space). Monitor or manage active transfers in Extras -> Downloads (live DONE/TOTAL progress also appears in the top bar).
 
 ## 3. Appearance, Themes & Transitions
 
@@ -82,6 +82,11 @@ Open Extras -> Plugins to launch native 60 FPS GPU-accelerated Rust plugins:
   - Snake — Smooth arcade Snake with speed scaling and Classic / Wrap wall modes.
   - Brick Breaker — Arkanoid-style paddle & multi-brick arcade game.
   - 2048 — Sliding tile puzzle with automatic board state persistence.
+  - Solitaire — Klondike (Draw 1 & Draw 3) and arcade TriPeaks card suite with Undo, auto-foundation moves, and persistent auto-save.
+  - Chess — Full FIDE Chess with 4-level AI and 2-Player Pass & Play, SAN move history, captured pieces, multi-step Undo, and auto-save.
+  - Sudoku — Guaranteed-unique 9x9 generator (Easy, Medium, Hard, Expert) with L1/R1 brush, Hold A 3x3 Quick-Dial, X Pencil Marks, Y Undo, SELECT Smart Hint, and auto-save.
+  - Nonograms — 10x10, 15x15, and 20x20 Picross with 24 curated retro pixel-art puzzles + procedural line-solvable generator, Drag-Lock A/X painting, R1 tentative shade, SELECT Smart Hint, and auto-save.
+  - Mahjong — 144-tile solvable Shanghai Solitaire (Turtle, Fortress, Bridge, Pyramid) with smart free-tile D-Pad navigation, X Pair Hint, Y/L1 Undo, R1 Solvable Shuffle, and auto-save.
 • Apps & Demos:
   - DJ Mixer — Live Manual Dual-Deck DJ console (exit & options via START / MENU) supporting FLAC, MP3, Opus, Ogg Vorbis, WAV, AAC/M4A, .nsf/.nsfe, .gsf, and MIDI with side-by-side 4-beat discrete bar waveforms, zero-gap playlist handoff, equal-power crossfader + 180 Hz Bass Swap (Left/Right), resonant bipolar LPF/HPF filter with center 0 detent (Up/Down), quantized Play (A), instant RAM Cue / Stutter / Set Cue (B), gapless 4/2/1/0.5 Beat Loops (X), WSOLA Master Tempo & Vinyl Beat Sync (Y), ±4% phase nudge / ±4-beat paused cue scrub (L1/R1), and L2/R2 Quick Track Loader (Queue, Library, Playlists).
   - Stopwatch — Precision millisecond lap timer (exit with B).

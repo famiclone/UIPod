@@ -5,9 +5,9 @@ use uipod_ui::{PlayMode, UiEngine, VizEngine, VIZ_PRESETS};
 use super::keyboard::{kbd_key_label, kbd_remap_col, kbd_row_len, KbdLang, KbdTarget};
 use super::{
     derive_4shade_ui, parent_dir_of, skip_chapter_in_slice, BrowseCtxAction, MainRowAction,
-    NpCtxAction, PendingConfirm, PowerRowAction, QueueCtxAction, Screen, SoundRowAction,
-    TrackCtxAction, UIPodApp, CPU_FREQS, DISPLAY_OFF_TIMES, IDLE_OFF_TIMES, RG_TYPES,
-    SLEEP_TIMERS, VIZ_DELAYS, VIZ_TRANSITIONS,
+    NpCtxAction, PendingConfirm, PlaylistCtxAction, PlaylistTrackCtxAction, PowerRowAction,
+    QueueCtxAction, Screen, SoundRowAction, SourcesRowAction, TrackCtxAction, UIPodApp, CPU_FREQS,
+    DISPLAY_OFF_TIMES, IDLE_OFF_TIMES, RG_TYPES, SLEEP_TIMERS, VIZ_DELAYS, VIZ_TRANSITIONS,
 };
 use crate::config::step_fx_speed;
 use crate::host::{
@@ -88,6 +88,7 @@ impl UIPodApp {
                 | Screen::Browse { .. }
                 | Screen::FolderPicker { .. }
                 | Screen::Artists { .. }
+                | Screen::ArtistAlbums { .. }
                 | Screen::ArtistSongs { .. }
                 | Screen::Albums { .. }
                 | Screen::AlbumSongs { .. }
@@ -101,6 +102,10 @@ impl UIPodApp {
                 | Screen::PlaylistTracks { .. }
                 | Screen::Downloads { .. },
             ) => true,
+            Some(Screen::SourcesMenu { sel }) => matches!(
+                self.sources_menu_rows(host).get(*sel),
+                Some(SourcesRowAction::DownloadingProgress { .. })
+            ),
             _ => false,
         }
     }
@@ -809,6 +814,41 @@ impl UIPodApp {
                 }
                 Some((artist.clone(), songs, 0, true, Some(artist)))
             }
+            Screen::ArtistAlbums { artist, sel } => {
+                if *sel == 0 {
+                    let songs = host.library_songs(&LibrarySongFilter {
+                        artist: Some(artist.clone()),
+                        ..Default::default()
+                    });
+                    if songs.is_empty() {
+                        return None;
+                    }
+                    Some((
+                        self.ts(StrKey::AllSongs).to_string(),
+                        songs,
+                        0,
+                        true,
+                        Some(artist.clone()),
+                    ))
+                } else {
+                    let albums = host.library_artist_albums(artist);
+                    let alb = albums.get(sel - 1)?;
+                    let songs = host.library_songs(&LibrarySongFilter {
+                        artist: Some(artist.clone()),
+                        album: Some(alb.title.clone()),
+                        ..Default::default()
+                    });
+                    if songs.is_empty() {
+                        return None;
+                    }
+                    let disp = if alb.title.is_empty() {
+                        self.ts(StrKey::UnknownAlbum).to_string()
+                    } else {
+                        alb.title.clone()
+                    };
+                    Some((disp.clone(), songs, 0, true, Some(disp)))
+                }
+            }
             Screen::ArtistSongs { artist, sel } => {
                 let songs = host.library_songs(&LibrarySongFilter {
                     artist: Some(artist.clone()),
@@ -829,8 +869,13 @@ impl UIPodApp {
                 }
                 Some((album.clone(), songs, 0, true, Some(album)))
             }
-            Screen::AlbumSongs { album, sel } => {
+            Screen::AlbumSongs {
+                artist,
+                album,
+                sel,
+            } => {
                 let songs = host.library_songs(&LibrarySongFilter {
+                    artist: artist.clone(),
                     album: Some(album.clone()),
                     ..Default::default()
                 });
@@ -1137,7 +1182,25 @@ impl UIPodApp {
                     false
                 }
             }
+            Screen::SourcesMenu { sel } => {
+                if matches!(
+                    self.sources_menu_rows(host).get(sel),
+                    Some(SourcesRowAction::DownloadingProgress { .. })
+                ) {
+                    host.cancel_all_downloads();
+                    self.emit_click(host);
+                    let new_len = self.sources_menu_rows(host).len();
+                    self.set_top_sel(sel.min(new_len.saturating_sub(1)));
+                    let msg = self.ts(StrKey::DownloadsCancelled);
+                    self.hud_toast("dl_cancelled", msg, 1800, ui.as_deref_mut());
+                    self.state_dirty = true;
+                    true
+                } else {
+                    false
+                }
+            }
             Screen::Artists { .. }
+            | Screen::ArtistAlbums { .. }
             | Screen::ArtistSongs { .. }
             | Screen::Albums { .. }
             | Screen::AlbumSongs { .. }
@@ -2881,12 +2944,30 @@ impl UIPodApp {
                             }
                         }
                         TrackCtxAction::DownloadOffline => {
-                            if let Some(track) = tracks.get(start_idx) {
-                                let _ = host.download_item_for_offline(&track.id, &track.title);
-                                let msg = self.ts(StrKey::AddedToQueue);
-                                self.hud_toast("dl_queued", msg, 1800, ui.as_deref_mut());
-                            }
+                            let slice: Vec<TrackItem> = if is_container {
+                                tracks
+                            } else {
+                                tracks.get(start_idx).cloned().into_iter().collect()
+                            };
                             self.pop_screen(host, ui.as_deref_mut());
+                            self.enqueue_offline_batch_with_toast(
+                                &slice,
+                                host,
+                                ui.as_deref_mut(),
+                            );
+                        }
+                        TrackCtxAction::RemoveOfflineCopy => {
+                            let slice: Vec<TrackItem> = if is_container {
+                                tracks
+                            } else {
+                                tracks.get(start_idx).cloned().into_iter().collect()
+                            };
+                            self.pop_screen(host, ui.as_deref_mut());
+                            self.remove_offline_copies_with_toast(
+                                &slice,
+                                host,
+                                ui.as_deref_mut(),
+                            );
                         }
                         TrackCtxAction::NowPlaying => {
                             self.pop_screen(host, ui.as_deref_mut());
@@ -2919,7 +3000,36 @@ impl UIPodApp {
                     if let Some(artist) = artists.get(sel).cloned() {
                         self.emit_click(host);
                         self.push_screen(
+                            Screen::ArtistAlbums { artist, sel: 0 },
+                            host,
+                            ui.as_deref_mut(),
+                        );
+                    }
+                }
+            }
+
+            Screen::ArtistAlbums { artist, mut sel } => {
+                let albums = host.library_artist_albums(&artist);
+                let row_count = 1 + albums.len();
+                if self.nav_list(pressed, &mut sel, row_count, host, ui.as_deref_mut()) {
+                    self.set_top_sel(sel);
+                } else if (pressed & btn::MENU) != 0 {
+                    let _ = self.open_context_menu_for_top(host, ui.as_deref_mut());
+                } else if (pressed & btn::A) != 0 {
+                    self.emit_click(host);
+                    if sel == 0 {
+                        self.push_screen(
                             Screen::ArtistSongs { artist, sel: 0 },
+                            host,
+                            ui.as_deref_mut(),
+                        );
+                    } else if let Some(alb) = albums.get(sel - 1) {
+                        self.push_screen(
+                            Screen::AlbumSongs {
+                                artist: Some(artist),
+                                album: alb.title.clone(),
+                                sel: 0,
+                            },
                             host,
                             ui.as_deref_mut(),
                         );
@@ -2959,7 +3069,11 @@ impl UIPodApp {
                     if let Some(album) = albums.get(sel).cloned() {
                         self.emit_click(host);
                         self.push_screen(
-                            Screen::AlbumSongs { album, sel: 0 },
+                            Screen::AlbumSongs {
+                                artist: None,
+                                album,
+                                sel: 0,
+                            },
                             host,
                             ui.as_deref_mut(),
                         );
@@ -2967,8 +3081,13 @@ impl UIPodApp {
                 }
             }
 
-            Screen::AlbumSongs { album, mut sel } => {
+            Screen::AlbumSongs {
+                artist,
+                album,
+                mut sel,
+            } => {
                 let songs = host.library_songs(&LibrarySongFilter {
+                    artist,
                     album: Some(album.clone()),
                     ..Default::default()
                 });
@@ -2978,7 +3097,12 @@ impl UIPodApp {
                     let _ = self.open_context_menu_for_top(host, ui.as_deref_mut());
                 } else if (pressed & btn::A) != 0 && sel < songs.len() {
                     self.emit_click(host);
-                    self.start_playback_from_source(&songs, sel, 0, false, Some(album), host);
+                    let disp = if album.is_empty() {
+                        self.ts(StrKey::UnknownAlbum).to_string()
+                    } else {
+                        album
+                    };
+                    self.start_playback_from_source(&songs, sel, 0, false, Some(disp), host);
                     self.push_screen(Screen::NowPlaying, host, ui.as_deref_mut());
                 }
             }
@@ -3307,16 +3431,19 @@ impl UIPodApp {
                 is_remote,
                 mut sel,
             } => {
-                let editable = !is_remote;
-                let row_count = if editable { 6 } else { 4 };
+                let tracks = host.playlist_tracks(&playlist_id);
+                let actions = Self::playlist_context_actions(&tracks, is_remote);
+                let row_count = actions.len().max(1);
                 if self.nav_list(pressed, &mut sel, row_count, host, ui.as_deref_mut()) {
                     self.set_top_sel(sel);
                 } else if (pressed & btn::A) != 0 {
                     self.emit_click(host);
-                    let tracks = host.playlist_tracks(&playlist_id);
+                    let Some(&act) = actions.get(sel) else {
+                        return;
+                    };
                     let ctx_lbl = title.clone();
-                    match sel {
-                        0 => {
+                    match act {
+                        PlaylistCtxAction::Play => {
                             self.pop_screen(host, ui.as_deref_mut());
                             if !tracks.is_empty() {
                                 self.start_playback_from_source(
@@ -3330,7 +3457,7 @@ impl UIPodApp {
                                 self.push_screen(Screen::NowPlaying, host, ui.as_deref_mut());
                             }
                         }
-                        1 => {
+                        PlaylistCtxAction::Shuffle => {
                             self.pop_screen(host, ui.as_deref_mut());
                             if !tracks.is_empty() {
                                 self.start_playback_from_source(
@@ -3344,15 +3471,31 @@ impl UIPodApp {
                                 self.push_screen(Screen::NowPlaying, host, ui.as_deref_mut());
                             }
                         }
-                        2 => {
+                        PlaylistCtxAction::PlayNext => {
                             self.pop_screen(host, ui.as_deref_mut());
                             self.queue_play_next_slice(&tracks, host, ui.as_deref_mut());
                         }
-                        3 => {
+                        PlaylistCtxAction::AddToQueue => {
                             self.pop_screen(host, ui.as_deref_mut());
                             self.queue_add_slice(&tracks, host, ui.as_deref_mut());
                         }
-                        4 if editable => {
+                        PlaylistCtxAction::DownloadOffline => {
+                            self.pop_screen(host, ui.as_deref_mut());
+                            self.enqueue_offline_batch_with_toast(
+                                &tracks,
+                                host,
+                                ui.as_deref_mut(),
+                            );
+                        }
+                        PlaylistCtxAction::RemoveOfflineCopy => {
+                            self.pop_screen(host, ui.as_deref_mut());
+                            self.remove_offline_copies_with_toast(
+                                &tracks,
+                                host,
+                                ui.as_deref_mut(),
+                            );
+                        }
+                        PlaylistCtxAction::Rename => {
                             let init_lang = if self.is_uk() {
                                 KbdLang::Uk
                             } else {
@@ -3373,7 +3516,7 @@ impl UIPodApp {
                                 ui.as_deref_mut(),
                             );
                         }
-                        _ if editable => {
+                        PlaylistCtxAction::Delete => {
                             let q = self.ts(StrKey::DeletePlaylistConfirm);
                             self.spawn_confirm(
                                 q,
@@ -3382,7 +3525,6 @@ impl UIPodApp {
                                 ui.as_deref_mut(),
                             );
                         }
-                        _ => {}
                     }
                 }
             }
@@ -3395,14 +3537,17 @@ impl UIPodApp {
                 track,
                 mut sel,
             } => {
-                let can_remove = !is_remote;
-                let row_count = if can_remove { 5 } else { 4 };
+                let actions = Self::playlist_track_context_actions(&track, is_remote);
+                let row_count = actions.len().max(1);
                 if self.nav_list(pressed, &mut sel, row_count, host, ui.as_deref_mut()) {
                     self.set_top_sel(sel);
                 } else if (pressed & btn::A) != 0 {
                     self.emit_click(host);
-                    match sel {
-                        0 => {
+                    let Some(&act) = actions.get(sel) else {
+                        return;
+                    };
+                    match act {
+                        PlaylistTrackCtxAction::Play => {
                             self.pop_screen(host, ui.as_deref_mut());
                             let tracks = host.playlist_tracks(&playlist_id);
                             if !tracks.is_empty() {
@@ -3417,15 +3562,15 @@ impl UIPodApp {
                                 self.push_screen(Screen::NowPlaying, host, ui.as_deref_mut());
                             }
                         }
-                        1 => {
+                        PlaylistTrackCtxAction::PlayNext => {
                             self.pop_screen(host, ui.as_deref_mut());
                             self.queue_play_next_slice(&[track], host, ui.as_deref_mut());
                         }
-                        2 => {
+                        PlaylistTrackCtxAction::AddToQueue => {
                             self.pop_screen(host, ui.as_deref_mut());
                             self.queue_add_slice(&[track], host, ui.as_deref_mut());
                         }
-                        3 => {
+                        PlaylistTrackCtxAction::AddToPlaylist => {
                             self.pop_screen(host, ui.as_deref_mut());
                             self.push_screen(
                                 Screen::AddToPlaylistPicker {
@@ -3436,7 +3581,23 @@ impl UIPodApp {
                                 ui.as_deref_mut(),
                             );
                         }
-                        _ if can_remove => {
+                        PlaylistTrackCtxAction::DownloadOffline => {
+                            self.pop_screen(host, ui.as_deref_mut());
+                            self.enqueue_offline_batch_with_toast(
+                                &[track],
+                                host,
+                                ui.as_deref_mut(),
+                            );
+                        }
+                        PlaylistTrackCtxAction::RemoveOfflineCopy => {
+                            self.pop_screen(host, ui.as_deref_mut());
+                            self.remove_offline_copies_with_toast(
+                                &[track],
+                                host,
+                                ui.as_deref_mut(),
+                            );
+                        }
+                        PlaylistTrackCtxAction::RemoveFromPlaylist => {
                             let _ = host.remove_track_from_playlist(&playlist_id, track_idx);
                             self.pop_screen(host, ui.as_deref_mut());
                             if let Some(Screen::PlaylistTracks { sel: psel, .. }) =
@@ -3449,7 +3610,6 @@ impl UIPodApp {
                             }
                             self.state_dirty = true;
                         }
-                        _ => {}
                     }
                 }
             }
@@ -3750,7 +3910,7 @@ impl UIPodApp {
 
             Screen::SettingsMenu { mut sel } => {
                 let has_minimize = host.is_linux_brick();
-                let row_count = if has_minimize { 11 } else { 10 };
+                let row_count = if has_minimize { 10 } else { 9 };
                 if self.nav_list(pressed, &mut sel, row_count, host, ui.as_deref_mut()) {
                     self.set_top_sel(sel);
                 } else if (pressed & (btn::A | btn::LEFT | btn::RIGHT)) != 0 {
@@ -3763,31 +3923,26 @@ impl UIPodApp {
                         1 if !is_dir => {
                             self.push_screen(Screen::SoundMenu { sel: 0 }, host, ui.as_deref_mut())
                         }
-                        2 => {
-                            let next = !host.offline_mode();
-                            host.set_offline_mode(next);
-                            self.state_dirty = true;
-                        }
-                        3 if !is_dir => {
+                        2 if !is_dir => {
                             self.push_screen(Screen::SourcesMenu { sel: 0 }, host, ui.as_deref_mut())
                         }
-                        4 if !is_dir => self.push_screen(
+                        3 if !is_dir => self.push_screen(
                             Screen::AccountsMenu { sel: 0 },
                             host,
                             ui.as_deref_mut(),
                         ),
-                        5 if !is_dir => {
+                        4 if !is_dir => {
                             self.push_screen(Screen::LibraryMenu { sel: 0 }, host, ui.as_deref_mut())
                         }
-                        6 if !is_dir => self.push_screen(
+                        5 if !is_dir => self.push_screen(
                             Screen::VisualizersMenu { sel: 0 },
                             host,
                             ui.as_deref_mut(),
                         ),
-                        7 if !is_dir => {
+                        6 if !is_dir => {
                             self.push_screen(Screen::PowerMenu { sel: 0 }, host, ui.as_deref_mut())
                         }
-                        8 if !is_dir => {
+                        7 if !is_dir => {
                             if host.uses_in_process_plugins() {
                                 if host.wasm_plugin_launch_about(self.is_uk()) {
                                     self.push_screen(
@@ -3805,7 +3960,7 @@ impl UIPodApp {
                                 );
                             }
                         }
-                        9 if has_minimize && !is_dir => {
+                        8 if has_minimize && !is_dir => {
                             self.emit_modal(HostModalRequest::MinimizeToBackground, host);
                         }
                         _ if !is_dir => {
@@ -3824,7 +3979,7 @@ impl UIPodApp {
             }
 
             Screen::DisplayMenu { mut sel } => {
-                if self.nav_list(pressed, &mut sel, 7, host, ui.as_deref_mut()) {
+                if self.nav_list(pressed, &mut sel, 9, host, ui.as_deref_mut()) {
                     self.set_top_sel(sel);
                 } else if (pressed & (btn::A | btn::LEFT | btn::RIGHT)) != 0 {
                     let left = (pressed & btn::LEFT) != 0;
@@ -3856,6 +4011,25 @@ impl UIPodApp {
                             ui.as_deref_mut(),
                         ),
                         2 => {
+                            let d = if left { -10i32 } else { 10i32 };
+                            self.brightness_pct =
+                                (self.brightness_pct as i32 + d).clamp(10, 100) as u8;
+                            self.settings.brightness = self.brightness_pct;
+                            host.set_brightness_pct(self.brightness_pct);
+                            self.persist_settings(host);
+                        }
+                        3 => {
+                            let n = DISPLAY_OFF_TIMES.len();
+                            self.disp_off_idx = if left {
+                                (self.disp_off_idx + n - 1) % n
+                            } else {
+                                (self.disp_off_idx + 1) % n
+                            };
+                            self.settings.backlight_timeout_sec =
+                                DISPLAY_OFF_TIMES[self.disp_off_idx].1;
+                            self.persist_settings(host);
+                        }
+                        4 => {
                             let next = if left {
                                 (self.settings.transition_kind + 5) % 6
                             } else {
@@ -3863,19 +4037,19 @@ impl UIPodApp {
                             };
                             self.set_transition(next, host);
                         }
-                        3 => {
+                        5 => {
                             self.settings.lang = Lang::from_is_uk(!self.is_uk());
                             self.persist_settings(host);
                         }
-                        4 => {
+                        6 => {
                             self.settings.mono_album_art = !self.settings.mono_album_art;
                             self.persist_settings(host);
                         }
-                        5 => {
+                        7 => {
                             let inv = !self.settings.invert_visualizer;
                             self.set_viz_invert(inv, viz.as_deref_mut(), host);
                         }
-                        6 if !is_dir => self.push_screen(
+                        8 if !is_dir => self.push_screen(
                             Screen::MainMenuSettings { sel: 0 },
                             host,
                             ui.as_deref_mut(),
@@ -4582,32 +4756,32 @@ impl UIPodApp {
             }
 
             Screen::SourcesMenu { mut sel } => {
-                // 4 rows: Active Source, Offline Mode, Navidrome, Jellyfin
-                if self.nav_list(pressed, &mut sel, 4, host, ui.as_deref_mut()) {
+                let rows = self.sources_menu_rows(host);
+                sel = sel.min(rows.len().saturating_sub(1));
+                if self.nav_list(pressed, &mut sel, rows.len(), host, ui.as_deref_mut()) {
                     self.set_top_sel(sel);
                 } else if (pressed & (btn::A | btn::LEFT | btn::RIGHT)) != 0 {
-                    let left = (pressed & btn::LEFT) != 0;
                     let is_dir = (pressed & (btn::LEFT | btn::RIGHT)) != 0;
-                    self.emit_click(host);
-                    match sel {
-                        0 => {
-                            let cur = host.media_source();
-                            let next = match (cur, left) {
-                                (MediaSource::Local, false) => MediaSource::Navidrome,
-                                (MediaSource::Navidrome, false) => MediaSource::Jellyfin,
-                                (MediaSource::Jellyfin, false) => MediaSource::Local,
-                                (MediaSource::Local, true) => MediaSource::Jellyfin,
-                                (MediaSource::Navidrome, true) => MediaSource::Local,
-                                (MediaSource::Jellyfin, true) => MediaSource::Navidrome,
-                            };
-                            host.set_media_source(next);
-                            self.state_dirty = true;
-                        }
-                        1 => {
+                    let Some(&act) = rows.get(sel) else {
+                        return;
+                    };
+                    match act {
+                        SourcesRowAction::OfflineMode => {
+                            self.emit_click(host);
                             host.set_offline_mode(!host.offline_mode());
                             self.state_dirty = true;
                         }
-                        2 if !is_dir => {
+                        SourcesRowAction::DownloadingProgress { .. } if !is_dir => {
+                            host.cancel_all_downloads();
+                            self.emit_click(host);
+                            let new_len = self.sources_menu_rows(host).len();
+                            self.set_top_sel(sel.min(new_len.saturating_sub(1)));
+                            let msg = self.ts(StrKey::DownloadsCancelled);
+                            self.hud_toast("dl_cancelled", msg, 1800, ui.as_deref_mut());
+                            self.state_dirty = true;
+                        }
+                        SourcesRowAction::Navidrome if !is_dir => {
+                            self.emit_click(host);
                             host.set_media_source(MediaSource::Navidrome);
                             self.push_screen(
                                 Screen::SourceServerInfo {
@@ -4618,7 +4792,8 @@ impl UIPodApp {
                                 ui.as_deref_mut(),
                             );
                         }
-                        3 if !is_dir => {
+                        SourcesRowAction::Jellyfin if !is_dir => {
+                            self.emit_click(host);
                             host.set_media_source(MediaSource::Jellyfin);
                             self.push_screen(
                                 Screen::SourceServerInfo {
@@ -5209,25 +5384,6 @@ impl UIPodApp {
                         }
                         self.emit_click(host);
                         match act {
-                            PowerRowAction::Brightness => {
-                                let d = if left { -10i32 } else { 10i32 };
-                                self.brightness_pct =
-                                    (self.brightness_pct as i32 + d).clamp(10, 100) as u8;
-                                self.settings.brightness = self.brightness_pct;
-                                host.set_brightness_pct(self.brightness_pct);
-                                self.persist_settings(host);
-                            }
-                            PowerRowAction::DisplayPoweroff => {
-                                let n = DISPLAY_OFF_TIMES.len();
-                                self.disp_off_idx = if left {
-                                    (self.disp_off_idx + n - 1) % n
-                                } else {
-                                    (self.disp_off_idx + 1) % n
-                                };
-                                self.settings.backlight_timeout_sec =
-                                    DISPLAY_OFF_TIMES[self.disp_off_idx].1;
-                                self.persist_settings(host);
-                            }
                             PowerRowAction::IdlePoweroff => {
                                 let n = IDLE_OFF_TIMES.len();
                                 self.idle_off_idx = if left {

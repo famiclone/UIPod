@@ -232,10 +232,16 @@ pub enum StrKey {
     Episodes,
     NoSeriesFound,
     NoVideosFound,
+    Buffering,
+    Download,
     DownloadForOffline,
+    RemoveOfflineCopy,
+    OfflineCopyRemoved,
+    Downloading,
     Downloads,
     NoDownloads,
     CancelDownload,
+    DownloadsCancelled,
     ClearFinishedDownloads,
 
     // Accounts: Last.fm & ListenBrainz
@@ -415,10 +421,22 @@ pub const fn t(lang: Lang, key: StrKey) -> &'static str {
             "Підключіть Jellyfin або додайте теки серіалів",
         ),
         StrKey::NoVideosFound => lang.tr("No videos found", "Відео не знайдено"),
+        StrKey::Buffering => lang.tr("Buffering...", "Підвантаження..."),
+        StrKey::Download => lang.tr("Download", "Завантажити"),
         StrKey::DownloadForOffline => lang.tr("Download for Offline", "Завантажити офлайн"),
+        StrKey::RemoveOfflineCopy => {
+            lang.tr("Remove Offline Copy", "Видалити офлайн-копію")
+        }
+        StrKey::OfflineCopyRemoved => {
+            lang.tr("Offline copy removed", "Офлайн-копію видалено")
+        }
+        StrKey::Downloading => lang.tr("Downloading", "Завантаження"),
         StrKey::Downloads => lang.tr("Downloads", "Завантаження"),
         StrKey::NoDownloads => lang.tr("(No downloads)", "(Немає завантажень)"),
         StrKey::CancelDownload => lang.tr("Cancel Download", "Скасувати завантаження"),
+        StrKey::DownloadsCancelled => {
+            lang.tr("Downloads cancelled", "Завантаження скасовано")
+        }
         StrKey::ClearFinishedDownloads => lang.tr("Clear Finished", "Очистити завершені"),
 
         StrKey::Accounts => lang.tr("Accounts", "Акаунти"),

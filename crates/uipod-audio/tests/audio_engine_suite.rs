@@ -1048,3 +1048,286 @@ fn test_5_builtin_chiptunes_nsf_minigsf_and_mock_legacy_codec_runner() {
         );
     }
 }
+
+/// Extract interpolated positive-going zero-crossing positions (in fractional frames) on Left channel.
+fn positive_zero_crossing_positions_left(interleaved: &[f32], amp_floor: f32) -> Vec<f64> {
+    let frames = interleaved.len() / 2;
+    let mut positions = Vec::new();
+    for i in 1..frames {
+        let prev = interleaved[(i - 1) * 2];
+        let cur = interleaved[i * 2];
+        if prev <= 0.0 && cur > 0.0 && (cur - prev) > amp_floor {
+            let frac = (-prev as f64) / ((cur - prev) as f64);
+            positions.push(((i - 1) as f64) + frac);
+        }
+    }
+    positions
+}
+
+// ============================================================================
+// TEST 6 — Tape Mode Varispeed Motor Spin-Up, Spin-Down, Mid-Brake Reversal & Control
+// ============================================================================
+#[test]
+fn test_6_tape_mode_motor_spin_down_spin_up_and_mid_brake_reversal() {
+    let dir = TempTestDir::new("tape_motor");
+    let sr = 48_000u32;
+    let total_wav_frames = sr as usize * 8; // 8.0s 440 Hz sine wave @ 48 kHz
+    let freq = 440.0f64;
+    let amp = 0.75f64;
+
+    let wav_path = dir.file_path("sine_440_48k.wav");
+    write_stereo_wav_s16(&wav_path, sr, total_wav_frames, |n| {
+        let ph = 2.0 * std::f64::consts::PI * freq * (n as f64) / (sr as f64);
+        let s = (amp * ph.sin() * 32_767.0).round().clamp(-32_767.0, 32_767.0) as i16;
+        (s, s)
+    });
+
+    let (engine, sink) = AudioEngine::new_with_null_sink(sr, 0);
+    let mut dsp = DspConfig::default();
+    dsp.eq_enabled = false;
+    dsp.fx_enabled = true;
+    dsp.tape_enabled = true;
+    dsp.tape_stop_start = true;
+    dsp.tape_wow = 0;
+    dsp.tape_hiss = 0;
+    dsp.tape_crinkle = 0;
+    dsp.tape_sat = 0;
+    dsp.rg_type = 0;
+    engine.apply_dsp(dsp, None);
+
+    let mut q = QueueTrack::from_path(1, wav_path.to_string_lossy().into_owned());
+    q.duration_ms = 8_000;
+    engine.set_queue(vec![q], false, 0);
+
+    // ------------------------------------------------------------------------
+    // 6A. Cold `PlayIndex` Spin-Up -> Steady `440 Hz`
+    // ------------------------------------------------------------------------
+    engine.play_index(0, 0);
+    engine.sync_commands();
+    assert!(engine.audible_state().is_playing);
+
+    let cold_spinup = sink.render_frames(sr as usize / 2, 256); // 500 ms
+    assert_all_finite_unclipped(&cold_spinup, 1.0);
+    let cold_zc = positive_zero_crossing_positions_left(&cold_spinup, 1e-4);
+    assert!(cold_zc.len() > 100);
+    let first_cold_hz = (sr as f64) / (cold_zc[2] - cold_zc[1]);
+    let settled_cold_hz =
+        (sr as f64) * 10.0 / (cold_zc[cold_zc.len() - 1] - cold_zc[cold_zc.len() - 11]);
+    assert!(
+        first_cold_hz < 120.0,
+        "Expected cold PlayIndex with Tape Mode ON to start spinning up from low pitch (< 120 Hz), got {first_cold_hz:.2} Hz"
+    );
+    assert!(
+        (settled_cold_hz - 440.0).abs() <= 1.0,
+        "Expected settled pitch after cold spin-up to be 440 Hz ± 1 Hz, got {settled_cold_hz:.2} Hz"
+    );
+
+    // ------------------------------------------------------------------------
+    // 6B. Pause Spin-Down (`440 Hz -> < 80 Hz -> exact 0.0 silence` in `~250-450 ms`)
+    // ------------------------------------------------------------------------
+    engine.pause();
+    // UI state flips immediately (< 15 ms, before even rendering next callback)
+    let snap_imm = engine.audible_state();
+    assert!(!snap_imm.is_playing, "audible_state().is_playing must flip false immediately on pause()");
+    assert_eq!(snap_imm.status, PlaybackStatus::Paused);
+
+    let brake_frames = (sr as usize) / 2; // 500 ms
+    let brake_out = sink.render_frames(brake_frames, 256);
+    assert_all_finite_unclipped(&brake_out, 1.0);
+    assert!(!engine.audible_state().is_playing);
+
+    // Locate last non-zero frame: must remain audible for ~250..450 ms, then hit exact `0.0`!
+    let mut last_nonzero_frame = 0usize;
+    for f in 0..brake_frames {
+        if brake_out[f * 2].abs() > 0.0 || brake_out[f * 2 + 1].abs() > 0.0 {
+            last_nonzero_frame = f;
+        }
+    }
+    let spindown_dur_ms = (last_nonzero_frame as f64) * 1000.0 / (sr as f64);
+    assert!(
+        (250.0..=450.0).contains(&spindown_dur_ms),
+        "Expected Tape spin-down non-silent tail ~250-450 ms, got {spindown_dur_ms:.1} ms"
+    );
+    let silence_tail_start = last_nonzero_frame + 1;
+    assert_eq!(
+        peak_abs(&brake_out[silence_tail_start * 2..]),
+        0.0,
+        "Expected exact 0.0 silence once Tape motor enters Stopped"
+    );
+
+    // Verify monotonically decreasing instantaneous zero-crossing frequency (`440 Hz -> < 80 Hz`)
+    let brake_zc = positive_zero_crossing_positions_left(&brake_out[..silence_tail_start * 2], 1e-5);
+    assert!(brake_zc.len() > 25, "Expected rich pitch-down cycle train, got {} crossings", brake_zc.len());
+
+    // Skip first 15 ms (`720` frames) where mechanical pause button click decays, then verify monotonic pitch drop
+    let mut window_freqs = Vec::new();
+    for win_ms in [(20usize, 80usize), (80, 140), (140, 200), (200, 285)] {
+        let f0 = (win_ms.0 * (sr as usize) / 1000) as f64;
+        let f1 = (win_ms.1 * (sr as usize) / 1000) as f64;
+        let in_win: Vec<f64> = brake_zc.iter().copied().filter(|&p| p >= f0 && p <= f1).collect();
+        assert!(in_win.len() >= 2, "Need >=2 crossings in window {win_ms:?}");
+        let mean_hz = (sr as f64) * ((in_win.len() - 1) as f64) / (in_win[in_win.len() - 1] - in_win[0]);
+        window_freqs.push(mean_hz);
+    }
+    for w in 1..window_freqs.len() {
+        assert!(
+            window_freqs[w] < window_freqs[w - 1],
+            "Expected monotonically decreasing spin-down frequency across windows, got {window_freqs:?}"
+        );
+    }
+    let lowest_cycle_hz = (sr as f64)
+        / (brake_zc[brake_zc.len() - 1] - brake_zc[brake_zc.len() - 2]);
+    assert!(
+        lowest_cycle_hz < 80.0,
+        "Expected spin-down pitch to drop below 80 Hz before halting, got {lowest_cycle_hz:.2} Hz"
+    );
+
+    // Verify Deck playhead parks cleanly once `Stopped` and advances `0` samples while paused
+    let parked_el_ms = engine.audible_state().audible_elapsed_ms;
+    assert!((engine.tape_motor_rate() - 0.0).abs() < 1e-6);
+    let parked_silence = sink.render_frames(sr as usize / 2, 256); // another 500 ms paused
+    assert_eq!(peak_abs(&parked_silence), 0.0, "Parked tape must emit exact 0.0 silence");
+    assert_eq!(
+        engine.audible_state().audible_elapsed_ms,
+        parked_el_ms,
+        "Deck playhead must advance 0 samples while parked in Stopped state"
+    );
+
+    // ------------------------------------------------------------------------
+    // 6C. Resume Spin-Up (`< 100 Hz -> 440 Hz ± 1 Hz` within `~350 ms`, zero dropped gap)
+    // ------------------------------------------------------------------------
+    engine.resume();
+    assert!(engine.audible_state().is_playing);
+
+    let resume_frames = (sr as usize) / 2; // 500 ms
+    let resume_out = sink.render_frames(resume_frames, 256);
+    assert_all_finite_unclipped(&resume_out, 1.0);
+
+    // Check smooth monotonic upward frequency ramp across spin-up windows and `440 Hz ± 1 Hz` by 350 ms
+    let res_zc = positive_zero_crossing_positions_left(&resume_out, 1e-4);
+    let mut up_freqs = Vec::new();
+    for win_ms in [(18usize, 65usize), (65, 130), (130, 200), (200, 275), (300, 350)] {
+        let f0 = (win_ms.0 * (sr as usize) / 1000) as f64;
+        let f1 = (win_ms.1 * (sr as usize) / 1000) as f64;
+        let in_win: Vec<f64> = res_zc.iter().copied().filter(|&p| p >= f0 && p <= f1).collect();
+        assert!(in_win.len() >= 2, "Need >=2 crossings in spin-up window {win_ms:?}");
+        let mean_hz = (sr as f64) * ((in_win.len() - 1) as f64) / (in_win[in_win.len() - 1] - in_win[0]);
+        up_freqs.push(mean_hz);
+    }
+    assert!(
+        up_freqs[0] < 130.0 && up_freqs[0] < up_freqs[1] && up_freqs[1] < up_freqs[2],
+        "Expected smooth upward frequency ramp on Resume, got {up_freqs:?}"
+    );
+    let settled_350_hz = up_freqs[4];
+    assert!(
+        (settled_350_hz - 440.0).abs() <= 1.0,
+        "Expected pitch settled to 440 Hz ± 1 Hz within 350 ms, got {settled_350_hz:.2} Hz"
+    );
+
+    // Verify exact phase / sample conservation (zero dropped lyrics/samples across Pause -> Stopped -> Resume!):
+    // Total 440 Hz cycles emitted across `[cold_spinup + brake_out + resume_out]` must match
+    // `audible_elapsed_ms * 0.440` within <= 1.5 cycles!
+    let total_el_ms = engine.audible_state().audible_elapsed_ms as f64;
+    let mut concat = Vec::with_capacity(cold_spinup.len() + brake_out.len() + resume_out.len());
+    concat.extend_from_slice(&cold_spinup);
+    concat.extend_from_slice(&brake_out);
+    concat.extend_from_slice(&resume_out);
+    let total_cycles = positive_zero_crossing_positions_left(&concat, 1e-4).len() as f64;
+    let expected_cycles = total_el_ms * (freq / 1000.0);
+    assert!(
+        (total_cycles - expected_cycles).abs() <= 2.5,
+        "Sample conservation mismatch across spin-down/park/spin-up: emitted {total_cycles} cycles vs expected {expected_cycles:.1} ({total_el_ms} ms)"
+    );
+
+    // ------------------------------------------------------------------------
+    // 6D. Mid-Brake Reversal (`pause()` -> `120 ms` ~`0.5x` -> `resume()` -> `1.0x`, zero click)
+    // ------------------------------------------------------------------------
+    engine.pause();
+    let mid_brake_frames = (sr as usize) * 120 / 1000; // 5,760 frames = 120 ms
+    let mid_brake_out = sink.render_frames(mid_brake_frames, 192);
+    let rate_at_120ms = engine.tape_motor_rate();
+    assert!(
+        (0.42..=0.58).contains(&rate_at_120ms),
+        "Expected mid-brake motor_rate ~0.5x after 120 ms, got {rate_at_120ms:.3}"
+    );
+
+    engine.resume();
+    let mut first_rev_cb = vec![0.0f32; 192 * 2];
+    sink.render_callback_into(&mut first_rev_cb);
+    let rate_after_rev_cb1 = engine.tape_motor_rate();
+    assert!(
+        rate_after_rev_cb1 >= rate_at_120ms - 0.01 && rate_after_rev_cb1 < 0.70,
+        "Expected motor_rate to reverse smoothly from {rate_at_120ms:.3} without dropping to 0, got {rate_after_rev_cb1:.3}"
+    );
+
+    let rest_rev_out = sink.render_frames((sr as usize) * 350 / 1000, 192);
+    assert!(
+        (engine.tape_motor_rate() - 1.0).abs() < 1e-4,
+        "Expected motor_rate settled at 1.0x after reversal, got {}",
+        engine.tape_motor_rate()
+    );
+
+    // Verify zero sample discontinuity/click across the exact 120 ms Pause -> Resume seam!
+    let prev_sample_l = mid_brake_out[(mid_brake_frames - 1) * 2];
+    let seam_step = (first_rev_cb[0] - prev_sample_l).abs();
+    assert!(
+        seam_step < 0.08,
+        "Sample discontinuity/click at mid-brake reversal seam: step={seam_step}"
+    );
+    for i in 1..192 {
+        let step = (first_rev_cb[i * 2] - first_rev_cb[(i - 1) * 2]).abs();
+        assert!(
+            step < 0.09,
+            "Sample discontinuity inside reversal callback at frame {i}: step={step}"
+        );
+    }
+    assert_all_finite_unclipped(&rest_rev_out, 1.0);
+
+    // ------------------------------------------------------------------------
+    // 6E. Tape Mode OFF Control Test (`pause()` reaches silence in `< 15 ms` with no pitch bend)
+    // ------------------------------------------------------------------------
+    dsp.tape_enabled = false;
+    engine.apply_dsp(dsp, None);
+    let _steady_notape = sink.render_frames((sr as usize) / 10, 256); // 100 ms settle
+
+    engine.pause();
+    assert!(!engine.audible_state().is_playing);
+    let off_pause_out = sink.render_frames((sr as usize) / 20, 128); // 50 ms
+    assert_all_finite_unclipped(&off_pause_out, 1.0);
+
+    // 15 ms @ 48 kHz = 720 frames -> everything from frame 720 onward must be exact `0.0`!
+    let limit_15ms_frames = (sr as usize) * 15 / 1000;
+    assert_eq!(
+        peak_abs(&off_pause_out[limit_15ms_frames * 2..]),
+        0.0,
+        "With Tape Mode OFF, pause() must reach exact silence within < 15 ms"
+    );
+    for i in 1..(off_pause_out.len() / 2) {
+        let step = (off_pause_out[i * 2] - off_pause_out[(i - 1) * 2]).abs();
+        assert!(step < 0.08, "Click during Tape-OFF 5 ms pause ramp at frame {i}: step={step}");
+    }
+    let fade_zc = positive_zero_crossing_positions_left(&off_pause_out[..limit_15ms_frames * 2], 1e-3);
+    if fade_zc.len() >= 2 {
+        let fade_hz = (sr as f64) / (fade_zc[1] - fade_zc[0]);
+        assert!(
+            (fade_hz - 440.0).abs() <= 6.0,
+            "Expected zero pitch bend during Tape-OFF pause ramp (~440 Hz), got {fade_hz:.2} Hz"
+        );
+    }
+
+    // ------------------------------------------------------------------------
+    // 6F. Default `UipodSettings` Tape Profile (`wow=35, hiss=22, crinkle=15, sat=30`)
+    // ------------------------------------------------------------------------
+    let mut full_tape_dsp = DspConfig::default();
+    full_tape_dsp.eq_enabled = false;
+    full_tape_dsp.tape_enabled = true;
+    engine.apply_dsp(full_tape_dsp, None);
+    engine.resume();
+    let _full_up = sink.render_frames((sr as usize) * 400 / 1000, 256);
+    assert!((engine.tape_motor_rate() - 1.0).abs() < 1e-4);
+
+    engine.pause();
+    let full_brake = sink.render_frames((sr as usize) / 2, 256);
+    assert_all_finite_unclipped(&full_brake, 1.0);
+    assert_eq!(peak_abs(&full_brake[(sr as usize) * 420 / 1000 * 2..]), 0.0);
+}

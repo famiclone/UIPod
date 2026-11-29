@@ -15,9 +15,9 @@ TARGET_ID=210          # retro-handheld (TrimUI Brick SDL app), see tools/config
 JOBS="$(nproc 2>/dev/null || sysctl -n hw.ncpu || echo 4)"
 UIPOD_VERSION="${UIPOD_VERSION:-$(tr -d '[:space:]' < "$ROOT/VERSION" 2>/dev/null || echo "v0.1.0")}"
 
-# Build the derived toolchain image once (or rebuild if Rust/cargo was added).
+# Build the derived toolchain image once (or rebuild if Rust/cargo/host-gcc was added).
 if ! docker image inspect "$IMG" >/dev/null 2>&1 || \
-   ! docker run --rm "$IMG" bash -lc "export PATH=/opt/cargo/bin:\$PATH; command -v cargo >/dev/null 2>&1" >/dev/null 2>&1; then
+   ! docker run --rm "$IMG" bash -lc "export PATH=/opt/cargo/bin:\$PATH; command -v cargo >/dev/null 2>&1 && [ -x /usr/bin/gcc ]" >/dev/null 2>&1; then
   echo ">> Building toolchain image $IMG ..."
   docker build -t "$IMG" -f "$ROOT/Dockerfile.uipod" "$ROOT"
 fi
@@ -39,9 +39,16 @@ docker run --rm \
   mkdir -p $BUILD_DIR/.cargo-cache
   export PATH=/opt/cargo/bin:\$PATH
   export CARGO_HOME=/build/$BUILD_DIR/.cargo-cache
-  export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=\${CROSS_COMPILE}gcc
   echo '>> Building pure-Rust crates & native .uipod plugins ...'
-  cargo build --locked --release --workspace --target aarch64-unknown-linux-gnu -j $JOBS
+  env -u CC -u CXX -u AR -u LD -u AS -u NM -u RANLIB -u STRIP \
+      -u CFLAGS -u CXXFLAGS -u CPPFLAGS -u LDFLAGS \
+      -u PKG_CONFIG_PATH -u PKG_CONFIG_LIBDIR -u PKG_CONFIG_SYSROOT_DIR \
+      HOST_CC=/usr/bin/gcc HOST_AR=/usr/bin/ar \
+      CC_aarch64_unknown_linux_gnu=\"\${CROSS_COMPILE}gcc\" \
+      CXX_aarch64_unknown_linux_gnu=\"\${CROSS_COMPILE}g++\" \
+      AR_aarch64_unknown_linux_gnu=\"\${CROSS_COMPILE}ar\" \
+      CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=\"\${CROSS_COMPILE}gcc\" \
+      cargo build --locked --release --workspace --target aarch64-unknown-linux-gnu -j $JOBS
   mkdir -p $BUILD_DIR/plugins
   rm -f $BUILD_DIR/plugins/*.uipod
   for pl_so in target/aarch64-unknown-linux-gnu/release/libbrick_breaker.so \
@@ -55,7 +62,12 @@ docker run --rm \
                target/aarch64-unknown-linux-gnu/release/libstopwatch.so \
                target/aarch64-unknown-linux-gnu/release/libtext_viewer.so \
                target/aarch64-unknown-linux-gnu/release/liblcd_plasma.so \
-               target/aarch64-unknown-linux-gnu/release/libdj_mixer.so; do
+               target/aarch64-unknown-linux-gnu/release/libdj_mixer.so \
+               target/aarch64-unknown-linux-gnu/release/libsolitaire.so \
+               target/aarch64-unknown-linux-gnu/release/libchess.so \
+               target/aarch64-unknown-linux-gnu/release/libsudoku.so \
+               target/aarch64-unknown-linux-gnu/release/libnonogram.so \
+               target/aarch64-unknown-linux-gnu/release/libmahjong.so; do
     pl_base=\$(basename \"\$pl_so\" .so)
     pl_name=\"\${pl_base#lib}.uipod\"
     cp \"\$pl_so\" \"$BUILD_DIR/plugins/\$pl_name\"
@@ -70,6 +82,8 @@ docker run --rm \
      ! grep -q -- '-lgcc_s' $BUILD_DIR/Makefile || \
      grep -q 'recorder:gui' $BUILD_DIR/Makefile || \
      grep -q 'apps/main.o' $BUILD_DIR/make.dep 2>/dev/null || \
+     grep -q 'HAVE_SIGALTSTACK_THREADS' $BUILD_DIR/autoconf.h 2>/dev/null || \
+     grep -q 'playback.o' $BUILD_DIR/make.dep 2>/dev/null || \
      ! grep -q 'RBDIR=/tmp/uipod' $BUILD_DIR/Makefile; then
     rm -rf $BUILD_DIR/apps $BUILD_DIR/firmware $BUILD_DIR/lang $BUILD_DIR/bitmaps $BUILD_DIR/lib/skin_parser $BUILD_DIR/Makefile $BUILD_DIR/autoconf.h $BUILD_DIR/make.dep
     cd $BUILD_DIR

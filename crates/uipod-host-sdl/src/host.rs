@@ -1,27 +1,27 @@
 //! `SdlNativeHost` implementing `uipod_core::PlatformHost` for TrimUI Brick (`Linux`)
-//! and Android (`arm64-v8a`), uniting C Audio/DSP/Hardware/Video, `uipod-library`,
-//! AutoEQ, Navidrome, Jellyfin, Last.fm, ListenBrainz, Downloads, and `.uipod` Plugins.
+//! and Android (`arm64-v8a`), driving `uipod_audio::AudioEngine` directly alongside
+//! `uipod-library`, AutoEQ, Navidrome, Jellyfin, Last.fm, ListenBrainz, Downloads, and Plugins.
 
 use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use uipod_audio::seqlock::PlaybackStatus;
+use uipod_audio::AudioEngine;
 use uipod_codecs::{
     get_nsf_active_chip_flags, get_nsf_apu_telemetry, get_nsf_channel_mute_mask,
-    get_nsf_endless_loop, set_nsf_channel_mute_mask, set_nsf_endless_loop,
+    get_nsf_endless_loop, set_nsf_endless_loop,
 };
 use uipod_core::chapters::ChapterTrack;
 use uipod_core::config::{EqBandSetting, UipodSettings};
 use uipod_core::find_chapter_in_slice;
 use uipod_core::host::{
-    AudioSinkKind, AudioTelemetry, AutoEqEntry, BackgroundTaskStatus, DownloadRow, EqPresetItem,
-    FsEntry, LastFmState, LibrarySongFilter, ListenBrainzState, MediaSource, PlatformHost,
-    PlaylistSummary, PluginListEntry, ServerConfig, SoundFontEntry, TrackItem, TvEpisodeItem,
-    TvSeasonItem, TvShowItem, VideoItem, VideoPlaybackState,
+    ArtistAlbumItem, AudioSinkKind, AudioTelemetry, AutoEqEntry, BackgroundTaskStatus, DownloadRow,
+    EqPresetItem, FsEntry, LastFmState, LibrarySongFilter, ListenBrainzState, MediaSource,
+    PlatformHost, PlaylistSummary, PluginListEntry, ServerConfig, SoundFontEntry, TrackItem,
+    TvEpisodeItem, TvSeasonItem, TvShowItem, VideoItem, VideoPlaybackState,
 };
-use uipod_library::{
-    ConfiguredRoot, MergedTrack, CAT_AUDIOBOOK, CAT_MUSIC, CAT_PODCAST,
-};
+use uipod_library::{ConfiguredRoot, MergedTrack, CAT_AUDIOBOOK, CAT_MUSIC, CAT_PODCAST};
 use uipod_nsf::{is_nsf_path, parse_subtrack_uri, ChipFlags};
 use uipod_plugin_sdk::PluginCategory;
 use uipod_plugins::{list_plugins_in_category, rescan_plugin_registry};
@@ -29,17 +29,17 @@ use uipod_plugins::{list_plugins_in_category, rescan_plugin_registry};
 use crate::autoeq::{
     list_local_eq_presets, load_local_eq_preset, save_local_eq_preset, AutoEqCatalog,
 };
-use crate::c_bridge::{
-    build_minimal_track_item, c_arr_to_string, c_audio_apply_dsp, c_audio_get_sink_kind,
-    c_audio_get_track_status, c_audio_invalidate_lookahead, c_audio_next, c_audio_pause,
-    c_audio_play_current, c_audio_prev, c_audio_resume, c_audio_seek_ms, c_audio_set_ff_rewind_dir,
-    c_audio_set_volume_ddb, c_audio_status, c_audio_stop, c_audio_trigger_click,
-    c_hw_battery_status, c_hw_charge_limit_cycle, c_hw_charge_limit_pct, c_hw_cpu_get_khz,
-    c_hw_cpu_set_khz, c_hw_deep_sleep, c_hw_set_brightness, c_hw_usb_host_connected,
-    c_midi_set_soundfont, ensure_merged_view_lock_free, is_remote_track_uri, load_chapters_pure,
-    with_bridge, BridgeHudOp, UipodLegacyDspParams,
+use crate::hw_bridge::{
+    hw_battery_status, hw_charge_limit_cycle, hw_charge_limit_pct, hw_cpu_get_khz, hw_cpu_set_khz,
+    hw_deep_sleep, hw_set_brightness, hw_usb_host_connected,
 };
 use crate::plugin_host::configure_host_plugins_deferred;
+use crate::runtime_state::{
+    build_minimal_track_item, compute_stereo_volume_ddb, create_platform_audio_engine,
+    enrich_track_item_in_place, ensure_merged_view_lock_free, is_remote_track_uri,
+    load_chapters_pure, notify_audible_track_stopped, notify_audible_track_transition,
+    track_needs_tag_enrichment, with_runtime, RuntimeHudOp,
+};
 use crate::services::ServicesManager;
 use crate::storage::{
     add_track_to_local_playlist, collect_folder_tracks_recursive, collect_local_videos,
@@ -58,11 +58,16 @@ pub const HW_POLL_INTERVAL: Duration = Duration::from_millis(2_500);
 
 pub struct SdlNativeHost {
     paths: HostPaths,
+    audio: Arc<AudioEngine>,
     source: MediaSource,
     offline: bool,
     active_autoeq_profile: String,
     active_soundfont: Option<String>,
     jack_plugged: bool,
+
+    last_volume_ddb: i32,
+    last_volume_limit_ddb: i32,
+    last_balance_pct: i8,
 
     autoeq: AutoEqCatalog,
     art_cache: AlbumArtCache,
@@ -95,36 +100,43 @@ pub struct SdlNativeHost {
 
 impl SdlNativeHost {
     pub fn new(paths: HostPaths) -> Self {
+        let (audio, _) = create_platform_audio_engine(&paths, false);
+        Self::new_with_engine(paths, audio)
+    }
+
+    pub fn new_with_engine(paths: HostPaths, audio: Arc<AudioEngine>) -> Self {
         let source = load_media_source(&paths);
         let offline = load_offline_mode(&paths);
         let active_soundfont = load_active_soundfont(&paths);
 
-        // Open validated `library_v2.uipod` snapshot into RAM (`< 10 ms`, zero SD card walk)
-        let lib_coord = with_bridge(|b| {
-            b.offline_mode = offline;
-            Arc::clone(&b.lib_coord)
+        let lib_coord = with_runtime(|rt| {
+            rt.offline_mode = offline;
+            Arc::clone(&rt.lib_coord)
         });
         let loaded_existing = lib_coord.open(paths.library_db_path());
         let initial_gen = lib_coord.generation();
 
-        // Register plugin directories in `< 1 µs` without running `dlopen` before Frame 1
         configure_host_plugins_deferred(&paths);
 
         let video = VideoController::new(&paths);
         let services = ServicesManager::new_deferred(paths.clone());
 
-        let cached_battery = c_hw_battery_status();
-        let cached_usb_mtp = c_hw_usb_host_connected();
-        let cached_sink_kind = c_audio_get_sink_kind();
-        let cached_charge_limit = c_hw_charge_limit_pct();
+        let cached_battery = hw_battery_status();
+        let cached_usb_mtp = hw_usb_host_connected();
+        let cached_sink_kind = audio.active_sink_kind();
+        let cached_charge_limit = hw_charge_limit_pct();
 
         Self {
             paths,
+            audio,
             source,
             offline,
             active_autoeq_profile: String::new(),
             active_soundfont,
             jack_plugged: true,
+            last_volume_ddb: -120,
+            last_volume_limit_ddb: 0,
+            last_balance_pct: 0,
             autoeq: AutoEqCatalog::default(),
             art_cache: AlbumArtCache::default(),
             m4b_bookmarks: BookmarkLru::default(),
@@ -150,6 +162,31 @@ impl SdlNativeHost {
         }
     }
 
+    #[inline]
+    pub fn audio_engine(&self) -> &Arc<AudioEngine> {
+        &self.audio
+    }
+
+    fn sync_engine_queue(&self, upcoming_only: bool) {
+        let (q_tracks, shuf, rep) =
+            with_runtime(|rt| (rt.build_engine_queue_tracks(), rt.shuffle, rt.repeat_mode));
+        if upcoming_only {
+            self.audio.update_upcoming_queue(q_tracks, shuf, rep);
+        } else {
+            self.audio.set_queue(q_tracks, shuf, rep);
+        }
+    }
+
+    fn apply_midi_soundfont_internal(path: Option<&str>) -> bool {
+        match path.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(p) => uipod_codecs::midi::set_custom_soundfont_from_disk(p).is_ok(),
+            None => {
+                uipod_codecs::midi::clear_custom_soundfont();
+                true
+            }
+        }
+    }
+
     fn ensure_m4b_bookmarks_loaded(&mut self) {
         if !self.m4b_bookmarks_loaded {
             self.m4b_bookmarks_loaded = true;
@@ -166,7 +203,7 @@ impl SdlNativeHost {
         if !self.soundfont_applied {
             self.soundfont_applied = true;
             if let Some(ref sf2) = self.active_soundfont {
-                let _ = c_midi_set_soundfont(Some(sf2));
+                let _ = Self::apply_midi_soundfont_internal(Some(sf2));
             }
         }
         self.ensure_m4b_bookmarks_loaded();
@@ -176,10 +213,10 @@ impl SdlNativeHost {
 
     fn refresh_hw_cache_now(&mut self) {
         self.last_hw_poll = Instant::now();
-        self.cached_battery = c_hw_battery_status();
-        self.cached_usb_mtp = c_hw_usb_host_connected();
-        self.cached_sink_kind = c_audio_get_sink_kind();
-        self.cached_charge_limit = c_hw_charge_limit_pct();
+        self.cached_battery = hw_battery_status();
+        self.cached_usb_mtp = hw_usb_host_connected();
+        self.cached_sink_kind = self.audio.active_sink_kind();
+        self.cached_charge_limit = hw_charge_limit_pct();
         self.hw_poll_count += 1;
     }
 
@@ -193,9 +230,6 @@ impl SdlNativeHost {
         self.maint_tick_count
     }
 
-    /// Runs deferred post-Frame-1 host init and starts background library scan ONLY when
-    /// configured `folders.txt` / `podcasts.txt` / `audiobooks.txt` roots are non-empty AND
-    /// no valid `library_v*.uipod` snapshot exists yet (or configured roots changed offline).
     pub fn start_initial_library_scan(&mut self) {
         self.ensure_post_boot_init();
         let Some(loaded_existing) = self.initial_loaded_existing.take() else {
@@ -204,7 +238,7 @@ impl SdlNativeHost {
         self.deferred_rescan_usb = false;
 
         let roots = self.collect_configured_roots();
-        let coord = with_bridge(|b| Arc::clone(&b.lib_coord));
+        let coord = with_runtime(|rt| Arc::clone(&rt.lib_coord));
         if roots.is_empty() {
             coord.clear_empty();
             self.last_observed_lib_gen = coord.generation();
@@ -242,44 +276,45 @@ impl SdlNativeHost {
     pub fn restore_resume_queue_if_present(&mut self) -> Option<u32> {
         let saved = load_resume_queue(&self.paths)?;
         let elapsed = saved.elapsed_ms;
-        with_bridge(|b| {
-            b.repeat_mode = saved.repeat_mode;
-            b.shuffle = saved.shuffle;
-            b.set_ordered_queue(saved.tracks, saved.index, saved.context);
+        with_runtime(|rt| {
+            rt.repeat_mode = saved.repeat_mode;
+            rt.shuffle = saved.shuffle;
+            rt.set_ordered_queue(saved.tracks, saved.index, saved.context);
         });
+        self.sync_engine_queue(false);
         Some(elapsed)
     }
 
     pub fn persist_resume_queue(&self) {
-        let elapsed = c_audio_get_track_status()
-            .map(|s| s.elapsed_ms)
-            .unwrap_or(0);
-        let snap = with_bridge(|b| {
-            let ordered_tracks: Vec<TrackItem> = b
+        let snap_st = self.audio.audible_state();
+        let elapsed = if snap_st.status != PlaybackStatus::Stopped {
+            snap_st.audible_elapsed_ms
+        } else {
+            0
+        };
+        let saved = with_runtime(|rt| {
+            let ordered_tracks: Vec<TrackItem> = rt
                 .order
                 .iter()
-                .filter_map(|&phys| b.tracks.get(phys).cloned())
+                .filter_map(|&phys| rt.tracks.get(phys).cloned())
                 .collect();
             let cur_idx = if ordered_tracks.is_empty() {
                 0
             } else {
-                b.cursor.min(ordered_tracks.len() - 1)
+                rt.cursor.min(ordered_tracks.len() - 1)
             };
             SavedResumeQueue {
                 tracks: ordered_tracks,
                 index: cur_idx,
                 elapsed_ms: elapsed,
-                repeat_mode: b.repeat_mode,
-                shuffle: b.shuffle,
-                context: b.queue_context.clone(),
+                repeat_mode: rt.repeat_mode,
+                shuffle: rt.shuffle,
+                context: rt.queue_context.clone(),
             }
         });
-        save_resume_queue(&self.paths, &snap);
+        save_resume_queue(&self.paths, &saved);
     }
 
-    /// Periodic non-blocking host maintenance called once per frame / background tick.
-    /// All sysfs / PMIC I2C / UDC / `/dev/shm` hardware polls are strictly throttled
-    /// to `HW_POLL_INTERVAL` (`2500 ms`).
     pub fn tick_maintenance(&mut self) {
         self.maint_tick_count += 1;
 
@@ -287,29 +322,24 @@ impl SdlNativeHost {
             self.refresh_hw_cache_now();
         }
 
-        // 1. Drain C-callback bookmark save requests (`playback.c`)
-        if let Some((uri, pos_ms, dur_ms)) = with_bridge(|b| b.pending_resume.take()) {
+        if let Some((uri, pos_ms, dur_ms)) = with_runtime(|rt| rt.pending_resume.take()) {
             self.save_resume_bookmark_ms(&uri, pos_ms, dur_ms);
         }
 
-        // 2. Resume deferred library auto-scan once cached USB host disconnects
         if self.deferred_rescan_usb && !self.cached_usb_mtp {
             self.deferred_rescan_usb = false;
             self.trigger_library_scan(false);
         }
 
-        // 3. Scrobble playback tick (internally throttled >= 2000ms)
-        let raw_st = c_audio_status();
-        let is_playing = (raw_st & 1) != 0 && (raw_st & 2) == 0;
+        let is_playing = self.audio.audible_state().status == PlaybackStatus::Playing;
         self.services.tick_playback(is_playing);
 
-        // 4. Sleep timer expiration -> pause/stop & deep sleep
         if let Some(deadline) = self.sleep_deadline {
             if Instant::now() >= deadline {
                 self.sleep_deadline = None;
                 self.persist_resume_queue();
-                c_audio_pause();
-                c_hw_deep_sleep();
+                self.audio.pause();
+                hw_deep_sleep();
             }
         }
     }
@@ -345,7 +375,7 @@ impl SdlNativeHost {
 
     fn trigger_library_scan(&mut self, force_full: bool) {
         let roots = self.collect_configured_roots();
-        let coord = with_bridge(|b| Arc::clone(&b.lib_coord));
+        let coord = with_runtime(|rt| Arc::clone(&rt.lib_coord));
         if roots.is_empty() {
             coord.clear_empty();
             self.scan_was_running = false;
@@ -402,11 +432,10 @@ impl SdlNativeHost {
         if self.chapters_cache_uri == base {
             return;
         }
-        // Check if `c_bridge` already populated chapters on track change
-        let bridge_chaps = with_bridge(|b| {
-            (b.chapters_uri == base || b.chapters_uri == uri).then(|| b.chapters.clone())
+        let cached_chaps = with_runtime(|rt| {
+            (rt.chapters_uri == base || rt.chapters_uri == uri).then(|| rt.chapters.clone())
         });
-        if let Some(ch) = bridge_chaps {
+        if let Some(ch) = cached_chaps {
             self.chapters_cache_uri = base.to_string();
             self.chapters_cache = ch;
             return;
@@ -445,20 +474,18 @@ impl PlatformHost for SdlNativeHost {
         let mut s = load_persisted_settings(&self.paths);
         s.repeat_mode = s.repeat_mode.min(2);
         self.active_autoeq_profile = s.autoeq_profile.clone();
-        with_bridge(|b| {
-            b.repeat_mode = s.repeat_mode;
+        self.last_volume_ddb = s.volume_ddb;
+        self.last_volume_limit_ddb = s.volume_limit_ddb;
+        self.last_balance_pct = s.dsp.balance_pct;
+        with_runtime(|rt| {
+            rt.repeat_mode = s.repeat_mode;
         });
         s
     }
 
     fn save_settings(&mut self, settings: &UipodSettings) {
         self.active_autoeq_profile = settings.autoeq_profile.clone();
-        let shuf = with_bridge(|b| {
-            b.repeat_mode = settings.repeat_mode.min(2);
-            b.shuffle
-        });
-        let params = UipodLegacyDspParams::from_settings(settings, shuf);
-        c_audio_apply_dsp(&params);
+        self.apply_dsp(settings);
         save_persisted_settings(&self.paths, settings);
     }
 
@@ -477,8 +504,8 @@ impl PlatformHost for SdlNativeHost {
 
     fn set_offline_mode(&mut self, offline: bool) {
         self.offline = offline;
-        with_bridge(|b| {
-            b.offline_mode = offline;
+        with_runtime(|rt| {
+            rt.offline_mode = offline;
         });
         save_offline_mode(&self.paths, offline);
     }
@@ -486,106 +513,85 @@ impl PlatformHost for SdlNativeHost {
     // ---- Audio, Queue, DSP & Chiptune / MIDI / Chapters ----
 
     fn audio_telemetry(&mut self) -> AudioTelemetry {
-        let c_st = c_audio_get_track_status();
-        let raw_flags = c_st.as_ref().map(|s| s.status_flags).unwrap_or_else(c_audio_status);
-        let playing = (raw_flags & 1) != 0 && (raw_flags & 2) == 0;
-        let paused = (raw_flags & 1) != 0 && (raw_flags & 2) != 0;
+        let snap = self.audio.audible_state();
+        let playing = snap.status == PlaybackStatus::Playing;
+        let paused = snap.status == PlaybackStatus::Paused;
+        let active = playing || paused;
 
-        let c_path = c_st
-            .as_ref()
-            .map(|s| c_arr_to_string(&s.path))
-            .filter(|s| !s.is_empty());
-
-        // Resolve `queue_index` (`1 / N`) and `q_cur` against the *currently audible* C track path
-        // (`c_st.path`) first, so UI metadata, counter, and cover art update deterministically on
-        // gapless transitions, Smart DJ crossfade midpoints, and headless skips without lag or freeze.
-        let (queue_index, queue_len, q_cur) = with_bridge(|b| {
-            let len = b.order.len();
+        let (queue_index, queue_len, mut q_cur, matched_tid, matched_phys) = with_runtime(|rt| {
+            let len = rt.order.len();
             if len == 0 {
-                return (0, 0, None);
+                return (0, 0, None, 0u64, None);
             }
-            let cur_ord = b.cursor.min(len - 1);
-            let matched_ord = if let Some(ref p) = c_path {
-                let matches_at = |ord: usize| -> bool {
-                    b.order
-                        .get(ord)
-                        .and_then(|&phys| b.tracks.get(phys))
-                        .is_some_and(|t| t.uri == *p)
-                };
-                if matches_at(cur_ord) {
-                    cur_ord
-                } else if matches_at((cur_ord + 1) % len) {
-                    (cur_ord + 1) % len
-                } else if matches_at((cur_ord + len - 1) % len) {
-                    (cur_ord + len - 1) % len
-                } else {
-                    (0..len).find(|&ord| matches_at(ord)).unwrap_or(cur_ord)
-                }
+            let matched_ord = if active && snap.track_id != 0 {
+                rt.order
+                    .iter()
+                    .position(|&phys| rt.track_ids.get(phys).copied() == Some(snap.track_id))
+                    .unwrap_or_else(|| snap.queue_index.min(len - 1))
+            } else if active {
+                snap.queue_index.min(len - 1)
             } else {
-                cur_ord
+                rt.cursor.min(len - 1)
             };
-            let trk = b
-                .order
-                .get(matched_ord)
-                .and_then(|&phys| b.tracks.get(phys))
-                .cloned();
-            (matched_ord, len, trk)
+            if active {
+                rt.cursor = matched_ord;
+            }
+            let phys = rt.order.get(matched_ord).copied();
+            let trk = phys.and_then(|p| rt.tracks.get(p).cloned());
+            let tid = phys
+                .and_then(|p| rt.track_ids.get(p).copied())
+                .unwrap_or(snap.track_id);
+            (matched_ord, len, trk, tid, phys)
         });
 
-        let mut current_uri = c_path
-            .or_else(|| q_cur.as_ref().map(|t| t.uri.clone()))
-            .unwrap_or_default();
+        if let Some(ref mut cur) = q_cur {
+            if track_needs_tag_enrichment(cur) {
+                enrich_track_item_in_place(cur);
+                if let Some(p) = matched_phys {
+                    let updated = cur.clone();
+                    with_runtime(|rt| {
+                        if let Some(slot) = rt.tracks.get_mut(p) {
+                            if slot.uri == updated.uri {
+                                *slot = updated;
+                            }
+                        }
+                    });
+                }
+            }
+        }
 
-        let mut title = c_st
-            .as_ref()
-            .map(|s| c_arr_to_string(&s.title))
-            .filter(|s| !s.is_empty())
-            .or_else(|| q_cur.as_ref().map(|t| t.title.clone()))
-            .unwrap_or_default();
+        if active {
+            if let Some(ref cur) = q_cur {
+                notify_audible_track_transition(matched_tid, cur, snap.audible_elapsed_ms);
+            }
+        } else {
+            notify_audible_track_stopped();
+        }
 
-        let mut artist = c_st
-            .as_ref()
-            .map(|s| c_arr_to_string(&s.artist))
-            .filter(|s| !s.is_empty())
-            .or_else(|| q_cur.as_ref().map(|t| t.artist.clone()))
-            .unwrap_or_default();
+        let current_uri = q_cur.as_ref().map(|t| t.uri.clone()).unwrap_or_default();
+        let mut title = q_cur.as_ref().map(|t| t.title.clone()).unwrap_or_default();
+        let mut artist = q_cur.as_ref().map(|t| t.artist.clone()).unwrap_or_default();
+        let album = q_cur.as_ref().map(|t| t.album.clone()).unwrap_or_default();
 
-        let album = c_st
+        let pos_ms = if active { snap.audible_elapsed_ms } else { 0 };
+        let dur_ms = if active && snap.duration_ms > 0 {
+            snap.duration_ms
+        } else {
+            q_cur.as_ref().map(|t| t.duration_ms).unwrap_or(0)
+        };
+        let sr_hz = if active && snap.sample_rate_hz > 0 {
+            snap.sample_rate_hz
+        } else {
+            48_000
+        };
+        let bitrate_kbps = if active { snap.bitrate_kbps } else { 0 };
+        let mut codec = q_cur
             .as_ref()
-            .map(|s| c_arr_to_string(&s.album))
-            .filter(|s| !s.is_empty())
-            .or_else(|| q_cur.as_ref().map(|t| t.album.clone()))
-            .unwrap_or_default();
-
-        let pos_ms = c_st.as_ref().map(|s| s.elapsed_ms).unwrap_or(0);
-        let dur_ms = c_st
-            .as_ref()
-            .map(|s| s.length_ms)
-            .filter(|&d| d > 0)
-            .or_else(|| q_cur.as_ref().map(|t| t.duration_ms))
-            .unwrap_or(0);
-
-        let sr_hz = c_st
-            .as_ref()
-            .map(|s| s.sample_rate_hz)
-            .filter(|&r| r > 0)
-            .unwrap_or(44_100);
-        let bitrate_kbps = c_st.as_ref().map(|s| s.bitrate_kbps).unwrap_or(0);
-        let mut codec = c_st
-            .as_ref()
-            .map(|s| c_arr_to_string(&s.codec_name))
+            .map(|t| t.codec.clone())
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| ext_uppercase_tag(&current_uri));
         if codec.is_empty() {
-            codec = q_cur
-                .as_ref()
-                .map(|t| t.codec.clone())
-                .unwrap_or_default();
-        }
-        if current_uri.is_empty() {
-            if let Some(ref cur) = q_cur {
-                current_uri = cur.uri.clone();
-            }
+            codec = ext_uppercase_tag(&current_uri);
         }
 
         let live_nsf_flags = get_nsf_active_chip_flags();
@@ -603,7 +609,6 @@ impl PlatformHost for SdlNativeHost {
         };
         let nsf_loop_ms = q_cur.as_ref().and_then(|t| t.nsf_loop_ms);
 
-        // Chapters (`Now Playing` overrides chapter title when inside a cuesheet/M4B!)
         self.ensure_chapters_for(&current_uri);
         let active_chapter_idx = find_chapter_in_slice(&self.chapters_cache, pos_ms as u64);
         let chapter_title = active_chapter_idx
@@ -626,26 +631,27 @@ impl PlatformHost for SdlNativeHost {
         }
 
         let album_art_rgb = self.art_cache.load_arc_256(&current_uri);
-        let (dj_status_pill, dj_progress, dj_bass_swap_flash) = match c_st.as_ref() {
-            Some(s) if s.dj_active != 0 => {
-                let pill = if s.dj_mix_kind == 2 && s.dj_bpm_a > 1.0 && s.dj_bpm_b > 1.0 {
-                    format!("DJ SYNC · {:.0}→{:.0} BPM", s.dj_bpm_a, s.dj_bpm_b)
-                } else if s.dj_mix_kind == 3 {
-                    "DJ WASH › NEXT".to_string()
-                } else {
-                    "FADE › NEXT".to_string()
-                };
-                (Some(pill), s.dj_progress, s.dj_bass_swap_flash != 0)
-            }
-            _ => (None, 0.0, false),
+        let dj = snap.dj_telemetry;
+        let (dj_status_pill, dj_progress, dj_bass_swap_flash) = if active && dj.active != 0 {
+            let pill = if dj.mix_kind == 2 && dj.bpm_a > 1.0 && dj.bpm_b > 1.0 {
+                format!("DJ SYNC · {:.0}→{:.0} BPM", dj.bpm_a, dj.bpm_b)
+            } else if dj.mix_kind == 3 {
+                "DJ WASH › NEXT".to_string()
+            } else {
+                "FADE › NEXT".to_string()
+            };
+            (Some(pill), dj.progress, dj.bass_swap_flash != 0)
+        } else {
+            (None, 0.0, false)
         };
 
         AudioTelemetry {
             playing,
             paused,
+            is_buffering: active && snap.is_buffering,
             pos_ms,
             dur_ms,
-            seek_gen: c_st.as_ref().map(|s| s.seek_gen).unwrap_or(0),
+            seek_gen: self.audio.seek_generation(),
             queue_index,
             queue_len,
             codec,
@@ -674,10 +680,7 @@ impl PlatformHost for SdlNativeHost {
     }
 
     fn get_current_album_art_rgb(&mut self) -> Option<(u32, u32, &[u8])> {
-        let uri = c_audio_get_track_status()
-            .map(|s| c_arr_to_string(&s.path))
-            .filter(|s| !s.is_empty())
-            .or_else(|| with_bridge(|b| b.current_track().map(|t| t.uri.clone())))?;
+        let uri = with_runtime(|rt| rt.current_track().map(|t| t.uri.clone()))?;
         self.art_cache.load_rgb24_ref(&uri)
     }
 
@@ -689,17 +692,23 @@ impl PlatformHost for SdlNativeHost {
             self.video.stop();
         }
         let seed = shuffle_seed_now();
-        with_bridge(|b| {
-            b.set_queue(tracks.to_vec(), start_idx, seed);
+        let (cur_ord, cur_trk, cur_tid) = with_runtime(|rt| {
+            rt.set_queue(tracks.to_vec(), start_idx, seed);
+            let trk = rt.current_track().cloned();
+            let tid = rt.current_track_id();
+            (rt.cursor, trk, tid)
         });
         let eff_start = if start_ms > 0 {
             start_ms
         } else {
-            let cur_uri = with_bridge(|b| b.current_track().map(|t| t.uri.clone()))
-                .unwrap_or_default();
-            self.get_resume_bookmark_ms(&cur_uri).unwrap_or(0)
+            let cur_uri = cur_trk.as_ref().map(|t| t.uri.as_str()).unwrap_or("");
+            self.get_resume_bookmark_ms(cur_uri).unwrap_or(0)
         };
-        let _ = c_audio_play_current(eff_start);
+        self.sync_engine_queue(false);
+        self.audio.play_index(cur_ord, eff_start);
+        if let Some(ref trk) = cur_trk {
+            notify_audible_track_transition(cur_tid, trk, eff_start);
+        }
         self.persist_resume_queue();
     }
 
@@ -712,29 +721,38 @@ impl PlatformHost for SdlNativeHost {
         }
         let item = build_minimal_track_item(uri);
         let seed = shuffle_seed_now();
-        with_bridge(|b| {
-            if let Some(pos) = b.order.iter().position(|&phys| {
-                b.tracks
+        let (cur_ord, cur_trk, cur_tid) = with_runtime(|rt| {
+            if let Some(pos) = rt.order.iter().position(|&phys| {
+                rt.tracks
                     .get(phys)
                     .map(|t| t.uri == uri)
                     .unwrap_or(false)
             }) {
-                b.cursor = pos;
+                rt.cursor = pos;
             } else {
-                b.set_queue(vec![item], 0, seed);
+                rt.set_queue(vec![item], 0, seed);
             }
+            (rt.cursor, rt.current_track().cloned(), rt.current_track_id())
         });
-        let _ = c_audio_play_current(start_ms);
+        self.sync_engine_queue(false);
+        self.audio.play_index(cur_ord, start_ms);
+        if let Some(ref trk) = cur_trk {
+            notify_audible_track_transition(cur_tid, trk, start_ms);
+        }
         self.persist_resume_queue();
     }
 
     fn enqueue_next(&mut self, track: &TrackItem) {
-        with_bridge(|b| b.enqueue_next(track.clone()));
+        with_runtime(|rt| rt.enqueue_next(track.clone()));
+        let active = self.audio.audible_state().status != PlaybackStatus::Stopped;
+        self.sync_engine_queue(active);
         self.persist_resume_queue();
     }
 
     fn enqueue_tracks(&mut self, tracks: &[TrackItem]) {
-        with_bridge(|b| b.enqueue_back(tracks));
+        with_runtime(|rt| rt.enqueue_back(tracks));
+        let active = self.audio.audible_state().status != PlaybackStatus::Stopped;
+        self.sync_engine_queue(active);
         self.persist_resume_queue();
     }
 
@@ -745,98 +763,171 @@ impl PlatformHost for SdlNativeHost {
         context_subtitle: Option<&str>,
         invalidate_lookahead: bool,
     ) {
-        with_bridge(|b| {
-            b.set_ordered_queue(
+        with_runtime(|rt| {
+            rt.set_ordered_queue(
                 tracks.to_vec(),
                 current_idx,
                 context_subtitle.map(str::to_owned),
             );
         });
-        if invalidate_lookahead && !tracks.is_empty() {
-            c_audio_invalidate_lookahead();
+        let active = self.audio.audible_state().status != PlaybackStatus::Stopped;
+        if active || invalidate_lookahead {
+            self.sync_engine_queue(true);
+        } else {
+            self.sync_engine_queue(false);
         }
         self.persist_resume_queue();
     }
 
     fn active_queue_snapshot(&self) -> Option<(Vec<TrackItem>, usize, u32, bool, Option<String>)> {
-        let c_elapsed = c_audio_get_track_status().map(|s| s.elapsed_ms);
-        let (tracks, cur_idx, shuf, ctx) = with_bridge(|b| {
-            let ordered: Vec<TrackItem> = b
+        let snap = self.audio.audible_state();
+        let live_elapsed = (snap.status != PlaybackStatus::Stopped).then_some(snap.audible_elapsed_ms);
+        let (tracks, cur_idx, shuf, ctx) = with_runtime(|rt| {
+            let ordered: Vec<TrackItem> = rt
                 .order
                 .iter()
-                .filter_map(|&phys| b.tracks.get(phys).cloned())
+                .filter_map(|&phys| rt.tracks.get(phys).cloned())
                 .collect();
             let cur = if ordered.is_empty() {
                 0
             } else {
-                b.cursor.min(ordered.len() - 1)
+                rt.cursor.min(ordered.len() - 1)
             };
-            (ordered, cur, b.shuffle, b.queue_context.clone())
+            (ordered, cur, rt.shuffle, rt.queue_context.clone())
         });
         if tracks.is_empty() {
             return None;
         }
-        let elapsed = c_elapsed
+        let elapsed = live_elapsed
             .or_else(|| load_resume_queue(&self.paths).map(|r| r.elapsed_ms))
             .unwrap_or(0);
         Some((tracks, cur_idx, elapsed, shuf, ctx))
     }
 
     fn set_playing(&mut self, playing: bool) {
-        let raw = c_audio_status();
+        let st = self.audio.audible_state().status;
         if playing {
-            if (raw & 1) != 0 && (raw & 2) != 0 {
-                c_audio_resume();
-            } else if (raw & 1) == 0 {
-                let resume_ms = load_resume_queue(&self.paths)
-                    .map(|r| r.elapsed_ms)
-                    .unwrap_or(0);
-                let _ = c_audio_play_current(resume_ms);
+            match st {
+                PlaybackStatus::Paused => self.audio.resume(),
+                PlaybackStatus::Stopped => {
+                    let resume_ms = load_resume_queue(&self.paths)
+                        .map(|r| r.elapsed_ms)
+                        .unwrap_or(0);
+                    let cur_ord = with_runtime(|rt| {
+                        (!rt.order.is_empty()).then_some(rt.cursor.min(rt.order.len() - 1))
+                    });
+                    if let Some(ord) = cur_ord {
+                        self.sync_engine_queue(false);
+                        self.audio.play_index(ord, resume_ms);
+                    }
+                }
+                PlaybackStatus::Playing => {}
             }
-        } else if (raw & 1) != 0 && (raw & 2) == 0 {
-            c_audio_pause();
+        } else if st == PlaybackStatus::Playing {
+            self.audio.pause();
             self.persist_resume_queue();
         }
     }
 
     fn stop(&mut self) {
         self.persist_resume_queue();
-        c_audio_stop();
+        self.audio.stop();
+        notify_audible_track_stopped();
     }
 
-    fn next_track(&mut self, quick_cut: bool) {
-        c_audio_next(quick_cut);
-        self.persist_resume_queue();
+    fn next_track(&mut self, _quick_cut: bool) {
+        let step_target = with_runtime(|rt| {
+            let next_ord = rt.resolve_steps(1, true)?;
+            rt.cursor = next_ord;
+            Some((next_ord, rt.current_track().cloned(), rt.current_track_id()))
+        });
+        if let Some((next_ord, trk_opt, tid)) = step_target {
+            self.audio.play_index(next_ord, 0);
+            if let Some(ref trk) = trk_opt {
+                notify_audible_track_transition(tid, trk, 0);
+            }
+            self.persist_resume_queue();
+        } else {
+            self.stop();
+        }
     }
 
     fn prev_track(&mut self) {
-        c_audio_prev();
-        self.persist_resume_queue();
+        let step_target = with_runtime(|rt| {
+            let prev_ord = rt.resolve_steps(-1, true).unwrap_or(0);
+            if rt.order.is_empty() {
+                None
+            } else {
+                rt.cursor = prev_ord.min(rt.order.len() - 1);
+                Some((rt.cursor, rt.current_track().cloned(), rt.current_track_id()))
+            }
+        });
+        if let Some((prev_ord, trk_opt, tid)) = step_target {
+            self.audio.play_index(prev_ord, 0);
+            if let Some(ref trk) = trk_opt {
+                notify_audible_track_transition(tid, trk, 0);
+            }
+            self.persist_resume_queue();
+        }
     }
 
     fn seek_ms(&mut self, pos_ms: u32) {
-        c_audio_seek_ms(pos_ms);
+        let snap = self.audio.audible_state();
+        if snap.status != PlaybackStatus::Stopped && snap.track_id != 0 {
+            with_runtime(|rt| {
+                if let Some(ord) = rt
+                    .order
+                    .iter()
+                    .position(|&phys| rt.track_ids.get(phys).copied() == Some(snap.track_id))
+                {
+                    rt.cursor = ord;
+                }
+            });
+        }
+        self.audio.seek_ms(pos_ms);
     }
 
-    fn set_seek_motor_dir(&mut self, dir: i8, active: bool) {
-        c_audio_set_ff_rewind_dir(dir, active);
+    fn set_seek_motor_dir(&mut self, dir: i8, _active: bool) {
+        self.audio.set_scrubbing(dir);
     }
 
     fn set_volume_ddb(&mut self, ddb: i32) {
-        c_audio_set_volume_ddb(ddb);
+        self.last_volume_ddb = ddb;
+        let (vl, vr) = compute_stereo_volume_ddb(
+            self.last_volume_ddb,
+            self.last_volume_limit_ddb,
+            self.last_balance_pct,
+        );
+        self.audio.set_volume_ddb(vl, vr);
     }
 
     fn apply_dsp(&mut self, settings: &UipodSettings) {
-        let shuf = with_bridge(|b| {
-            b.repeat_mode = settings.repeat_mode.min(2);
-            b.shuffle
+        self.last_volume_ddb = settings.volume_ddb;
+        self.last_volume_limit_ddb = settings.volume_limit_ddb;
+        self.last_balance_pct = settings.dsp.balance_pct;
+
+        let new_rep = settings.repeat_mode.min(2);
+        let rep_changed = with_runtime(|rt| {
+            let ch = rt.repeat_mode != new_rep;
+            rt.repeat_mode = new_rep;
+            ch
         });
-        let params = UipodLegacyDspParams::from_settings(settings, shuf);
-        c_audio_apply_dsp(&params);
+        if rep_changed {
+            let active = self.audio.audible_state().status != PlaybackStatus::Stopped;
+            self.sync_engine_queue(active);
+        }
+
+        let (vl, vr) = compute_stereo_volume_ddb(
+            self.last_volume_ddb,
+            self.last_volume_limit_ddb,
+            self.last_balance_pct,
+        );
+        self.audio.set_volume_ddb(vl, vr);
+        self.audio.apply_dsp(settings.dsp, Some(settings.eq_bands));
     }
 
     fn trigger_menu_click(&mut self) {
-        c_audio_trigger_click();
+        self.audio.trigger_menu_click();
     }
 
     // ---- `.nsf` Chiptunes ----
@@ -846,15 +937,15 @@ impl PlatformHost for SdlNativeHost {
     }
 
     fn set_nsf_mute_mask(&mut self, mask: u16) {
-        set_nsf_channel_mute_mask(mask);
+        self.audio.set_nsf_mute_mask(mask);
     }
 
     fn get_nsf_chip_flags(&self) -> Option<ChipFlags> {
         if let Some(flags) = get_nsf_active_chip_flags() {
             return Some(flags);
         }
-        with_bridge(|b| {
-            b.current_track()
+        with_runtime(|rt| {
+            rt.current_track()
                 .filter(|t| t.is_nsf)
                 .map(|t| ChipFlags(t.nsf_chip_flags))
         })
@@ -888,7 +979,7 @@ impl PlatformHost for SdlNativeHost {
 
     fn apply_soundfont(&mut self, path: Option<&str>) -> Result<(), String> {
         let norm = path.map(str::trim).filter(|s| !s.is_empty());
-        if !c_midi_set_soundfont(norm) {
+        if !Self::apply_midi_soundfont_internal(norm) {
             return Err("Failed to load SoundFont".to_string());
         }
         self.active_soundfont = norm.map(String::from);
@@ -899,11 +990,7 @@ impl PlatformHost for SdlNativeHost {
     // ---- Chapters & Resume Bookmarks ----
 
     fn current_chapters(&mut self) -> &[ChapterTrack] {
-        let uri = c_audio_get_track_status()
-            .map(|s| c_arr_to_string(&s.path))
-            .filter(|s| !s.is_empty())
-            .or_else(|| with_bridge(|b| b.current_track().map(|t| t.uri.clone())))
-            .unwrap_or_default();
+        let uri = with_runtime(|rt| rt.current_track().map(|t| t.uri.clone())).unwrap_or_default();
         self.ensure_chapters_for(&uri);
         &self.chapters_cache
     }
@@ -977,12 +1064,12 @@ impl PlatformHost for SdlNativeHost {
     }
 
     fn list_dir(&mut self, path: &str) -> Result<Vec<FsEntry>, String> {
-        let coord = with_bridge(|b| Arc::clone(&b.lib_coord));
+        let coord = with_runtime(|rt| Arc::clone(&rt.lib_coord));
         list_directory(path, &coord)
     }
 
     fn collect_folder_tracks(&mut self, path: &str) -> Vec<TrackItem> {
-        let coord = with_bridge(|b| Arc::clone(&b.lib_coord));
+        let coord = with_runtime(|rt| Arc::clone(&rt.lib_coord));
         let snap = coord.snapshot();
         if let Some(uris) = snap.folder_music_paths(path, false, 50_000, 1) {
             if !uris.is_empty() {
@@ -1006,13 +1093,13 @@ impl PlatformHost for SdlNativeHost {
     }
 
     fn rename_path(&mut self, path: &str, new_name: &str) -> Result<String, String> {
-        let coord = with_bridge(|b| Arc::clone(&b.lib_coord));
+        let coord = with_runtime(|rt| Arc::clone(&rt.lib_coord));
         self.art_cache.clear();
         rename_fs_path_with_cascade(&self.paths, &coord, path, new_name)
     }
 
     fn delete_path(&mut self, path: &str) -> Result<(), String> {
-        let coord = with_bridge(|b| Arc::clone(&b.lib_coord));
+        let coord = with_runtime(|rt| Arc::clone(&rt.lib_coord));
         self.art_cache.clear();
         delete_fs_path_with_cascade(&coord, path)
     }
@@ -1049,6 +1136,37 @@ impl PlatformHost for SdlNativeHost {
             let lbl = if alb.is_empty() { "Unknown Album" } else { alb };
             if !out.iter().any(|s: &String| s == lbl) {
                 out.push(lbl.to_string());
+            }
+        }
+        out
+    }
+
+    fn library_artist_albums(&mut self, artist: &str) -> Vec<ArtistAlbumItem> {
+        let merged = ensure_merged_view_lock_free();
+        let eff_artist = if artist == "Unknown Artist"
+            && !merged
+                .artists(CAT_MUSIC)
+                .iter()
+                .any(|(a, _)| *a == "Unknown Artist")
+        {
+            ""
+        } else {
+            artist
+        };
+        let mut out: Vec<ArtistAlbumItem> = Vec::new();
+        for (alb, year, track_count) in merged.artist_albums_detailed(CAT_MUSIC, eff_artist) {
+            let lbl = if alb.is_empty() { "Unknown Album" } else { alb };
+            if let Some(existing) = out.iter_mut().find(|x| x.title == lbl) {
+                existing.track_count += track_count;
+                if year > existing.year {
+                    existing.year = year;
+                }
+            } else {
+                out.push(ArtistAlbumItem {
+                    title: lbl.to_string(),
+                    year,
+                    track_count,
+                });
             }
         }
         out
@@ -1182,16 +1300,15 @@ impl PlatformHost for SdlNativeHost {
     }
 
     fn poll_background_task(&mut self) -> Option<BackgroundTaskStatus> {
-        // 1. Drain C-bridge HUD progress & toasts first
-        if let Some(toast) = with_bridge(|b| {
-            if b.pending_toasts.is_empty() {
+        if let Some(toast) = with_runtime(|rt| {
+            if rt.pending_toasts.is_empty() {
                 None
             } else {
-                Some(b.pending_toasts.remove(0))
+                Some(rt.pending_toasts.remove(0))
             }
         }) {
             return Some(BackgroundTaskStatus {
-                id: "c_toast".to_string(),
+                id: "host_toast".to_string(),
                 title: String::new(),
                 detail: String::new(),
                 progress: Some(1.0),
@@ -1200,35 +1317,35 @@ impl PlatformHost for SdlNativeHost {
             });
         }
 
-        if let Some(op) = with_bridge(|b| {
-            if b.pending_hud_ops.is_empty() {
+        if let Some(op) = with_runtime(|rt| {
+            if rt.pending_hud_ops.is_empty() {
                 None
             } else {
-                Some(b.pending_hud_ops.remove(0))
+                Some(rt.pending_hud_ops.remove(0))
             }
         }) {
             return match op {
-                BridgeHudOp::Begin {
+                RuntimeHudOp::Begin {
                     handle,
                     title,
                     detail,
                     progress,
                 }
-                | BridgeHudOp::Update {
+                | RuntimeHudOp::Update {
                     handle,
                     title,
                     detail,
                     progress,
                 } => Some(BackgroundTaskStatus {
-                    id: format!("c_hud_{handle}"),
+                    id: format!("host_hud_{handle}"),
                     title,
                     detail,
                     progress,
                     finished: false,
                     completion_toast: None,
                 }),
-                BridgeHudOp::End { handle } => Some(BackgroundTaskStatus {
-                    id: format!("c_hud_{handle}"),
+                RuntimeHudOp::End { handle } => Some(BackgroundTaskStatus {
+                    id: format!("host_hud_{handle}"),
                     title: String::new(),
                     detail: String::new(),
                     progress: Some(1.0),
@@ -1238,8 +1355,7 @@ impl PlatformHost for SdlNativeHost {
             };
         }
 
-        // 2. Check `uipod-library` background scanner progress & lock-free generation bumps
-        let (prog, cur_gen) = with_bridge(|b| (b.lib_coord.progress(), b.lib_coord.generation()));
+        let (prog, cur_gen) = with_runtime(|rt| (rt.lib_coord.progress(), rt.lib_coord.generation()));
         if prog.is_scanning {
             self.scan_was_running = true;
             let frac = if prog.total_files > 0 {
@@ -1259,7 +1375,7 @@ impl PlatformHost for SdlNativeHost {
             let was_running = self.scan_was_running;
             self.scan_was_running = false;
             self.last_observed_lib_gen = cur_gen;
-            let total = with_bridge(|b| b.lib_coord.snapshot().music_count());
+            let total = with_runtime(|rt| rt.lib_coord.snapshot().music_count());
             return Some(BackgroundTaskStatus {
                 id: "library_rescan".to_string(),
                 title: "Scanning Library".to_string(),
@@ -1274,7 +1390,6 @@ impl PlatformHost for SdlNativeHost {
             });
         }
 
-        // 3. Check streaming / scrobble background tasks
         self.services.poll_background_task()
     }
 
@@ -1285,7 +1400,7 @@ impl PlatformHost for SdlNativeHost {
     }
 
     fn playlist_tracks(&mut self, playlist_id: &str) -> Vec<TrackItem> {
-        let coord = with_bridge(|b| Arc::clone(&b.lib_coord));
+        let coord = with_runtime(|rt| Arc::clone(&rt.lib_coord));
         load_playlist_tracks(playlist_id, &coord)
     }
 
@@ -1298,7 +1413,7 @@ impl PlatformHost for SdlNativeHost {
         playlist_id: &str,
         track: &TrackItem,
     ) -> Result<(), String> {
-        let coord = with_bridge(|b| Arc::clone(&b.lib_coord));
+        let coord = with_runtime(|rt| Arc::clone(&rt.lib_coord));
         add_track_to_local_playlist(playlist_id, track, &coord)
     }
 
@@ -1307,7 +1422,7 @@ impl PlatformHost for SdlNativeHost {
         playlist_id: &str,
         idx: usize,
     ) -> Result<(), String> {
-        let coord = with_bridge(|b| Arc::clone(&b.lib_coord));
+        let coord = with_runtime(|rt| Arc::clone(&rt.lib_coord));
         remove_track_from_local_playlist(playlist_id, idx, &coord)
     }
 
@@ -1370,6 +1485,22 @@ impl PlatformHost for SdlNativeHost {
         self.services.enqueue_download(id, title)
     }
 
+    fn offline_pin_batch(&mut self, items: &[(String, String)]) -> usize {
+        self.services.enqueue_download_batch(items)
+    }
+
+    fn remove_offline_copy(&mut self, uri: &str) -> bool {
+        self.services.remove_offline_copy(uri)
+    }
+
+    fn offline_download_progress(&self) -> Option<(u32, u32)> {
+        self.services.offline_download_progress()
+    }
+
+    fn cancel_all_downloads(&mut self) -> usize {
+        self.services.cancel_all_active_downloads()
+    }
+
     fn list_movies(&mut self) -> Vec<VideoItem> {
         let mut items = Vec::new();
         let folders = load_library_folders(&self.paths, 3);
@@ -1406,7 +1537,11 @@ impl PlatformHost for SdlNativeHost {
                             .is_some_and(|n| !n.starts_with('.'))
                 })
                 .collect();
-            dirs.sort_by(|a, b| a.to_string_lossy().to_lowercase().cmp(&b.to_string_lossy().to_lowercase()));
+            dirs.sort_by(|a, b| {
+                a.to_string_lossy()
+                    .to_lowercase()
+                    .cmp(&b.to_string_lossy().to_lowercase())
+            });
             for show_dir in dirs {
                 let eps = collect_local_videos(&[show_dir.to_string_lossy().into_owned()]);
                 if eps.is_empty() {
@@ -1456,7 +1591,11 @@ impl PlatformHost for SdlNativeHost {
                             .is_some_and(|n| !n.starts_with('.'))
                 })
                 .collect();
-            subdirs.sort_by(|a, b| a.to_string_lossy().to_lowercase().cmp(&b.to_string_lossy().to_lowercase()));
+            subdirs.sort_by(|a, b| {
+                a.to_string_lossy()
+                    .to_lowercase()
+                    .cmp(&b.to_string_lossy().to_lowercase())
+            });
             for sdir in subdirs {
                 let eps = collect_local_videos(&[sdir.to_string_lossy().into_owned()]);
                 if !eps.is_empty() {
@@ -1505,7 +1644,11 @@ impl PlatformHost for SdlNativeHost {
                             .is_some_and(|ext| is_video_ext(&ext.to_ascii_lowercase()))
                 })
                 .collect();
-            files.sort_by(|a, b| a.to_string_lossy().to_lowercase().cmp(&b.to_string_lossy().to_lowercase()));
+            files.sort_by(|a, b| {
+                a.to_string_lossy()
+                    .to_lowercase()
+                    .cmp(&b.to_string_lossy().to_lowercase())
+            });
             for (idx, p) in files.into_iter().enumerate() {
                 let title = p
                     .file_stem()
@@ -1685,13 +1828,12 @@ impl PlatformHost for SdlNativeHost {
     }
 
     fn set_brightness_pct(&mut self, pct: u8) {
-        // Map `10..=100%` onto TrimUI Brick's `1..=17` backlight steps
         let step = (((pct.clamp(10, 100) as i32 - 10) * 16 + 45) / 90 + 1).clamp(1, 17);
-        c_hw_set_brightness(step);
+        hw_set_brightness(step);
     }
 
     fn cpu_freq_khz(&self) -> i32 {
-        c_hw_cpu_get_khz()
+        hw_cpu_get_khz()
     }
 
     fn set_cpu_freq_khz(&mut self, khz: i32) {
@@ -1704,7 +1846,7 @@ impl PlatformHost for SdlNativeHost {
                 .find(|&k| k > 0 && k >= khz)
                 .unwrap_or(2_000_000)
         };
-        c_hw_cpu_set_khz(valid_khz);
+        hw_cpu_set_khz(valid_khz);
     }
 
     fn charge_limit_pct(&self) -> Option<u8> {
@@ -1712,8 +1854,8 @@ impl PlatformHost for SdlNativeHost {
     }
 
     fn cycle_charge_limit(&mut self, dir: i8) {
-        c_hw_charge_limit_cycle(dir);
-        self.cached_charge_limit = c_hw_charge_limit_pct();
+        hw_charge_limit_cycle(dir);
+        self.cached_charge_limit = hw_charge_limit_pct();
     }
 
     fn usb_mtp_active(&self) -> bool {

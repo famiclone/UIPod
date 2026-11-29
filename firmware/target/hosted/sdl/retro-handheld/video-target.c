@@ -12,8 +12,9 @@
 #include <string.h>
 #include <SDL.h>
 #include "config.h"
-#include "uipod_legacy_audio_bridge.h"
 #include "video-target.h"
+
+extern void uipod_hw_set_video_through(bool on, int overlay_rows);
 
 static bool s_video_running = false;
 
@@ -80,7 +81,7 @@ void retrohh_video_stop(void)
         (*env)->DeleteLocalRef(env, cls);
     }
     s_video_running = false;
-    sdl_gl_set_video_through(false, 0);
+    uipod_hw_set_video_through(false, 0);
 }
 
 bool retrohh_video_running(void)
@@ -185,7 +186,7 @@ void retrohh_video_set_aspect(const struct retrohh_video_info *info,
 
 void retrohh_video_set_overlay(bool video_visible, int overlay_rows)
 {
-    sdl_gl_set_video_through(video_visible, overlay_rows);
+    uipod_hw_set_video_through(video_visible, overlay_rows);
 }
 
 bool retrohh_video_set_audio_track(int track_ordinal)
@@ -242,9 +243,10 @@ bool retrohh_video_extract_subtitle_srt(const char *video_path,
 #include <SDL.h>
 
 #include "config.h"
-#include "uipod_legacy_audio_bridge.h"
-#include "video-audio.h"
 #include "video-target.h"
+
+extern void uipod_hw_get_drawable_size(int *out_w, int *out_h);
+extern void uipod_hw_set_video_through(bool on, int overlay_rows);
 
 #define PLAYER_BIN  "/usr/bin/tplayerslave"
 #define PROBE_BIN   "/usr/bin/ffprobe"
@@ -580,8 +582,10 @@ bool retrohh_video_start(const char *path, int start_ms)
     null_fd = open("/dev/null", O_WRONLY | O_CLOEXEC);   /* the player's log is very chatty */
     if (null_fd < 0)
         return false;
-    if (!video_audio_open())
-        fprintf(stderr, "video: no route for the player's sound\n");
+    /* Ensure stale SHM files are cleared so `libasound_module_pcm_uipod.so` passes
+     * straight through to ALSA `default` while `AudioEngine` holds its sink suspended. */
+    unlink("/dev/shm/uipod-video-audio");
+    unlink("/dev/shm/uipod-video-audio.wake");
     parent_pid = getpid();
     pid = fork();
     if (pid == 0)
@@ -589,7 +593,6 @@ bool retrohh_video_start(const char *path, int start_ms)
     close(null_fd);
     if (pid < 0)
     {
-        video_audio_close();
         return false;
     }
     player_pid = pid;
@@ -690,7 +693,6 @@ void retrohh_video_stop(void)
         }
     }
     remove(STATUS_FILE);
-    video_audio_close();
 }
 
 static bool json_int(const char *json, const char *key, int *value)
@@ -757,7 +759,7 @@ void retrohh_video_set_aspect(const struct retrohh_video_info *info,
     }
     screen_w = 0;
     screen_h = 0;
-    uipod_rs_host_get_drawable_size(&screen_w, &screen_h);
+    uipod_hw_get_drawable_size(&screen_w, &screen_h);
     if (screen_w <= 0 || screen_h <= 0)
     {
         screen_w = LCD_WIDTH;
@@ -781,7 +783,7 @@ void retrohh_video_set_aspect(const struct retrohh_video_info *info,
 
 void retrohh_video_set_overlay(bool video_visible, int overlay_rows)
 {
-    sdl_gl_set_video_through(video_visible, overlay_rows);
+    uipod_hw_set_video_through(video_visible, overlay_rows);
 }
 
 bool retrohh_video_set_audio_track(int track_ordinal)

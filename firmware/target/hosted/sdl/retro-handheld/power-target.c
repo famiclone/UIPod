@@ -19,28 +19,20 @@
  ****************************************************************************/
 #ifdef __ANDROID__
 #include <SDL.h>
-#include "system.h"
+#include <stdbool.h>
+#include "config.h"
 #include "power-target.h"
-#include "power.h"
-#include "powermgmt.h"
 
-#ifdef HAVE_TRIMUI_SAFE_POWEROFF
 void trimui_safe_poweroff(void) {}
-#endif
-#ifdef HAVE_TRIMUI_DEEP_SLEEP
 void trimui_deep_sleep(void) {}
-#endif
+
+void retrohh_power_init(void) {}
 
 bool charging_state(void)
 {
     int pct = -1;
     SDL_PowerState st = SDL_GetPowerInfo(NULL, &pct);
     return st == SDL_POWERSTATE_CHARGING || st == SDL_POWERSTATE_CHARGED;
-}
-
-unsigned int power_input_status(void)
-{
-    return charging_state() ? POWER_INPUT_USB_CHARGER : POWER_INPUT_NONE;
 }
 
 bool retrohh_usb_host_connected(void)
@@ -53,6 +45,11 @@ unsigned int power_get_battery_capacity(void)
     int pct = -1;
     (void)SDL_GetPowerInfo(NULL, &pct);
     return (pct >= 0 && pct <= 100) ? (unsigned int)pct : 100U;
+}
+
+int power_get_battery_capacity_int(void)
+{
+    return (int)power_get_battery_capacity();
 }
 
 int  retrohh_cpu_get_choice(void)    { return 0; }
@@ -68,52 +65,56 @@ void retrohh_charge_limit_cycle(int dir)   { (void)dir; }
 
 #else /* !__ANDROID__ */
 
-#include <sys/types.h>
-#include <sys/wait.h>
 #include <fcntl.h>
-#include <string.h>
-#include <unistd.h>
+#include <pthread.h>
+#include <stdbool.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
+#include <sys/types.h>
+#include <sys/wait.h>
+#include <time.h>
+#include <unistd.h>
 
-#include "system.h"
+#include "config.h"
 #include "power-target.h"
-#include "power.h"
-#include "powermgmt.h"
-#include "panic.h"
 #include "sysfs.h"
-#include "uipod_legacy_audio_bridge.h"
 
-#include "tick.h"
-#include "kernel.h"      /* sleep(), HZ                 */
-#include "thread.h"      /* create_thread() for the charge-limit poll */
+#ifndef POWER_INPUT_NONE
+#define POWER_INPUT_NONE        0x00
+#define POWER_INPUT_USB_CHARGER 0x04
+#endif
 
-#ifdef HAVE_TRIMUI_SAFE_POWEROFF
-/* The NextUI/MinUI launcher runs poweroff_next (safe AXP2202 PMIC shutdown:
- * kill SD users -> sync -> unmount -> PMIC off) when it finds this flag after
- * a pak exits. So just drop the flag; the real poweroff happens once we quit. */
+extern bool uipod_hw_is_headless(void);
+
+static uint64_t monotonic_ms(void)
+{
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) == 0)
+    {
+        uint64_t ms = (uint64_t)ts.tv_sec * 1000ULL + (uint64_t)(ts.tv_nsec / 1000000L);
+        return ms ? ms : 1ULL;
+    }
+    return 1ULL;
+}
+
 void trimui_safe_poweroff(void)
 {
     int fd = open("/tmp/poweroff", O_WRONLY | O_CREAT, 0644);
     if (fd >= 0)
         close(fd);
 }
-#endif
 
-#ifdef HAVE_TRIMUI_DEEP_SLEEP
-/* Run NextUI's own `suspend` helper ($SYSTEM_PATH/bin/suspend): stops wifi/bt,
- * `echo mem > /sys/power/state`, restores on resume. Blocks until the power
- * button (the only enabled wake source) wakes the device. */
 void trimui_deep_sleep(void)
 {
     const char *sys = getenv("SYSTEM_PATH");
     char cmd[256];
     if (!sys || !*sys)
-        sys = "/mnt/SDCARD/.system/tg5040";   /* Brick default if env is bare */
+        sys = "/mnt/SDCARD/.system/tg5040";
     snprintf(cmd, sizeof cmd, "'%s/bin/suspend'", sys);
     system(cmd);
 }
-#endif
 
 static char* get_path(const char *env_key)
 {
@@ -121,26 +122,29 @@ static char* get_path(const char *env_key)
     return (p && *p) ? p : NULL;
 }
 
-/* The power thread asks for these every HZ/2, but each read is I2C to the PMIC.
- * Capacity moves ~1% in minutes; a plug-in may take a couple of seconds to show. */
-#define STATUS_REFRESH_TICKS   (3*HZ)
-#define CAPACITY_REFRESH_TICKS (10*HZ)
+#define STATUS_REFRESH_MS   3000ULL
+#define CAPACITY_REFRESH_MS 10000ULL
 
-/* True, restamping *read_at, when a reading taken then (0 = never) is due. */
-static bool refresh_due(long *read_at, long interval)
+static bool refresh_due(uint64_t *read_at, uint64_t interval_ms)
 {
-    if (*read_at && TIME_BEFORE(current_tick, *read_at + interval))
+    uint64_t now = monotonic_ms();
+    if (*read_at && now < *read_at + interval_ms)
         return false;
-    *read_at = current_tick ? current_tick : 1;
+    *read_at = now;
     return true;
 }
 
+unsigned int power_input_status(void);
+
 bool charging_state(void)
 {
-    static long read_at;
+    static uint64_t read_at;
     static bool charging;
 
-    if (refresh_due(&read_at, STATUS_REFRESH_TICKS))
+    /* Drive USB gadget (`umtprd`) edge & copy-boost tracking alongside status poll */
+    (void)power_input_status();
+
+    if (refresh_due(&read_at, STATUS_REFRESH_MS))
     {
         char buf[12] = {0};
         char *path = get_path("BATTERY_STATUS");
@@ -247,17 +251,17 @@ static void usb_copy_track(bool plugged)
 
 unsigned int power_input_status(void)
 {
-    static long read_at;
+    static uint64_t read_at;
     static int present;
 
-    if (refresh_due(&read_at, STATUS_REFRESH_TICKS))
+    if (refresh_due(&read_at, STATUS_REFRESH_MS))
     {
         char *path = get_path("POWER_STATUS");
         int now = 0;
 
         if (path)
             sysfs_get_int(path, &now);
-        if (!sdl_window_is_headless())
+        if (!uipod_hw_is_headless())
         {
             if (!now != !present)
                 usb_transfer_edge(now);
@@ -273,14 +277,14 @@ unsigned int power_input_status(void)
 }
 
 /* A computer has enumerated the USB gadget (MTP/adb): the UDC reads
- * "configured" then, never on a wall charger. Throttled to STATUS_REFRESH_TICKS
+ * "configured" then, never on a wall charger. Throttled to STATUS_REFRESH_MS
  * so callers never hammer sysfs on every frame. */
 bool retrohh_usb_host_connected(void)
 {
-    static long read_at;
+    static uint64_t read_at;
     static bool connected;
 
-    if (refresh_due(&read_at, STATUS_REFRESH_TICKS))
+    if (refresh_due(&read_at, STATUS_REFRESH_MS))
     {
         char *path = get_path("UDC_STATE");
         char state[16] = {0};
@@ -293,17 +297,22 @@ bool retrohh_usb_host_connected(void)
 
 unsigned int power_get_battery_capacity(void)
 {
-    static long read_at;
-    static int level = -1;          /* -1 = unknown, as _battery_level() reports */
+    static uint64_t read_at;
+    static int level = -1;
 
-    if (refresh_due(&read_at, CAPACITY_REFRESH_TICKS))
+    if (refresh_due(&read_at, CAPACITY_REFRESH_MS))
     {
         char *path = get_path("CAPACITY_STATUS");
 
         if (path)
             sysfs_get_int(path, &level);
     }
-    return level;
+    return (level >= 0) ? (unsigned int)level : 87U;
+}
+
+int power_get_battery_capacity_int(void)
+{
+    return (int)power_get_battery_capacity();
 }
 
 /* Trimpod: CPU frequency control (TrimUI Brick / Allwinner A133).
@@ -400,7 +409,7 @@ static int      s_applied_khz = -1; /* -1 = untouched cold-boot system governor 
 
 static void cpu_apply(void)
 {
-    if (sdl_window_is_headless())
+    if (uipod_hw_is_headless())
         return;
 
     int target_khz;
@@ -656,33 +665,33 @@ static void batt_care_tick(void)
         batt_write_reg19(cur | BATT_CHARGER_BIT);    /* dropped below: resume      */
 }
 
-static long batt_care_stack[DEFAULT_STACK_SIZE / sizeof(long)];
-static const char batt_care_thread_name[] = "battery care";
+static bool s_batt_thread_started = false;
 
-static void batt_care_thread(void)
+static void *batt_care_thread(void *arg)
 {
-    while (1)
+    (void)arg;
+    for (;;)
     {
-        sleep(HZ * BATT_POLL_SECONDS);
+        struct timespec req = { .tv_sec = BATT_POLL_SECONDS, .tv_nsec = 0 };
+        while (nanosleep(&req, &req) != 0)
+        {
+        }
         batt_care_tick();
     }
+    return NULL;
 }
 
-/* Called once at startup (apps/main.c, RETRO_HANDHELD). Decides ownership for
- * the whole session: defer to the daemon if present, else probe the hardware
- * and -- only if usable -- start the poll thread. */
 void retrohh_charge_limit_init(void)
 {
     batt_load_target();
 
     if (batt_daemon_running())
     {
-        batt_locked = true;          /* daemon owns charging -> hide our row */
+        batt_locked = true;
         batt_available = false;
-        return;                      /* never start the loop -- daemon owns it */
+        return;
     }
 
-    /* Need a root-writable regmap + readable capacity, or the feature can't run. */
     if (access(BATT_REGS, W_OK) != 0 || access(BATT_CAP_FILE, R_OK) != 0)
     {
         batt_available = false;
@@ -690,16 +699,26 @@ void retrohh_charge_limit_init(void)
     }
     batt_available = true;
 
-    /* Self-heal: start from charging-enabled (clears any "off" left stranded by a
-     * prior hard force-off / crash that skipped launch.sh), then re-apply the
-     * saved cap on top.  So simply relaunching Trimpod fixes a stranded charger. */
     batt_restore_charger();
     if (batt_target < BATT_OFF)
-        batt_care_tick();            /* re-apply the saved cap immediately */
+        batt_care_tick();
 
-    create_thread(batt_care_thread, batt_care_stack, sizeof batt_care_stack,
-                  0, batt_care_thread_name
-                  IF_PRIO(, PRIORITY_BACKGROUND) IF_COP(, CPU));
+    if (!s_batt_thread_started)
+    {
+        pthread_t tid;
+        pthread_attr_t attr;
+        pthread_attr_init(&attr);
+        pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+        if (pthread_create(&tid, &attr, batt_care_thread, NULL) == 0)
+            s_batt_thread_started = true;
+        pthread_attr_destroy(&attr);
+    }
+}
+
+void retrohh_power_init(void)
+{
+    retrohh_cpu_apply_saved();
+    retrohh_charge_limit_init();
 }
 
 /* Menu hooks (power_menu.c). The row is hidden entirely when the daemon owns

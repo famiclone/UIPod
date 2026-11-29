@@ -19,6 +19,11 @@ uipod-dj = { path = "../../crates/uipod-dj" }
 uipod-track-intel = { path = "../../crates/uipod-track-intel" }
 uipod-plugin-sdk = { path = "../../crates/uipod-plugin-sdk" }
 uipod-ebook = { path = "../../crates/uipod-ebook" }
+solitaire = { package = "uipod-plugin-solitaire", path = "../../plugins/solitaire" }
+chess = { package = "uipod-plugin-chess", path = "../../plugins/chess" }
+sudoku = { package = "uipod-plugin-sudoku", path = "../../plugins/sudoku" }
+nonogram = { package = "uipod-plugin-nonogram", path = "../../plugins/nonogram" }
+mahjong = { package = "uipod-plugin-mahjong", path = "../../plugins/mahjong" }
 wasm-bindgen = "0.2"
 web-sys = { version = "0.3", features = [
     "HtmlCanvasElement",

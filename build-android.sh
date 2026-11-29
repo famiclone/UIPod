@@ -180,6 +180,8 @@ if [ ! -f "$BUILD_DIR/Makefile" ] || \
    ! grep -q -- "-Wl,-u,SDL_main" "$BUILD_DIR/Makefile" || \
    grep -q "recorder:gui" "$BUILD_DIR/Makefile" || \
    grep -q "apps/main.o" "$BUILD_DIR/make.dep" 2>/dev/null || \
+   grep -q "HAVE_SIGALTSTACK_THREADS" "$BUILD_DIR/autoconf.h" 2>/dev/null || \
+   grep -q "playback.o" "$BUILD_DIR/make.dep" 2>/dev/null || \
    ! grep -q "$ANDROID_DEPS_DIR" "$BUILD_DIR/Makefile"; then
   rm -rf "$BUILD_DIR/apps" "$BUILD_DIR/firmware" "$BUILD_DIR/lang" "$BUILD_DIR/bitmaps" "$BUILD_DIR/lib/skin_parser" "$BUILD_DIR/Makefile" "$BUILD_DIR/autoconf.h" "$BUILD_DIR/make.dep"
   (
@@ -243,7 +245,12 @@ for pl_so in "$ROOT/target/aarch64-linux-android/release/libbrick_breaker.so" \
              "$ROOT/target/aarch64-linux-android/release/libstopwatch.so" \
              "$ROOT/target/aarch64-linux-android/release/libtext_viewer.so" \
              "$ROOT/target/aarch64-linux-android/release/liblcd_plasma.so" \
-             "$ROOT/target/aarch64-linux-android/release/libdj_mixer.so"; do
+             "$ROOT/target/aarch64-linux-android/release/libdj_mixer.so" \
+             "$ROOT/target/aarch64-linux-android/release/libsolitaire.so" \
+             "$ROOT/target/aarch64-linux-android/release/libchess.so" \
+             "$ROOT/target/aarch64-linux-android/release/libsudoku.so" \
+             "$ROOT/target/aarch64-linux-android/release/libnonogram.so" \
+             "$ROOT/target/aarch64-linux-android/release/libmahjong.so"; do
   pl_base="$(basename "$pl_so" .so)"
   pl_name="${pl_base#lib}"
   cp "$pl_so" "$APK_WORK/lib/arm64-v8a/libuipod_plugin_${pl_name}.so"

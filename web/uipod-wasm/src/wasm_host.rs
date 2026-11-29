@@ -9,11 +9,11 @@ use uipod_codecs::{
     get_nsf_endless_loop, set_nsf_channel_mute_mask, set_nsf_endless_loop,
 };
 use uipod_core::{
-    fmt_ms, AudioSinkKind, AudioTelemetry, BackgroundTaskStatus, DownloadRow, EqBandSetting,
-    EqPresetItem, FsEntry, FsEntryKind, InProcessPluginStep, LastFmState, LibrarySongFilter,
-    ListenBrainzState, MediaSource, PlatformHost, PlaylistSummary, PluginListEntry, Screen,
-    ServerConfig, SoundFontEntry, TrackItem, TvEpisodeItem, TvSeasonItem, TvShowItem, UIPodApp,
-    UipodSettings, VideoItem, VideoPlaybackState,
+    fmt_ms, ArtistAlbumItem, AudioSinkKind, AudioTelemetry, BackgroundTaskStatus, DownloadRow,
+    EqBandSetting, EqPresetItem, FsEntry, FsEntryKind, InProcessPluginStep, LastFmState,
+    LibrarySongFilter, ListenBrainzState, MediaSource, PlatformHost, PlaylistSummary,
+    PluginListEntry, Screen, ServerConfig, SoundFontEntry, TrackItem, TvEpisodeItem, TvSeasonItem,
+    TvShowItem, UIPodApp, UipodSettings, VideoItem, VideoPlaybackState,
 };
 use uipod_nsf::{ChipFlags, SubtrackUri};
 use uipod_ui::{HeaderState, PlayMode, ThemeColors, UiEngine};
@@ -152,6 +152,7 @@ pub struct WasmHost {
     pub reader_prefs: uipod_ebook::ReaderPrefs,
     pub reader_bookmarks: HashMap<String, usize>,
     pub user_books: Vec<UserBookEntry>,
+    pub plugin_saves: HashMap<&'static str, Vec<u8>>,
 }
 
 impl Default for WasmHost {
@@ -245,6 +246,7 @@ impl WasmHost {
             reader_prefs: uipod_ebook::ReaderPrefs::default(),
             reader_bookmarks: HashMap::new(),
             user_books: Vec::new(),
+            plugin_saves: HashMap::new(),
         }
     }
 
@@ -257,6 +259,32 @@ impl WasmHost {
             self.dur_ms = dur_ms;
         }
         self.pos_ms = pos_ms;
+    }
+
+    fn save_active_puzzle_if_any(&mut self, force: bool) {
+        match self.active_plugin {
+            Some(ActivePlugin::Solitaire(ref mut g)) if force || g.dirty_save => {
+                g.dirty_save = false;
+                self.plugin_saves.insert("solitaire", g.inner.serialize());
+            }
+            Some(ActivePlugin::Chess(ref mut g)) if force || g.dirty_save => {
+                g.dirty_save = false;
+                self.plugin_saves.insert("chess", g.inner.serialize());
+            }
+            Some(ActivePlugin::Sudoku(ref mut g)) if force || g.dirty_save => {
+                g.dirty_save = false;
+                self.plugin_saves.insert("sudoku", g.inner.serialize());
+            }
+            Some(ActivePlugin::Nonogram(ref mut g)) if force || g.dirty_save => {
+                g.dirty_save = false;
+                self.plugin_saves.insert("nonogram", g.inner.serialize());
+            }
+            Some(ActivePlugin::Mahjong(ref mut g)) if force || g.dirty_save => {
+                g.dirty_save = false;
+                self.plugin_saves.insert("mahjong", g.inner.serialize());
+            }
+            _ => {}
+        }
     }
 
     pub fn tick(&mut self, dt_sec: f32, uk: bool) {
@@ -940,6 +968,7 @@ impl PlatformHost for WasmHost {
         AudioTelemetry {
             playing: self.audio_playing,
             paused: !self.audio_playing && self.has_resumable,
+            is_buffering: false,
             pos_ms: self.pos_ms,
             dur_ms: self.dur_ms.max(t.duration_ms),
             seek_gen: self.seek_gen,
@@ -1566,6 +1595,22 @@ impl PlatformHost for WasmHost {
         out
     }
 
+    fn library_artist_albums(&mut self, artist: &str) -> Vec<ArtistAlbumItem> {
+        let mut out: Vec<ArtistAlbumItem> = Vec::new();
+        for (_, t) in self.visible_tracks_iter().filter(|(_, t)| !t.is_sfx && t.artist == artist) {
+            if let Some(existing) = out.iter_mut().find(|a| a.title == t.album) {
+                existing.track_count += 1;
+            } else {
+                out.push(ArtistAlbumItem {
+                    title: t.album.clone(),
+                    year: 0,
+                    track_count: 1,
+                });
+            }
+        }
+        out
+    }
+
     fn library_genres(&mut self) -> Vec<String> {
         let mut out = Vec::new();
         for (_, t) in self.visible_tracks_iter().filter(|(_, t)| !t.is_sfx) {
@@ -1982,6 +2027,69 @@ impl PlatformHost for WasmHost {
             .retain(|d| !matches!(d.state, uipod_core::DownloadItemState::Done));
     }
 
+    fn offline_pin_batch(&mut self, items: &[(String, String)]) -> usize {
+        let mut added = 0usize;
+        for (uri, title) in items {
+            if self.downloads.iter().any(|d| d.id == *uri) {
+                continue;
+            }
+            let state = if self
+                .downloads
+                .iter()
+                .any(|d| matches!(d.state, uipod_core::DownloadItemState::Downloading { .. }))
+            {
+                uipod_core::DownloadItemState::Queued
+            } else {
+                uipod_core::DownloadItemState::Downloading { pct: 25 }
+            };
+            self.downloads.push(DownloadRow {
+                id: uri.clone(),
+                title: title.clone(),
+                state,
+            });
+            added += 1;
+        }
+        added
+    }
+
+    fn offline_download_progress(&self) -> Option<(u32, u32)> {
+        let active_or_queued = self.downloads.iter().any(|d| {
+            matches!(
+                d.state,
+                uipod_core::DownloadItemState::Downloading { .. }
+                    | uipod_core::DownloadItemState::Queued
+            )
+        });
+        if !active_or_queued {
+            return None;
+        }
+        let total = self.downloads.len() as u32;
+        let done = self
+            .downloads
+            .iter()
+            .filter(|d| matches!(d.state, uipod_core::DownloadItemState::Done))
+            .count() as u32;
+        Some((done, total))
+    }
+
+    fn cancel_all_downloads(&mut self) -> usize {
+        let before = self.downloads.len();
+        self.downloads.retain(|d| {
+            !matches!(
+                d.state,
+                uipod_core::DownloadItemState::Downloading { .. }
+                    | uipod_core::DownloadItemState::Queued
+            )
+        });
+        before.saturating_sub(self.downloads.len())
+    }
+
+    fn remove_offline_copy(&mut self, uri: &str) -> bool {
+        let before = self.downloads.len();
+        self.downloads.retain(|d| d.id != uri);
+        self.downloads.len() < before
+    }
+
     fn lastfm_state(&self) -> LastFmState {
         LastFmState {
             enabled: self.lfm_enabled,
@@ -2147,6 +2255,41 @@ impl PlatformHost for WasmHost {
                     category: 0,
                     is_builtin_viz_demo: false,
                 },
+                PluginListEntry {
+                    id: "solitaire".into(),
+                    name_en: "Solitaire".into(),
+                    name_uk: "Пасьянс".into(),
+                    category: 0,
+                    is_builtin_viz_demo: false,
+                },
+                PluginListEntry {
+                    id: "chess".into(),
+                    name_en: "Chess".into(),
+                    name_uk: "Шахи".into(),
+                    category: 0,
+                    is_builtin_viz_demo: false,
+                },
+                PluginListEntry {
+                    id: "sudoku".into(),
+                    name_en: "Sudoku".into(),
+                    name_uk: "Судоку".into(),
+                    category: 0,
+                    is_builtin_viz_demo: false,
+                },
+                PluginListEntry {
+                    id: "nonogram".into(),
+                    name_en: "Nonograms".into(),
+                    name_uk: "Нонограми".into(),
+                    category: 0,
+                    is_builtin_viz_demo: false,
+                },
+                PluginListEntry {
+                    id: "mahjong".into(),
+                    name_en: "Mahjong".into(),
+                    name_uk: "Маджонг".into(),
+                    category: 0,
+                    is_builtin_viz_demo: false,
+                },
             ],
             1 => vec![
                 PluginListEntry {
@@ -2182,7 +2325,7 @@ impl PlatformHost for WasmHost {
     }
 
     fn rescan_plugins(&mut self) -> usize {
-        11
+        16
     }
 
     fn wasm_plugin_launch(
@@ -2210,11 +2353,31 @@ impl PlatformHost for WasmHost {
             "snake" => PluginId::Snake,
             "2048" => PluginId::Game2048,
             "brick_breaker" => PluginId::BrickBreaker,
+            "solitaire" => PluginId::Solitaire,
+            "chess" => PluginId::Chess,
+            "sudoku" => PluginId::Sudoku,
+            "nonogram" => PluginId::Nonogram,
+            "mahjong" => PluginId::Mahjong,
             "stopwatch" => PluginId::Stopwatch,
             "dj_mixer" => PluginId::DjMixer,
-            "text_viewer" => return self.wasm_plugin_launch_about(uk),
+            "text_viewer" | "about" => return self.wasm_plugin_launch_about(uk),
             _ => return false,
         };
+        if let Some((save_key, p_id)) = match pid {
+            PluginId::Solitaire => Some(("solitaire", pid)),
+            PluginId::Chess => Some(("chess", pid)),
+            PluginId::Sudoku => Some(("sudoku", pid)),
+            PluginId::Nonogram => Some(("nonogram", pid)),
+            PluginId::Mahjong => Some(("mahjong", pid)),
+            _ => None,
+        } {
+            let seed = (self.pos_ms as u64).wrapping_mul(0x9E37_79B9) ^ 0xCAFE_1234;
+            let saved = self.plugin_saves.get(save_key).map(Vec::as_slice);
+            if let Some(pl) = ActivePlugin::launch_puzzle(p_id, saved, seed) {
+                self.active_plugin = Some(pl);
+                return true;
+            }
+        }
         if pid == PluginId::MusicQuiz {
             self.pre_quiz_snapshot = Some(WasmPreQuizSnapshot {
                 queue: self.active_queue.clone(),
@@ -2306,11 +2469,15 @@ impl PlatformHost for WasmHost {
 
         match act {
             PluginAction::Exit => {
+                self.save_active_puzzle_if_any(true);
                 self.active_plugin = None;
                 self.restore_pre_quiz_snapshot_if_any();
                 InProcessPluginStep::Exit
             }
-            PluginAction::Click => InProcessPluginStep::Click,
+            PluginAction::Click => {
+                self.save_active_puzzle_if_any(false);
+                InProcessPluginStep::Click
+            }
             PluginAction::PlayTrackAt(idx, pos_ms) => {
                 if let Some(ref mut snap) = self.pre_quiz_snapshot {
                     snap.mutated_by_preview = true;
@@ -2426,6 +2593,7 @@ impl PlatformHost for WasmHost {
 
     fn wasm_plugin_force_close(&mut self) {
         self.sync_reader_persistence();
+        self.save_active_puzzle_if_any(true);
         if let Some(ActivePlugin::DjMixer(ref d)) = self.active_plugin {
             let (t_idx, p_ms, play) = d.promoted_exit_state();
             crate::plugins::with_wasm_manual_dj(|c| c.reset_session());
