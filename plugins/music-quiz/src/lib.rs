@@ -1125,7 +1125,14 @@ fn run_music_quiz(ctx: &mut HostContext, _file: Option<&Path>) -> i32 {
             break;
         }
 
-        if inp.menu_requested {
+        if inp.suspend_to_menu() {
+            save_state(ctx, save);
+            if summary_popup.open {
+                continue;
+            }
+        }
+        if inp.menu_requested || inp.suspend_to_menu() {
+            save_state(ctx, save);
             match run_pause_menu(ctx, &mut save, &mut round.started_ms) {
                 Some(false) => continue,
                 Some(true) => {

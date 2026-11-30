@@ -35,4 +35,7 @@ pub use decoder::{
 #[cfg(not(target_arch = "wasm32"))]
 pub use engine::{AudioCmd, AudioEngine, RenderCore, SharedEngineBridge, StreamPrepareFn};
 #[cfg(not(target_arch = "wasm32"))]
-pub use sink::{AudioSink, NullTestSink, VisualizerTapRing};
+pub use sink::{
+    compute_bg_sw_gains_ddb, AudioSink, HandoffPhase, NullTestSink, SinkGainController,
+    VisualizerTapRing,
+};

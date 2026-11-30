@@ -526,7 +526,19 @@ fn run_brick_breaker(ctx: &mut HostContext, _file: Option<&Path>) -> i32 {
             save_game(ctx, &game);
             return 0;
         }
+        if inp.suspend_to_menu() {
+            save_game(ctx, &game);
+            dirty = false;
+            if !popup.open {
+                if open_system_menu(ctx, &mut game, &mut popup) {
+                    return 0;
+                }
+                dirty = false;
+                continue;
+            }
+        }
         if inp.menu_requested {
+            save_game(ctx, &game);
             if open_system_menu(ctx, &mut game, &mut popup) {
                 return 0;
             }

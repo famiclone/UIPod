@@ -165,6 +165,21 @@ fn save_session_bookmark(
     }
 }
 
+/// Synchronously flushes the active reading anchor + cached chapter into `<hash64>.bidx` atomically
+/// (`<file>.tmp` + `sync_all()` + `fs::rename`) on pre-sleep suspend, menu open, or forced shutdown.
+fn flush_bidx_sync(session: &mut BookSession, cache_dir: &Path, prefs: &ReaderPrefs) {
+    session.snapshot_anchor_into_index(prefs);
+    if let Some((_path, canonical_path, file_size, mtime_sec)) = session.file_backing_info() {
+        let _ = save_bidx_atomic(
+            cache_dir,
+            &canonical_path,
+            file_size,
+            mtime_sec,
+            &session.index,
+        );
+    }
+}
+
 /// Persists the final reading anchor + cached active chapter into `<hash64>.bidx` atomically
 /// on a detached OS thread so pressing `B` exits instantaneously with zero SD-write stall!
 fn flush_bidx_async(session: &mut BookSession, cache_dir: &Path, prefs: &ReaderPrefs) {
@@ -1094,11 +1109,45 @@ fn run_text_viewer(ctx: &mut HostContext, file_path: Option<&Path>) -> i32 {
         let poll_ms = ctx.ticks_ms();
 
         if inp.should_exit {
+            save_prefs(ctx, &prefs);
             save_session_bookmark(ctx, &bmark_key, &mut session, &prefs);
             if enable_bidx_persist {
-                flush_bidx_async(&mut session, &cache_dir, &prefs);
+                flush_bidx_sync(&mut session, &cache_dir, &prefs);
             }
             return 0;
+        }
+
+        if inp.suspend_to_menu() {
+            a_press_ms = None;
+            a_hold_fired = false;
+            scroll_vel = 0.0;
+            session.view.refresh_anchor_from_mode(prefs.mode);
+            save_prefs(ctx, &prefs);
+            save_session_bookmark(ctx, &bmark_key, &mut session, &prefs);
+            if enable_bidx_persist {
+                flush_bidx_sync(&mut session, &cache_dir, &prefs);
+            }
+            if session.view.open_footnote_idx.is_none() {
+                let should_quit = open_reader_options_menu(
+                    ctx,
+                    &mut session,
+                    &mut prefs,
+                    &bmark_key,
+                    &worker,
+                    sw,
+                    sh,
+                );
+                if should_quit {
+                    save_prefs(ctx, &prefs);
+                    save_session_bookmark(ctx, &bmark_key, &mut session, &prefs);
+                    if enable_bidx_persist {
+                        flush_bidx_sync(&mut session, &cache_dir, &prefs);
+                    }
+                    return 0;
+                }
+            }
+            last_frame_ms = ctx.ticks_ms();
+            continue;
         }
 
         // Background music controls (`START` Play/Pause, `L2`/`R2` Prev/Next track) work at all times!
@@ -1203,6 +1252,11 @@ fn run_text_viewer(ctx: &mut HostContext, file_path: Option<&Path>) -> i32 {
             session.view.open_footnote_idx = None;
             scroll_vel = 0.0;
             session.view.refresh_anchor_from_mode(prefs.mode);
+            save_prefs(ctx, &prefs);
+            save_session_bookmark(ctx, &bmark_key, &mut session, &prefs);
+            if enable_bidx_persist {
+                flush_bidx_sync(&mut session, &cache_dir, &prefs);
+            }
             let should_quit = open_reader_options_menu(
                 ctx,
                 &mut session,

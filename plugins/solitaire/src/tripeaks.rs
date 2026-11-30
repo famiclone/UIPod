@@ -474,4 +474,92 @@ impl TriPeaksGame {
         g.refresh_end_state();
         Some(g)
     }
+
+    #[inline]
+    pub fn undo_depth(&self) -> usize {
+        self.undo_stack.len()
+    }
+
+    pub fn write_undo_bin(&self, w: &mut BinWriter) {
+        let cnt = self.undo_stack.len().min(MAX_UNDO);
+        w.u16(cnt as u16);
+        let skip = self.undo_stack.len().saturating_sub(cnt);
+        for snap in &self.undo_stack[skip..] {
+            for n in &snap.nodes {
+                w.u8(n.card.0);
+                w.bool(n.face_up);
+                w.bool(n.removed);
+            }
+            w.cards(&snap.stock);
+            w.cards(&snap.waste);
+            match snap.cursor {
+                TriPeaksCursor::Pyramid(i) => {
+                    w.u8(0);
+                    w.u8(i as u8);
+                }
+                TriPeaksCursor::Stock => {
+                    w.u8(1);
+                    w.u8(0);
+                }
+            }
+            w.u32(snap.score);
+            w.u32(snap.streak);
+            w.u32(snap.moves);
+            w.u8(snap.peaks_cleared);
+        }
+    }
+
+    pub fn read_undo_bin(&mut self, r: &mut BinReader<'_>) -> Option<()> {
+        let cnt = (r.u16()? as usize).min(MAX_UNDO);
+        let mut out = Vec::with_capacity(cnt);
+        for _ in 0..cnt {
+            let mut nodes = [PyramidNode {
+                card: Card(0),
+                face_up: false,
+                removed: false,
+            }; PYRAMID_COUNT];
+            let mut in_pyramid = 0usize;
+            for slot in &mut nodes {
+                let card = Card::from_raw(r.u8()?)?;
+                let face_up = r.bool()?;
+                let removed = r.bool()?;
+                if !removed {
+                    in_pyramid += 1;
+                }
+                *slot = PyramidNode {
+                    card,
+                    face_up,
+                    removed,
+                };
+            }
+            let stock = r.cards(24)?;
+            let waste = r.cards(52)?;
+            if in_pyramid + stock.len() + waste.len() != 52 || waste.is_empty() {
+                return None;
+            }
+            let ck = r.u8()?;
+            let cv = r.u8()? as usize;
+            let cursor = if ck == 0 {
+                TriPeaksCursor::Pyramid(cv.min(PYRAMID_COUNT - 1))
+            } else {
+                TriPeaksCursor::Stock
+            };
+            let score = r.u32()?;
+            let streak = r.u32()?;
+            let moves = r.u32()?;
+            let peaks_cleared = r.u8()?;
+            out.push(TriPeaksSnapshot {
+                nodes,
+                stock,
+                waste,
+                score,
+                streak,
+                moves,
+                peaks_cleared,
+                cursor,
+            });
+        }
+        self.undo_stack = out;
+        Some(())
+    }
 }

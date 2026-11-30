@@ -38,9 +38,9 @@ An iPod Mini-inspired offline, **Navidrome**, and **Jellyfin** media player for 
 
 ## Installation
 
-- **TrimUI Brick (NextUI):** Install via **NextUI Pak Store** (`UIPod.pak.zip`) or extract `UIPod-v0.13.1-brick.zip` into `/mnt/SDCARD/Tools/tg5040/UIPod.pak`.
-- **Android Handhelds:** Install `UIPod-v0.13.1-android-arm64.apk` (Android 8.0+ `arm64-v8a`) and grant media storage access.
-- **Browser:** Open [**famiclone.dev/UIPod**](https://famiclone.dev/UIPod) (or self-host `UIPod-v0.13.1-web.zip`).
+- **TrimUI Brick (NextUI):** Install via **NextUI Pak Store** (`UIPod.pak.zip`) or extract `UIPod-v0.13.2-brick.zip` into `/mnt/SDCARD/Tools/tg5040/UIPod.pak`.
+- **Android Handhelds:** Install `UIPod-v0.13.2-android-arm64.apk` (Android 8.0+ `arm64-v8a`) and grant media storage access.
+- **Browser:** Open [**famiclone.dev/UIPod**](https://famiclone.dev/UIPod) (or self-host `UIPod-v0.13.2-web.zip`).
 
 ## Controls
 
@@ -58,6 +58,7 @@ An iPod Mini-inspired offline, **Navidrome**, and **Jellyfin** media player for 
 | **L1 / R1** | Prev / Next track (or Quick Cut when DJ Crossfade is active); Page Up / Down in lists |
 | **L2 / R2** | Prev / Next chapter; switch Visualizer preset; skip track in Reader, Beat Stack, Sound Racer & Pulsar Vanguard |
 | **SELECT / SELECT + VOL ±** | Toggle Paginated ↔ Scroll mode in Reader (solo tap); **SELECT + VOL ±** adjusts screen brightness anywhere |
+| **POWER / Hold POWER** | Blank / wake display (keeps music playing, auto-saves & pauses active plugins); **Hold POWER** powers off safely |
 | **Side Switch** | Input Hold / Lock (volume buttons stay active) |
 
 <details>

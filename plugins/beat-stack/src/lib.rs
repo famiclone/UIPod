@@ -2660,8 +2660,20 @@ fn run_beat_stack(ctx: &mut HostContext<'_>, _file_path: Option<&Path>) -> i32 {
             return 0;
         }
 
-        // `START` / `MENU` opens Pause Menu (`B` & `Hold B` NEVER exit gameplay!)
+        // `START` / `MENU` / `POWER` suspend opens Pause Menu (`B` & `Hold B` NEVER exit gameplay!)
+        if inp.suspend_to_menu() {
+            game.prefs.save(ctx);
+            if !lose_popup.open {
+                if run_pause_menu(ctx, &mut game, &mut lose_popup, &mut clock) {
+                    game.prefs.save(ctx);
+                    return 0;
+                }
+                last_frame_ms = ctx.ticks_ms();
+                continue;
+            }
+        }
         if inp.menu_requested {
+            game.prefs.save(ctx);
             if run_pause_menu(ctx, &mut game, &mut lose_popup, &mut clock) {
                 game.prefs.save(ctx);
                 return 0;

@@ -25,11 +25,13 @@ use std::os::unix::io::AsRawFd;
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
-use std::thread::{self, JoinHandle};
+use std::thread::{self, JoinHandle, Thread};
 use std::time::{Duration, Instant};
 
 use crate::engine::{RenderCore, SharedEngineBridge};
-use crate::sink::{ddb_to_linear_gain, monotonic_now_ms, quantize_f32_to_s16_dithered, AudioSink};
+use crate::sink::{
+    compute_bg_sw_gains_ddb, ddb_to_linear_gain, monotonic_now_ms, AudioSink, SinkGainController,
+};
 
 pub const TRIMPOD_SINK_SPEAKER: i32 = 0;
 pub const TRIMPOD_SINK_BT: i32 = 1;
@@ -394,8 +396,6 @@ struct BrickMixerDriver {
     fg_vol_r_ddb: i32,
     bg_vol_ddb: i32,
     bg_mode: bool,
-    sw_gain_l_bits: AtomicU32,
-    sw_gain_r_bits: AtomicU32,
 }
 
 unsafe impl Send for BrickMixerDriver {}
@@ -417,23 +417,12 @@ impl BrickMixerDriver {
             fg_vol_r_ddb: -180,
             bg_vol_ddb: 0,
             bg_mode: false,
-            sw_gain_l_bits: AtomicU32::new(1.0f32.to_bits()),
-            sw_gain_r_bits: AtomicU32::new(1.0f32.to_bits()),
         }
     }
 
-    fn sw_gains(&self) -> (f32, f32) {
-        (
-            f32::from_bits(self.sw_gain_l_bits.load(Ordering::Acquire)),
-            f32::from_bits(self.sw_gain_r_bits.load(Ordering::Acquire)),
-        )
-    }
-
-    fn store_sw_gains(&self, rem_l_ddb: i32, rem_r_ddb: i32) {
-        let gl = ddb_to_linear_gain(rem_l_ddb);
-        let gr = ddb_to_linear_gain(rem_r_ddb);
-        self.sw_gain_l_bits.store(gl.to_bits(), Ordering::Release);
-        self.sw_gain_r_bits.store(gr.to_bits(), Ordering::Release);
+    #[inline]
+    fn compute_bg_sw_gains(&self) -> (f32, f32) {
+        compute_bg_sw_gains_ddb(self.fg_vol_l_ddb, self.fg_vol_r_ddb, self.bg_vol_ddb)
     }
 
     fn ensure_codec_ctl_open(&mut self, fns: &AlsaFns) {
@@ -480,25 +469,58 @@ impl BrickMixerDriver {
         }
     }
 
+    /// Restore `hw:audiocodec` `'digital volume'` to `0` (`0 dB`, NextUI baseline) ONLY while the
+    /// old PCM handle is closed and silent (Step 3 of `Foreground -> Background` handoff).
+    fn restore_codec_digital_volume_zero_silent(&mut self) {
+        let sink = read_brick_shared_sink_offset(SHM_SETTINGS_PATH);
+        if sink != TRIMPOD_SINK_SPEAKER {
+            return;
+        }
+        let _cfg_guard = ALSA_CFG_LOCK.lock().unwrap();
+        if let Some(fns) = alsa_fns() {
+            self.ensure_codec_ctl_open(fns);
+            if !self.dv_ctl.is_null() {
+                unsafe {
+                    (fns.ctl_val_set_int)(self.dv_val, 0, 0);
+                    let _ = (fns.ctl_elem_write)(self.dv_ctl, self.dv_val);
+                }
+            }
+        }
+    }
+
     fn forget_external_sinks(&mut self) {
         self.usb_ctl = None;
         self.bt_ctl_name = None;
     }
 
-    fn apply_volume(&mut self, vol_l_ddb: i32, vol_r_ddb: i32) {
+    /// Step 3 of the 5-step handoff (invoked ONLY while old PCM stream is silent and closed):
+    /// switches `bg_mode`, updates `hw:audiocodec` mixer, and returns `(target_sw_l, target_sw_r)`.
+    fn reconfigure_for_mode_switch(&mut self, target_bg_mode: bool) -> (f32, f32) {
+        self.bg_mode = target_bg_mode;
+        if target_bg_mode {
+            self.overwritten = true;
+            self.restore_codec_digital_volume_zero_silent();
+            self.compute_bg_sw_gains()
+        } else {
+            self.overwritten = true;
+            let (vl, vr) = (self.fg_vol_l_ddb, self.fg_vol_r_ddb);
+            self.apply_volume_compute_sw(vl, vr)
+        }
+    }
+
+    fn apply_current_mode_hw_and_compute_sw(&mut self) -> (f32, f32) {
+        let (vl, vr) = (self.fg_vol_l_ddb, self.fg_vol_r_ddb);
+        self.apply_volume_compute_sw(vl, vr)
+    }
+
+    fn apply_volume_compute_sw(&mut self, vol_l_ddb: i32, vol_r_ddb: i32) -> (f32, f32) {
         let vl = vol_l_ddb.clamp(-600, 0);
         let vr = vol_r_ddb.clamp(-600, 0);
         self.fg_vol_l_ddb = vl;
         self.fg_vol_r_ddb = vr;
 
         if self.bg_mode {
-            let sw = if self.bg_vol_ddb <= -480 {
-                -600
-            } else {
-                self.bg_vol_ddb
-            };
-            self.store_sw_gains(sw, sw);
-            return;
+            return self.compute_bg_sw_gains();
         }
 
         let sink = read_brick_shared_sink_offset(SHM_SETTINGS_PATH);
@@ -559,7 +581,7 @@ impl BrickMixerDriver {
         } else {
             -((att_r - hw_mdb + 50) / 100)
         };
-        self.store_sw_gains(rem_l, rem_r);
+        (ddb_to_linear_gain(rem_l), ddb_to_linear_gain(rem_r))
     }
 
     fn apply_usb_attenuation(&mut self, att_mdb: i32) -> Option<i32> {
@@ -688,6 +710,7 @@ struct SuspendSync {
 }
 
 pub struct AlsaSink {
+    bridge: Arc<SharedEngineBridge>,
     running: Arc<AtomicBool>,
     want_direct_hw0: Arc<AtomicBool>,
     background_mode: Arc<AtomicBool>,
@@ -697,6 +720,8 @@ pub struct AlsaSink {
     active_rate: Arc<AtomicU32>,
     active_sink: Arc<AtomicI32>,
     mixer: Arc<Mutex<BrickMixerDriver>>,
+    gain_ctl: Arc<Mutex<SinkGainController>>,
+    writer_thread_handle: Thread,
     writer_thread: Option<JoinHandle<()>>,
 }
 
@@ -726,7 +751,9 @@ impl AlsaSink {
         let active_rate = Arc::new(AtomicU32::new(DIRECT_HW_RATE));
         let active_sink = Arc::new(AtomicI32::new(init_sink));
         let mixer = Arc::new(Mutex::new(BrickMixerDriver::new()));
+        let gain_ctl = Arc::new(Mutex::new(SinkGainController::new(DIRECT_HW_RATE)));
 
+        let bridge_w = Arc::clone(&bridge);
         let run_w = Arc::clone(&running);
         let direct_w = Arc::clone(&want_direct_hw0);
         let bg_w = Arc::clone(&background_mode);
@@ -736,6 +763,7 @@ impl AlsaSink {
         let rate_w = Arc::clone(&active_rate);
         let sink_w = Arc::clone(&active_sink);
         let mixer_w = Arc::clone(&mixer);
+        let gain_w = Arc::clone(&gain_ctl);
 
         // Real 2 MB OS thread stack so alsa-lib mixer/config calls never overflow!
         let writer_thread = thread::Builder::new()
@@ -745,7 +773,7 @@ impl AlsaSink {
                 Self::writer_loop(
                     audiodev_override,
                     render_core,
-                    bridge,
+                    bridge_w,
                     run_w,
                     direct_w,
                     bg_w,
@@ -755,12 +783,15 @@ impl AlsaSink {
                     rate_w,
                     sink_w,
                     mixer_w,
+                    gain_w,
                     on_private_route_lost,
                 );
             })
             .expect("Failed to spawn uipod-alsa-sink OS thread");
+        let writer_thread_handle = writer_thread.thread().clone();
 
         Self {
+            bridge,
             running,
             want_direct_hw0,
             background_mode,
@@ -770,7 +801,101 @@ impl AlsaSink {
             active_rate,
             active_sink,
             mixer,
+            gain_ctl,
+            writer_thread_handle,
             writer_thread: Some(writer_thread),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn execute_handoff_steps_2_to_4(
+        handle: &mut ActiveAlsaHandle,
+        pending_off: &mut usize,
+        pending_rem: &mut usize,
+        audiodev_override: Option<&str>,
+        cur_shm_sink: i32,
+        want_direct_hw0: bool,
+        target_bg: bool,
+        req_seq: u64,
+        is_active: bool,
+        direct_hw_fallback: &mut bool,
+        direct_busy_retries: &mut u32,
+        retry_at: &mut Instant,
+        route_lost_sent: &mut bool,
+        active_rate: &AtomicU32,
+        hw_delay_frames: &AtomicU32,
+        mixer: &Mutex<BrickMixerDriver>,
+        gain_ctl: &Mutex<SinkGainController>,
+        bridge: &SharedEngineBridge,
+    ) {
+        // Step 2: Clean close of previous ALSA handle while stream amplitude is 0.0
+        Self::close_handle(handle);
+        *pending_off = 0;
+        *pending_rem = 0;
+
+        // Step 3: Reconfigure `hw:audiocodec` mixer ONLY while silent and closed!
+        let (target_l, target_r) = mixer
+            .lock()
+            .map(|mut m| m.reconfigure_for_mode_switch(target_bg))
+            .unwrap_or((0.0, 0.0));
+
+        if !target_bg {
+            *direct_hw_fallback = false;
+            *direct_busy_retries = 0;
+        }
+
+        // Step 4: Open new ALSA handle with `current_sw_gain = (0.0, 0.0)` (NEVER `1.0`!)
+        let want_open = audiodev_override.is_some()
+            || cur_shm_sink == TRIMPOD_SINK_SPEAKER
+            || is_active;
+        let mut opened_sr = DIRECT_HW_RATE;
+        if want_open {
+            match Self::try_open_handle(
+                audiodev_override,
+                cur_shm_sink,
+                want_direct_hw0,
+                target_bg,
+                direct_hw_fallback,
+                direct_busy_retries,
+            ) {
+                Some(opened) => {
+                    let (sr, bf) = match &opened {
+                        ActiveAlsaHandle::Pcm {
+                            rate,
+                            buffer_frames,
+                            ..
+                        } => (*rate, *buffer_frames),
+                        ActiveAlsaHandle::BtPipe {
+                            rate,
+                            buffer_frames,
+                            ..
+                        } => (*rate, *buffer_frames),
+                        ActiveAlsaHandle::None => (DIRECT_HW_RATE, 2048),
+                    };
+                    opened_sr = sr;
+                    active_rate.store(sr, Ordering::Release);
+                    hw_delay_frames.store(bf as u32, Ordering::Release);
+                    *route_lost_sent = false;
+                    *handle = opened;
+                }
+                None => {
+                    let dly = if *direct_busy_retries > 0 && !*direct_hw_fallback {
+                        150
+                    } else {
+                        REOPEN_DELAY_MS
+                    };
+                    *retry_at = Instant::now() + Duration::from_millis(dly);
+                }
+            }
+        }
+
+        if let Ok(mut g) = gain_ctl.lock() {
+            g.set_sample_rate(opened_sr);
+            g.complete_device_switch_and_begin_fade_in(target_bg, target_l, target_r);
+        }
+
+        if req_seq > 0 {
+            bridge.complete_mode_handoff_step4(req_seq);
         }
     }
 
@@ -788,6 +913,7 @@ impl AlsaSink {
         active_rate: Arc<AtomicU32>,
         active_sink: Arc<AtomicI32>,
         mixer: Arc<Mutex<BrickMixerDriver>>,
+        gain_ctl: Arc<Mutex<SinkGainController>>,
         on_private_route_lost: Option<Arc<dyn Fn() + Send + Sync>>,
     ) {
         let mut handle = ActiveAlsaHandle::None;
@@ -800,6 +926,7 @@ impl AlsaSink {
         let mut direct_busy_retries = 0u32;
         let mut route_lost_sent = false;
         let mut dither_rng = 0xA5A5_5A5Au32;
+        let mut observed_handoff_seq = 0u64;
 
         let mut f32_period = vec![0.0f32; 4096 * 2];
         let mut s16_period = vec![0i16; 4096 * 2];
@@ -813,13 +940,30 @@ impl AlsaSink {
                     pending_off = 0;
                     pending_rem = 0;
                 }
+                if let Ok(mut g) = gain_ctl.lock() {
+                    g.reset_to_zero_for_suspend();
+                }
+                let pending_seq = bridge.handoff_req_seq();
+                if pending_seq > observed_handoff_seq {
+                    observed_handoff_seq = pending_seq;
+                    let want_bg = bridge.is_background_mode();
+                    background_mode.store(want_bg, Ordering::Release);
+                    let (tl, tr) = mixer
+                        .lock()
+                        .map(|mut m| m.reconfigure_for_mode_switch(want_bg))
+                        .unwrap_or((0.0, 0.0));
+                    if let Ok(mut g) = gain_ctl.lock() {
+                        g.complete_device_switch_and_begin_fade_in(want_bg, tl, tr);
+                    }
+                    bridge.complete_mode_handoff_step4(pending_seq);
+                }
                 if let Ok(mut g) = suspend_sync.mtx.lock() {
                     if !*g {
                         *g = true;
                         suspend_sync.cv.notify_all();
                     }
                 }
-                thread::sleep(Duration::from_millis(20));
+                thread::park_timeout(Duration::from_millis(20));
                 continue;
             } else if let Ok(mut g) = suspend_sync.mtx.lock() {
                 if *g {
@@ -835,7 +979,59 @@ impl AlsaSink {
                 last_active_at = now;
             }
 
-            // 1. Poll `/dev/shm/SharedSettings` offset 112 every 500 ms
+            // 1. Lock-free RT pre-gate check on EVERY quantum (`handoff_mute_gate` + `bg_mode_flag`)
+            let req_seq = bridge.handoff_req_seq();
+            if req_seq != observed_handoff_seq {
+                observed_handoff_seq = req_seq;
+                let want_bg = bridge.is_background_mode();
+                background_mode.store(want_bg, Ordering::Release);
+
+                if audiodev_override.is_none() && cur_shm_sink == TRIMPOD_SINK_SPEAKER {
+                    let (cur_pf, has_pcm) = match &handle {
+                        ActiveAlsaHandle::Pcm { period_frames, .. } => (*period_frames, true),
+                        _ => (DIRECT_HW_PERIOD, false),
+                    };
+                    if let Ok(mut g) = gain_ctl.lock() {
+                        g.begin_handoff(want_bg, req_seq, is_active && has_pcm, cur_pf);
+                    }
+                } else {
+                    // USB DAC / Bluetooth A2DP / override: keep pipe open and slew smoothly
+                    let (tl, tr) = mixer
+                        .lock()
+                        .map(|mut m| m.reconfigure_for_mode_switch(want_bg))
+                        .unwrap_or((0.0, 0.0));
+                    if let Ok(mut g) = gain_ctl.lock() {
+                        g.set_bg_mode_and_slew(want_bg, tl, tr);
+                    }
+                    bridge.complete_mode_handoff_step4(req_seq);
+                }
+            }
+
+            if let Some((target_bg, seq)) = gain_ctl.lock().ok().and_then(|g| g.ready_switch_request())
+            {
+                Self::execute_handoff_steps_2_to_4(
+                    &mut handle,
+                    &mut pending_off,
+                    &mut pending_rem,
+                    audiodev_override.as_deref(),
+                    cur_shm_sink,
+                    want_direct_hw0.load(Ordering::Acquire),
+                    target_bg,
+                    seq,
+                    is_active,
+                    &mut direct_hw_fallback,
+                    &mut direct_busy_retries,
+                    &mut retry_at,
+                    &mut route_lost_sent,
+                    &active_rate,
+                    &hw_delay_frames,
+                    &mixer,
+                    &gain_ctl,
+                    &bridge,
+                );
+            }
+
+            // 2. Poll `/dev/shm/SharedSettings` offset 112 every 500 ms
             if now >= route_poll_at {
                 route_poll_at = now + Duration::from_millis(ROUTE_POLL_MS);
                 let next_sink = read_brick_shared_sink_offset(SHM_SETTINGS_PATH);
@@ -858,46 +1054,83 @@ impl AlsaSink {
                         }
                     }
                     Self::close_handle(&mut handle);
-                    if let Ok(mut m) = mixer.lock() {
+                    let gains = mixer.lock().ok().map(|mut m| {
                         m.forget_external_sinks();
                         m.overwritten = true;
+                        m.apply_current_mode_hw_and_compute_sw()
+                    });
+                    if let (Some((tl, tr)), Ok(mut g)) = (gains, gain_ctl.lock()) {
+                        let bg = g.bg_mode();
+                        g.complete_device_switch_and_begin_fade_in(bg, tl, tr);
                     }
                     pending_off = 0;
                     pending_rem = 0;
                 }
             }
 
-            // 2. Check Direct `hw:0,0` <-> Shared `"Playback"` (`dmix`) live mode switch
-            if let ActiveAlsaHandle::Pcm { route, .. } = handle {
+            // 3. Check live `Direct DAC` (`want_direct_hw0`) toggle in foreground Sound menu
+            if let ActiveAlsaHandle::Pcm {
+                route,
+                period_frames,
+                ..
+            } = handle
+            {
                 if audiodev_override.is_none() && cur_shm_sink == TRIMPOD_SINK_SPEAKER {
-                    let want_direct = want_direct_hw0.load(Ordering::Acquire)
-                        && !background_mode.load(Ordering::Acquire)
-                        && !direct_hw_fallback;
+                    let cur_bg = background_mode.load(Ordering::Acquire);
+                    let want_direct =
+                        want_direct_hw0.load(Ordering::Acquire) && !cur_bg && !direct_hw_fallback;
                     let is_direct = route == AlsaRouteKind::SpeakerDirectHw0;
                     if want_direct != is_direct {
-                        Self::close_handle(&mut handle);
-                        pending_off = 0;
-                        pending_rem = 0;
-                        continue;
+                        let mut immediate_switch = false;
+                        if let Ok(mut g) = gain_ctl.lock() {
+                            if !g.is_handoff_in_progress() {
+                                g.begin_handoff(cur_bg, 0, is_active, period_frames);
+                                immediate_switch = g.is_ready_to_switch_device();
+                            }
+                        }
+                        if immediate_switch {
+                            Self::execute_handoff_steps_2_to_4(
+                                &mut handle,
+                                &mut pending_off,
+                                &mut pending_rem,
+                                audiodev_override.as_deref(),
+                                cur_shm_sink,
+                                want_direct_hw0.load(Ordering::Acquire),
+                                cur_bg,
+                                0,
+                                is_active,
+                                &mut direct_hw_fallback,
+                                &mut direct_busy_retries,
+                                &mut retry_at,
+                                &mut route_lost_sent,
+                                &active_rate,
+                                &hw_delay_frames,
+                                &mixer,
+                                &gain_ctl,
+                                &bridge,
+                            );
+                            continue;
+                        }
                     }
                 }
             }
 
-            // 3. Open device if closed and needed (speaker stays warm; private opens only on play)
+            // 4. Open device if closed and needed (speaker stays warm; private opens only on play)
             if matches!(handle, ActiveAlsaHandle::None) {
                 let want_open = audiodev_override.is_some()
                     || cur_shm_sink == TRIMPOD_SINK_SPEAKER
                     || is_active;
                 if !want_open {
-                    thread::sleep(Duration::from_millis(25));
+                    thread::park_timeout(Duration::from_millis(25));
                     continue;
                 }
                 if now >= retry_at {
+                    let cur_bg = background_mode.load(Ordering::Acquire);
                     match Self::try_open_handle(
                         audiodev_override.as_deref(),
                         cur_shm_sink,
                         want_direct_hw0.load(Ordering::Acquire),
-                        background_mode.load(Ordering::Acquire),
+                        cur_bg,
                         &mut direct_hw_fallback,
                         &mut direct_busy_retries,
                     ) {
@@ -917,6 +1150,11 @@ impl AlsaSink {
                             };
                             active_rate.store(sr, Ordering::Release);
                             hw_delay_frames.store(bf as u32, Ordering::Release);
+                            if let Ok(mut g) = gain_ctl.lock() {
+                                g.set_sample_rate(sr);
+                                let (tl, tr) = g.target_gains();
+                                g.complete_device_switch_and_begin_fade_in(cur_bg, tl, tr);
+                            }
                             route_lost_sent = false;
                             handle = opened;
                         }
@@ -927,17 +1165,17 @@ impl AlsaSink {
                                 REOPEN_DELAY_MS
                             };
                             retry_at = Instant::now() + Duration::from_millis(dly);
-                            thread::sleep(Duration::from_millis(20));
+                            thread::park_timeout(Duration::from_millis(20));
                             continue;
                         }
                     }
                 } else {
-                    thread::sleep(Duration::from_millis(20));
+                    thread::park_timeout(Duration::from_millis(20));
                     continue;
                 }
             }
 
-            // 4. Invariant 6: Close private routes after 3s idle silence
+            // 5. Invariant 6: Close private routes after 3s idle silence
             let is_private = matches!(
                 handle,
                 ActiveAlsaHandle::Pcm {
@@ -954,111 +1192,166 @@ impl AlsaSink {
                 continue;
             }
 
-            // 5. Step writer (`BtPipe` vs `Pcm`)
-            let (sw_l, sw_r) = mixer.lock().map(|m| m.sw_gains()).unwrap_or((1.0, 1.0));
+            // 6. Step writer (`BtPipe` vs `Pcm`)
+            let in_handoff = gain_ctl
+                .lock()
+                .map(|g| g.is_handoff_in_progress())
+                .unwrap_or(false)
+                || bridge.is_handoff_mute_gated();
+
             let step_ok = 'step: {
                 match &mut handle {
-                ActiveAlsaHandle::None => true,
-                ActiveAlsaHandle::BtPipe {
-                    child,
-                    rate,
-                    period_frames,
-                    buffer_frames,
-                } => {
-                    let pf = *period_frames;
-                    let sr = *rate;
-                    let dly_frames = *buffer_frames + BT_PIPE_PERIODS * pf;
-                    hw_delay_frames.store(dly_frames as u32, Ordering::Release);
+                    ActiveAlsaHandle::None => true,
+                    ActiveAlsaHandle::BtPipe {
+                        child,
+                        rate,
+                        period_frames,
+                        buffer_frames,
+                    } => {
+                        let pf = *period_frames;
+                        let sr = *rate;
+                        let dly_frames = *buffer_frames + BT_PIPE_PERIODS * pf;
+                        hw_delay_frames.store(dly_frames as u32, Ordering::Release);
 
-                    if pending_rem == 0 {
-                        if f32_period.len() < pf * 2 {
-                            f32_period.resize(pf * 2, 0.0);
-                            s16_period.resize(pf * 2, 0);
-                        }
-                        render_core.render_f32(
-                            &mut f32_period[..pf * 2],
-                            sr,
-                            dly_frames,
-                            monotonic_now_ms(),
-                        );
-                        bridge.wake_decode_worker();
-                        quantize_f32_to_s16_dithered(
-                            &f32_period[..pf * 2],
-                            &mut s16_period[..pf * 2],
-                            sw_l,
-                            sw_r,
-                            &mut dither_rng,
-                        );
-                        pending_off = 0;
-                        pending_rem = pf;
-                    }
-
-                    let Some(ref mut stdin) = child.stdin else {
-                        break 'step false;
-                    };
-                    let mut pfd = PollFd {
-                        fd: stdin.as_raw_fd(),
-                        events: POLLOUT,
-                        revents: 0,
-                    };
-                    let prc = unsafe { poll(&mut pfd, 1, WAIT_TIMEOUT_MS) };
-                    if prc == 0 {
-                        true
-                    } else if prc < 0 {
-                        true
-                    } else if (pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) != 0 {
-                        false
-                    } else {
-                        let byte_slice = unsafe {
-                            std::slice::from_raw_parts(
-                                s16_period.as_ptr() as *const u8,
-                                pf * 4,
-                            )
-                        };
-                        if stdin.write_all(byte_slice).is_ok() {
+                        if pending_rem == 0 {
+                            if f32_period.len() < pf * 2 {
+                                f32_period.resize(pf * 2, 0.0);
+                                s16_period.resize(pf * 2, 0);
+                            }
+                            render_core.render_f32(
+                                &mut f32_period[..pf * 2],
+                                sr,
+                                dly_frames,
+                                monotonic_now_ms(),
+                            );
+                            bridge.wake_decode_worker();
+                            if let Ok(mut g) = gain_ctl.lock() {
+                                g.set_sample_rate(sr);
+                                g.quantize_f32_to_s16_with_envelope(
+                                    &f32_period[..pf * 2],
+                                    &mut s16_period[..pf * 2],
+                                    &mut dither_rng,
+                                );
+                            }
                             pending_off = 0;
-                            pending_rem = 0;
+                            pending_rem = pf;
+                        }
+
+                        let Some(ref mut stdin) = child.stdin else {
+                            break 'step false;
+                        };
+                        let mut pfd = PollFd {
+                            fd: stdin.as_raw_fd(),
+                            events: POLLOUT,
+                            revents: 0,
+                        };
+                        let prc = unsafe { poll(&mut pfd, 1, WAIT_TIMEOUT_MS) };
+                        if prc == 0 {
                             true
-                        } else {
+                        } else if prc < 0 {
+                            true
+                        } else if (pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) != 0 {
                             false
+                        } else {
+                            let byte_slice = unsafe {
+                                std::slice::from_raw_parts(
+                                    s16_period.as_ptr() as *const u8,
+                                    pf * 4,
+                                )
+                            };
+                            if stdin.write_all(byte_slice).is_ok() {
+                                pending_off = 0;
+                                pending_rem = 0;
+                                true
+                            } else {
+                                false
+                            }
                         }
                     }
-                }
-                ActiveAlsaHandle::Pcm {
-                    pcm,
-                    rate,
-                    period_frames,
-                    buffer_frames,
-                    ..
-                } => {
-                    let Some(fns) = alsa_fns() else {
-                        break 'step false;
-                    };
-                    let pcm_ptr = *pcm;
-                    let sr = *rate;
-                    let pf = *period_frames;
-                    let bf = *buffer_frames;
+                    ActiveAlsaHandle::Pcm {
+                        pcm,
+                        rate,
+                        period_frames,
+                        buffer_frames,
+                        ..
+                    } => {
+                        let Some(fns) = alsa_fns() else {
+                            break 'step false;
+                        };
+                        let pcm_ptr = *pcm;
+                        let sr = *rate;
+                        let pf = *period_frames;
+                        let bf = *buffer_frames;
 
-                    let wrc = unsafe { (fns.pcm_wait)(pcm_ptr, WAIT_TIMEOUT_MS) };
-                    if wrc == 0 {
-                        true
-                    } else if wrc < 0 {
-                        Self::recover_alsa(fns, pcm_ptr, wrc)
-                    } else {
                         let mut space = unsafe { (fns.pcm_avail_update)(pcm_ptr) };
                         if space < 0 {
-                            Self::recover_alsa(fns, pcm_ptr, space as c_int)
-                        } else {
-                            let mut ok = true;
-                            while running.load(Ordering::Acquire)
-                                && ((space as usize) >= pf || (pending_rem > 0 && space > 0))
-                            {
-                                if pending_rem == 0 {
-                                    let cur_dly = hw_delay_frames.load(Ordering::Relaxed) as usize;
-                                    if f32_period.len() < pf * 2 {
-                                        f32_period.resize(pf * 2, 0.0);
-                                        s16_period.resize(pf * 2, 0);
+                            if !Self::recover_alsa(fns, pcm_ptr, space as c_int) {
+                                break 'step false;
+                            }
+                            space = unsafe { (fns.pcm_avail_update)(pcm_ptr) };
+                            if space < 0 {
+                                break 'step false;
+                            }
+                        }
+
+                        if (space as usize) < pf && !(pending_rem > 0 && space > 0) {
+                            if !is_active && !in_handoff {
+                                // When paused/stopped, park interruptibly (`<= 8 ms`) so `unpark()`
+                                // switches modes in `< 2 ms` while keeping the speaker codec warm!
+                                thread::park_timeout(Duration::from_millis(8));
+                                break 'step true;
+                            }
+                            let wrc = unsafe { (fns.pcm_wait)(pcm_ptr, WAIT_TIMEOUT_MS) };
+                            if wrc == 0 {
+                                break 'step true;
+                            } else if wrc < 0 {
+                                break 'step Self::recover_alsa(fns, pcm_ptr, wrc);
+                            }
+                            space = unsafe { (fns.pcm_avail_update)(pcm_ptr) };
+                            if space < 0 {
+                                break 'step Self::recover_alsa(fns, pcm_ptr, space as c_int);
+                            }
+                        }
+
+                        let mut ok = true;
+                        while running.load(Ordering::Acquire)
+                            && ((space as usize) >= pf || (pending_rem > 0 && space > 0))
+                        {
+                            if pending_rem == 0 {
+                                // Re-check lock-free handoff gate before rendering EVERY period!
+                                let live_req = bridge.handoff_req_seq();
+                                if live_req != observed_handoff_seq
+                                    && audiodev_override.is_none()
+                                    && cur_shm_sink == TRIMPOD_SINK_SPEAKER
+                                {
+                                    observed_handoff_seq = live_req;
+                                    let want_bg = bridge.is_background_mode();
+                                    background_mode.store(want_bg, Ordering::Release);
+                                    if let Ok(mut g) = gain_ctl.lock() {
+                                        g.begin_handoff(want_bg, live_req, is_active, pf);
                                     }
+                                }
+
+                                let (ready_switch, drain_silence) = gain_ctl
+                                    .lock()
+                                    .map(|g| (g.is_ready_to_switch_device(), g.is_draining_silence()))
+                                    .unwrap_or((false, false));
+                                if ready_switch {
+                                    break;
+                                }
+
+                                if f32_period.len() < pf * 2 {
+                                    f32_period.resize(pf * 2, 0.0);
+                                    s16_period.resize(pf * 2, 0);
+                                }
+
+                                if drain_silence {
+                                    if let Ok(mut g) = gain_ctl.lock() {
+                                        g.set_sample_rate(sr);
+                                        g.fill_silent_drain_s16(&mut s16_period[..pf * 2]);
+                                    }
+                                } else {
+                                    let cur_dly = hw_delay_frames.load(Ordering::Relaxed) as usize;
                                     render_core.render_f32(
                                         &mut f32_period[..pf * 2],
                                         sr,
@@ -1066,60 +1359,94 @@ impl AlsaSink {
                                         monotonic_now_ms(),
                                     );
                                     bridge.wake_decode_worker();
-                                    quantize_f32_to_s16_dithered(
-                                        &f32_period[..pf * 2],
-                                        &mut s16_period[..pf * 2],
-                                        sw_l,
-                                        sw_r,
-                                        &mut dither_rng,
-                                    );
-                                    pending_off = 0;
-                                    pending_rem = pf;
-                                }
-
-                                let src_ptr =
-                                    unsafe { s16_period.as_ptr().add(pending_off * 2) as *const c_void };
-                                let n =
-                                    unsafe { (fns.pcm_writei)(pcm_ptr, src_ptr, pending_rem as c_ulong) };
-                                if n > 0 {
-                                    let wrote = n as usize;
-                                    if wrote >= pending_rem {
-                                        pending_off = 0;
-                                        pending_rem = 0;
-                                    } else {
-                                        pending_off += wrote;
-                                        pending_rem -= wrote;
+                                    if let Ok(mut g) = gain_ctl.lock() {
+                                        g.set_sample_rate(sr);
+                                        g.quantize_f32_to_s16_with_envelope(
+                                            &f32_period[..pf * 2],
+                                            &mut s16_period[..pf * 2],
+                                            &mut dither_rng,
+                                        );
                                     }
-                                    space -= n;
-                                    continue;
                                 }
-                                if n == 0 || (n as c_int) == EAGAIN_ERR {
+                                pending_off = 0;
+                                pending_rem = pf;
+                            }
+
+                            let src_ptr =
+                                unsafe { s16_period.as_ptr().add(pending_off * 2) as *const c_void };
+                            let n =
+                                unsafe { (fns.pcm_writei)(pcm_ptr, src_ptr, pending_rem as c_ulong) };
+                            if n > 0 {
+                                let wrote = n as usize;
+                                if wrote >= pending_rem {
+                                    pending_off = 0;
+                                    pending_rem = 0;
+                                } else {
+                                    pending_off += wrote;
+                                    pending_rem -= wrote;
+                                }
+                                space -= n;
+                                if pending_rem == 0
+                                    && gain_ctl
+                                        .lock()
+                                        .map(|g| g.is_ready_to_switch_device())
+                                        .unwrap_or(false)
+                                {
                                     break;
                                 }
-                                if Self::recover_alsa(fns, pcm_ptr, n as c_int) {
-                                    break;
-                                }
-                                ok = false;
+                                continue;
+                            }
+                            if n == 0 || (n as c_int) == EAGAIN_ERR {
                                 break;
                             }
+                            if Self::recover_alsa(fns, pcm_ptr, n as c_int) {
+                                break;
+                            }
+                            ok = false;
+                            break;
+                        }
 
-                            if ok {
-                                unsafe {
-                                    if (fns.pcm_state)(pcm_ptr) == SND_PCM_STATE_PREPARED {
-                                        let _ = (fns.pcm_start)(pcm_ptr);
-                                    }
-                                    let mut dly: c_long = 0;
-                                    if (fns.pcm_delay)(pcm_ptr, &mut dly) == 0 && dly > 0 {
-                                        hw_delay_frames.store(dly as u32, Ordering::Release);
-                                    }
+                        if ok {
+                            unsafe {
+                                if (fns.pcm_state)(pcm_ptr) == SND_PCM_STATE_PREPARED {
+                                    let _ = (fns.pcm_start)(pcm_ptr);
+                                }
+                                let mut dly: c_long = 0;
+                                if (fns.pcm_delay)(pcm_ptr, &mut dly) == 0 && dly > 0 {
+                                    hw_delay_frames.store(dly as u32, Ordering::Release);
                                 }
                             }
-                            ok
                         }
+                        ok
                     }
                 }
-                }
             };
+
+            // Immediately execute Steps 2 -> 3 -> 4 as soon as Step 1's silent period finishes!
+            if let Some((target_bg, seq)) = gain_ctl.lock().ok().and_then(|g| g.ready_switch_request())
+            {
+                Self::execute_handoff_steps_2_to_4(
+                    &mut handle,
+                    &mut pending_off,
+                    &mut pending_rem,
+                    audiodev_override.as_deref(),
+                    cur_shm_sink,
+                    want_direct_hw0.load(Ordering::Acquire),
+                    target_bg,
+                    seq,
+                    is_active,
+                    &mut direct_hw_fallback,
+                    &mut direct_busy_retries,
+                    &mut retry_at,
+                    &mut route_lost_sent,
+                    &active_rate,
+                    &hw_delay_frames,
+                    &mixer,
+                    &gain_ctl,
+                    &bridge,
+                );
+                continue;
+            }
 
             if !step_ok {
                 // Invariant 5: Notify private route loss BEFORE closing!
@@ -1133,6 +1460,9 @@ impl AlsaSink {
                 Self::close_handle(&mut handle);
                 if let Ok(mut m) = mixer.lock() {
                     m.forget_external_sinks();
+                }
+                if let Ok(mut g) = gain_ctl.lock() {
+                    g.reset_to_zero_for_suspend();
                 }
                 pending_off = 0;
                 pending_rem = 0;
@@ -1420,41 +1750,83 @@ impl AudioSink for AlsaSink {
     }
 
     fn set_volume_ddb(&self, vol_l_ddb: i32, vol_r_ddb: i32) {
-        if let Ok(mut m) = self.mixer.lock() {
-            m.apply_volume(vol_l_ddb, vol_r_ddb);
+        let in_handoff = self
+            .gain_ctl
+            .lock()
+            .map(|g| g.is_handoff_in_progress())
+            .unwrap_or(false)
+            || self.bridge.is_handoff_mute_gated();
+
+        let target_opt = self.mixer.lock().ok().and_then(|mut m| {
+            m.fg_vol_l_ddb = vol_l_ddb.clamp(-600, 0);
+            m.fg_vol_r_ddb = vol_r_ddb.clamp(-600, 0);
+            if in_handoff {
+                None
+            } else {
+                Some(m.apply_current_mode_hw_and_compute_sw())
+            }
+        });
+
+        if let (Some((tl, tr)), Ok(mut g)) = (target_opt, self.gain_ctl.lock()) {
+            g.update_target_gain_smooth(tl, tr);
         }
     }
 
-    fn set_background_mode(&self, background: bool) {
+    fn begin_background_handoff(&self, background: bool, _req_seq: u64) {
         self.background_mode.store(background, Ordering::Release);
-        if let Ok(mut m) = self.mixer.lock() {
-            if m.bg_mode != background {
-                m.bg_mode = background;
-                if !background {
-                    m.overwritten = true;
-                }
-                let (vl, vr) = (m.fg_vol_l_ddb, m.fg_vol_r_ddb);
-                m.apply_volume(vl, vr);
-            }
+        self.writer_thread_handle.unpark();
+    }
+
+    fn supports_async_handoff(&self) -> bool {
+        true
+    }
+
+    fn set_background_mode(&self, background: bool) {
+        if self.background_mode.load(Ordering::Acquire) == background
+            && self.bridge.handoff_ack_seq() >= self.bridge.handoff_req_seq()
+        {
+            return;
+        }
+        let req_seq = self.bridge.request_mode_handoff(background);
+        self.begin_background_handoff(background, req_seq);
+        if !self
+            .bridge
+            .wait_mode_handoff_step4(req_seq, Duration::from_millis(35))
+        {
+            self.bridge.complete_mode_handoff_step4(req_seq);
         }
     }
 
     fn adjust_background_volume_steps(&self, delta_steps: i32) {
-        if let Ok(mut m) = self.mixer.lock() {
+        let in_handoff = self
+            .gain_ctl
+            .lock()
+            .map(|g| g.is_handoff_in_progress())
+            .unwrap_or(false)
+            || self.bridge.is_handoff_mute_gated();
+
+        let target_opt = self.mixer.lock().ok().and_then(|mut m| {
             m.bg_vol_ddb = (m.bg_vol_ddb + delta_steps * 20).clamp(-480, 0);
-            if m.bg_mode {
-                let (vl, vr) = (m.fg_vol_l_ddb, m.fg_vol_r_ddb);
-                m.apply_volume(vl, vr);
+            if !in_handoff && m.bg_mode {
+                Some(m.compute_bg_sw_gains())
+            } else {
+                None
             }
+        });
+
+        if let (Some((tl, tr)), Ok(mut g)) = (target_opt, self.gain_ctl.lock()) {
+            g.update_target_gain_smooth(tl, tr);
         }
     }
 
     fn set_direct_dac_hw0(&self, enabled: bool) {
         self.want_direct_hw0.store(enabled, Ordering::Release);
+        self.writer_thread_handle.unpark();
     }
 
     fn set_suspended(&self, suspended: bool) {
         self.suspended.store(suspended, Ordering::Release);
+        self.writer_thread_handle.unpark();
         if suspended {
             if let Ok(mut g) = self.suspend_sync.mtx.lock() {
                 let deadline = Instant::now() + Duration::from_millis(250);
@@ -1471,18 +1843,33 @@ impl AudioSink for AlsaSink {
                     g = ng;
                 }
             }
-        } else if let Ok(mut m) = self.mixer.lock() {
-            m.overwritten = true;
-            let (vl, vr) = (m.fg_vol_l_ddb, m.fg_vol_r_ddb);
-            m.apply_volume(vl, vr);
+        } else {
+            let gains = self.mixer.lock().ok().map(|mut m| {
+                m.overwritten = true;
+                m.apply_current_mode_hw_and_compute_sw()
+            });
+            if let (Some((tl, tr)), Ok(mut g)) = (gains, self.gain_ctl.lock()) {
+                let bg = g.bg_mode();
+                g.complete_device_switch_and_begin_fade_in(bg, tl, tr);
+            }
         }
     }
 
     fn notify_external_mixer_changed(&self) {
-        if let Ok(mut m) = self.mixer.lock() {
+        // Guard against mid-handoff `msettings.bin` `inotify` races: coalesce until Step 4 completes!
+        if let Ok(mut g) = self.gain_ctl.lock() {
+            if g.is_handoff_in_progress() || self.bridge.is_handoff_mute_gated() {
+                g.defer_external_reload();
+                return;
+            }
+        }
+
+        let gains = self.mixer.lock().ok().map(|mut m| {
             m.overwritten = true;
-            let (vl, vr) = (m.fg_vol_l_ddb, m.fg_vol_r_ddb);
-            m.apply_volume(vl, vr);
+            m.apply_current_mode_hw_and_compute_sw()
+        });
+        if let (Some((tl, tr)), Ok(mut g)) = (gains, self.gain_ctl.lock()) {
+            g.update_target_gain_smooth(tl, tr);
         }
     }
 
@@ -1493,6 +1880,7 @@ impl AudioSink for AlsaSink {
     fn shutdown(&mut self) {
         self.suspended.store(false, Ordering::Release);
         self.running.store(false, Ordering::Release);
+        self.writer_thread_handle.unpark();
         if let Some(th) = self.writer_thread.take() {
             let _ = th.join();
         }

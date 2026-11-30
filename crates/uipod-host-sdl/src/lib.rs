@@ -212,7 +212,7 @@ pub unsafe fn run_native_app(argc: c_int, argv: *mut *mut c_char) -> c_int {
                 DaemonCmd::AttachUi => {
                     chord_poller.close_all();
                     set_headless_flag(false);
-                    host.audio_engine().set_background_mode(false);
+                    host.audio_engine().begin_background_handoff(false);
                     let attach_ms = sdl_ticks_ms();
                     if sdl.open_window_and_gl(attach_ms).is_ok() {
                         daemon_ctrl.ack_attach_ui();
@@ -275,6 +275,10 @@ pub unsafe fn run_native_app(argc: c_int, argv: *mut *mut c_char) -> c_int {
         );
 
         let batch = sdl.poll_input(now_ms, false);
+        if batch.power_wake_occurred {
+            prev_frame_ms = now_ms;
+            last_user_input_ms = now_ms;
+        }
         host.set_jack_plugged(sdl.jack_plugged());
         if boot_trace_iter == 0 {
             boot_log("[09] loop_iter_1_poll_ok");
@@ -408,7 +412,7 @@ pub unsafe fn run_native_app(argc: c_int, argv: *mut *mut c_char) -> c_int {
             last_user_input_ms = now_ms;
         }
 
-        let should_render = !sdl.app_in_background && !sdl.screen_blanked;
+        let should_render = sdl.can_render_gl();
         if should_render {
             let needs_pcm = matches!(app.stack.last(), Some(Screen::VisualizerActive));
             let (got_frames, tap_sr) = if needs_pcm {
@@ -498,6 +502,18 @@ pub unsafe fn run_native_app(argc: c_int, argv: *mut *mut c_char) -> c_int {
                         if out.quit_requested {
                             break 'app_loop;
                         }
+                        if out.minimize_requested && host.is_linux_brick() {
+                            app.clear_transient_inputs(&mut host);
+                            app.sync_queue_from_host(&mut host);
+                            enter_headless_mode(
+                                &mut headless,
+                                &mut headless_paused_since_ms,
+                                &mut sdl,
+                                &mut daemon_ctrl,
+                                &host,
+                            );
+                            continue 'app_loop;
+                        }
                     }
                     Err(err) => {
                         if let Some(ref mut ui) = sdl.ui {
@@ -536,6 +552,18 @@ pub unsafe fn run_native_app(argc: c_int, argv: *mut *mut c_char) -> c_int {
                         }
                         if out.quit_requested {
                             break 'app_loop;
+                        }
+                        if out.minimize_requested && host.is_linux_brick() {
+                            app.clear_transient_inputs(&mut host);
+                            app.sync_queue_from_host(&mut host);
+                            enter_headless_mode(
+                                &mut headless,
+                                &mut headless_paused_since_ms,
+                                &mut sdl,
+                                &mut daemon_ctrl,
+                                &host,
+                            );
+                            continue 'app_loop;
                         }
                     }
                     Err(err) => {
@@ -590,12 +618,15 @@ fn enter_headless_mode(
     daemon_ctrl: &mut DaemonController,
     host: &SdlNativeHost,
 ) {
+    // Step 1: Synchronously fade out & close `hw:0,0`, restore `hw:audiocodec` while silent,
+    // and reopen `"Playback"` (`dmix`) at `gain = 0.0` BEFORE SDL teardown or `DETACHED` IPC
+    // so NextUI / `launch.sh` cannot raise hardware codec gain while foreground PCM is in flight.
+    set_headless_flag(true);
+    host.audio_engine().begin_background_handoff(true);
     host.persist_resume_queue();
     sdl.drain_release_before_minimize(250);
     hw_backlight_on();
     sdl.destroy_for_headless();
-    set_headless_flag(true);
-    host.audio_engine().set_background_mode(true);
     daemon_ctrl.detach_client();
     *headless = true;
     *headless_paused_since_ms = None;

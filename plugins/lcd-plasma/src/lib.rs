@@ -128,7 +128,7 @@ fn run_lcd_plasma(ctx: &mut HostContext, _file: Option<&Path>) -> i32 {
         if inp.should_exit || inp.pressed(btn::B) {
             return 0;
         }
-        if inp.menu_requested || inp.pressed(btn::START | btn::MENU) {
+        if inp.menu_requested || inp.pressed(btn::START | btn::MENU) || inp.suspend_to_menu() {
             if open_plasma_menu(ctx, &mut preset, &mut paused) {
                 return 0;
             }

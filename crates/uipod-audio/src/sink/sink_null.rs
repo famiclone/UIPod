@@ -103,6 +103,11 @@ impl AudioSink for NullTestSink {
         self.bg_mode.store(background, Ordering::Release);
     }
 
+    fn begin_background_handoff(&self, background: bool, req_seq: u64) {
+        self.bg_mode.store(background, Ordering::Release);
+        self.bridge.complete_mode_handoff_step4(req_seq);
+    }
+
     fn adjust_background_volume_steps(&self, _delta_steps: i32) {}
 
     fn set_direct_dac_hw0(&self, enabled: bool) {

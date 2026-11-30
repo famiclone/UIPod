@@ -17,8 +17,9 @@ use uipod_ui::{UiEngine, VizEngine};
 )]
 use crate::hw_bridge::{
     hw_backlight_off as c_hw_backlight_off, hw_backlight_on as c_hw_backlight_on,
-    hw_complete_wake as c_hw_complete_wake, hw_is_panel_dark as c_hw_is_panel_dark,
-    hw_take_woke_flag as c_hw_take_woke_flag, set_drawable_size_atomic,
+    hw_complete_wake as c_hw_complete_wake, hw_has_woke_flag as c_hw_has_woke_flag,
+    hw_is_panel_dark as c_hw_is_panel_dark, hw_take_woke_flag as c_hw_take_woke_flag,
+    set_drawable_size_atomic,
 };
 #[cfg_attr(
     any(test, not(any(target_os = "linux", target_os = "android"))),
@@ -29,6 +30,7 @@ use crate::daemon::read_brick_hold_locked;
 
 pub const LOGICAL_W: u32 = 1024;
 pub const LOGICAL_H: u32 = 768;
+pub const POWER_LONG_PRESS_MS: u64 = 1_500;
 const STICK_PRESS_DEADZONE: i32 = 4500;
 const STICK_RELEASE_DEADZONE: i32 = 2200;
 #[cfg(all(not(test), any(target_os = "linux", target_os = "android")))]
@@ -39,6 +41,8 @@ pub struct PolledInputBatch {
     pub quit_requested: bool,
     pub poweroff_requested: bool,
     pub minimize_requested: bool,
+    pub power_sleep_requested: bool,
+    pub power_wake_occurred: bool,
     pub app_backgrounded_change: Option<bool>,
     pub drawable_resized: Option<(u32, u32)>,
     pub hold_locked: bool,
@@ -937,6 +941,8 @@ pub struct SdlDisplayContext {
     power_down_ms: Option<u64>,
     power_long_fired: bool,
     pub screen_blanked: bool,
+    pub power_sleep_active: bool,
+    swap_count: u64,
     pub last_activity_ms: u64,
     pub reattach_guard_until_ms: u64,
     minimize_chord_latched: bool,
@@ -944,6 +950,9 @@ pub struct SdlDisplayContext {
     // Volume rocker repeat when held
     vol_held_dir: i32,
     last_vol_repeat_ms: u64,
+
+    #[cfg(test)]
+    queued_power_events: std::collections::VecDeque<bool>,
 
     #[cfg(all(not(test), target_os = "linux", not(target_os = "android")))]
     fg_watcher: Option<linux_hw_watch::LinuxForegroundWatcher>,
@@ -986,11 +995,15 @@ impl SdlDisplayContext {
             power_down_ms: None,
             power_long_fired: false,
             screen_blanked: false,
+            power_sleep_active: false,
+            swap_count: 0,
             last_activity_ms: 0,
             reattach_guard_until_ms: 0,
             minimize_chord_latched: false,
             vol_held_dir: 0,
             last_vol_repeat_ms: 0,
+            #[cfg(test)]
+            queued_power_events: std::collections::VecDeque::new(),
             #[cfg(all(not(test), target_os = "linux", not(target_os = "android")))]
             fg_watcher: None,
         }
@@ -1168,6 +1181,7 @@ impl SdlDisplayContext {
         }
 
         self.screen_blanked = false;
+        self.power_sleep_active = false;
         self.last_activity_ms = now_ms;
         self.reset_held_inputs();
         if c_hw_is_panel_dark() {
@@ -1248,6 +1262,10 @@ impl SdlDisplayContext {
     /// modal plugin execution, and arms a `guard_ms` input debounce window.
     pub fn drain_and_suppress_held_inputs(&mut self, now_ms: u64, guard_ms: u64) {
         let _ = self.poll_input(now_ms, false);
+        self.suppress_currently_held(now_ms, guard_ms);
+    }
+
+    pub fn suppress_currently_held(&mut self, now_ms: u64, guard_ms: u64) {
         let raw_now = self.kbd_mask
             | self.joy_btn_mask
             | self.hat_mask
@@ -1263,6 +1281,17 @@ impl SdlDisplayContext {
     #[cfg(test)]
     pub(crate) fn set_test_joy_mask(&mut self, mask: u32) {
         self.joy_btn_mask = mask;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn queue_test_power_key_event(&mut self, is_down: bool) {
+        self.queued_power_events.push_back(is_down);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn queue_test_power_short_press(&mut self) {
+        self.queued_power_events.push_back(true);
+        self.queued_power_events.push_back(false);
     }
 
     /// Tears down the SDL2 Window, GLES3 context, `UiEngine`, `VizEngine`, and foreground `evdev`
@@ -1324,14 +1353,27 @@ impl SdlDisplayContext {
         }
     }
 
+    #[inline]
+    pub fn swap_count(&self) -> u64 {
+        self.swap_count
+    }
+
+    #[inline]
+    pub fn can_render_gl(&self) -> bool {
+        !self.app_in_background
+            && !self.screen_blanked
+            && (!c_hw_is_panel_dark() || c_hw_has_woke_flag())
+    }
+
     pub fn swap_buffers(&mut self) {
-        if self.app_in_background {
+        if self.app_in_background || self.screen_blanked {
             return;
         }
         let woke = c_hw_take_woke_flag();
         if c_hw_is_panel_dark() && !woke {
             return;
         }
+        self.swap_count = self.swap_count.wrapping_add(1);
         #[cfg(all(not(test), any(target_os = "linux", target_os = "android")))]
         unsafe {
             if !self.window.is_null() {
@@ -1341,11 +1383,12 @@ impl SdlDisplayContext {
         if woke {
             c_hw_complete_wake();
             self.screen_blanked = false;
+            self.power_sleep_active = false;
         }
     }
 
     pub fn present_raw_bgr(&mut self, fb_bgr: &[u8]) {
-        if self.app_in_background {
+        if !self.can_render_gl() {
             return;
         }
         #[cfg(all(not(test), any(target_os = "linux", target_os = "android")))]
@@ -1362,6 +1405,7 @@ impl SdlDisplayContext {
 
     pub fn wake_screen(&mut self, now_ms: u64) {
         self.screen_blanked = false;
+        self.power_sleep_active = false;
         self.last_activity_ms = now_ms;
         c_hw_backlight_on();
     }
@@ -1373,6 +1417,12 @@ impl SdlDisplayContext {
         }
     }
 
+    pub fn enter_power_sleep(&mut self) {
+        self.power_sleep_active = true;
+        self.screen_blanked = true;
+        c_hw_backlight_off();
+    }
+
     pub fn tick_backlight_timeout(
         &mut self,
         now_ms: u64,
@@ -1381,9 +1431,6 @@ impl SdlDisplayContext {
     ) {
         if inhibit_blanking {
             self.last_activity_ms = now_ms;
-            if self.screen_blanked {
-                self.wake_screen(now_ms);
-            }
             return;
         }
         if timeout_sec > 0 && !self.screen_blanked {
@@ -1394,7 +1441,60 @@ impl SdlDisplayContext {
         }
     }
 
+    #[cfg_attr(
+        not(any(test, target_os = "linux", target_os = "android")),
+        allow(dead_code)
+    )]
+    #[inline]
+    fn handle_power_key_down(&mut self, now_ms: u64) {
+        if self.power_down_ms.is_none() {
+            self.power_down_ms = Some(now_ms);
+            self.power_long_fired = false;
+        }
+    }
+
+    #[cfg_attr(
+        not(any(test, target_os = "linux", target_os = "android")),
+        allow(dead_code)
+    )]
+    #[inline]
+    fn handle_power_key_up(
+        &mut self,
+        now_ms: u64,
+        defer_blank: bool,
+        batch: &mut PolledInputBatch,
+    ) {
+        if self.power_down_ms.take().is_some() && !self.power_long_fired {
+            let panel_asleep = self.screen_blanked
+                || self.power_sleep_active
+                || (c_hw_is_panel_dark() && !c_hw_has_woke_flag());
+            if panel_asleep {
+                self.wake_screen(now_ms);
+                batch.power_wake_occurred = true;
+            } else if defer_blank {
+                batch.power_sleep_requested = true;
+            } else {
+                self.enter_power_sleep();
+                batch.power_sleep_requested = true;
+            }
+        }
+        self.power_long_fired = false;
+    }
+
     pub fn poll_input(&mut self, now_ms: u64, suppress_analog_dpad: bool) -> PolledInputBatch {
+        self.poll_input_ex(now_ms, suppress_analog_dpad, false)
+    }
+
+    #[cfg_attr(
+        not(any(test, target_os = "linux", target_os = "android")),
+        allow(unused_variables)
+    )]
+    pub fn poll_input_ex(
+        &mut self,
+        now_ms: u64,
+        suppress_analog_dpad: bool,
+        defer_power_blank: bool,
+    ) -> PolledInputBatch {
         let mut batch = PolledInputBatch {
             hold_locked: read_brick_hold_locked(),
             ..Default::default()
@@ -1475,9 +1575,8 @@ impl SdlDisplayContext {
                         let repeat = ev.key_repeat() != 0;
                         // Power button is ALWAYS evaluated, even while Hold is locked!
                         if sc == SDL_SCANCODE_POWER {
-                            if !repeat && self.power_down_ms.is_none() {
-                                self.power_down_ms = Some(now_ms);
-                                self.power_long_fired = false;
+                            if !repeat {
+                                self.handle_power_key_down(now_ms);
                             }
                         } else if sc == SDL_SCANCODE_VOLUMEUP {
                             if !batch.hold_locked {
@@ -1504,14 +1603,7 @@ impl SdlDisplayContext {
                     SDL_KEYUP => {
                         let sc = ev.key_scancode();
                         if sc == SDL_SCANCODE_POWER {
-                            if self.power_down_ms.take().is_some() && !self.power_long_fired {
-                                if self.screen_blanked || c_hw_is_panel_dark() {
-                                    self.wake_screen(now_ms);
-                                } else {
-                                    self.blank_screen();
-                                }
-                            }
-                            self.power_long_fired = false;
+                            self.handle_power_key_up(now_ms, defer_power_blank, &mut batch);
                         } else if sc == SDL_SCANCODE_VOLUMEUP || sc == SDL_SCANCODE_VOLUMEDOWN {
                             self.vol_held_dir = 0;
                         } else {
@@ -1631,9 +1723,18 @@ impl SdlDisplayContext {
             }
         }
 
-        // Check long-press Power (`>= 1000ms` -> safe hardware poweroff, even when Hold is locked!)
+        #[cfg(test)]
+        while let Some(is_down) = self.queued_power_events.pop_front() {
+            if is_down {
+                self.handle_power_key_down(now_ms);
+            } else {
+                self.handle_power_key_up(now_ms, defer_power_blank, &mut batch);
+            }
+        }
+
+        // Check long-press Power (`>= 1.5s` -> safe hardware poweroff, even when Hold is locked!)
         if let Some(down_ms) = self.power_down_ms {
-            if !self.power_long_fired && now_ms.saturating_sub(down_ms) >= 1_000 {
+            if !self.power_long_fired && now_ms.saturating_sub(down_ms) >= POWER_LONG_PRESS_MS {
                 self.power_long_fired = true;
                 batch.poweroff_requested = true;
             }
@@ -1672,6 +1773,14 @@ impl SdlDisplayContext {
             return batch;
         }
 
+        // While manually asleep via POWER (or on the wake POWER key release itself), ignore all
+        // face/D-pad/shoulder buttons and chords so gameplay cannot fire while the panel is dark.
+        if self.power_sleep_active || batch.power_wake_occurred {
+            self.suppressed_until_release |= raw_now;
+            self.combined_held = 0;
+            return batch;
+        }
+
         // TrimUI Brick `MENU + START` Minimize-to-Background chord
         let chord_bits = btn::MENU | btn::START;
         let chord_down = (raw_now & chord_bits) == chord_bits;
@@ -1700,9 +1809,10 @@ impl SdlDisplayContext {
         let newly_pressed = effective_now & !self.combined_held;
         let newly_released = self.combined_held & !effective_now;
 
-        // If screen is blanked, the first non-volume button press wakes the panel WITHOUT firing UI action!
-        if (self.screen_blanked || c_hw_is_panel_dark()) && newly_pressed != 0 {
+        // If screen is idle-blanked, the first non-volume button press wakes the panel WITHOUT firing UI action!
+        if self.screen_blanked && newly_pressed != 0 {
             self.wake_screen(now_ms);
+            batch.power_wake_occurred = true;
             self.suppressed_until_release |= effective_now;
             self.combined_held = 0;
             return batch;
@@ -1824,7 +1934,51 @@ fn map_scancode_to_btn(sc: i32) -> u32 {
     }
 }
 
+#[cfg(test)]
+static TEST_VIRTUAL_CLOCK_MS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(u64::MAX);
+
+#[cfg(test)]
+fn test_sleep_hook_slot() -> &'static std::sync::Mutex<Option<Box<dyn FnMut(u32) + Send>>> {
+    static HOOK: std::sync::OnceLock<std::sync::Mutex<Option<Box<dyn FnMut(u32) + Send>>>> =
+        std::sync::OnceLock::new();
+    HOOK.get_or_init(|| std::sync::Mutex::new(None))
+}
+
+#[cfg(test)]
+pub(crate) fn set_test_virtual_clock_ms(ms: Option<u64>) {
+    TEST_VIRTUAL_CLOCK_MS.store(
+        ms.unwrap_or(u64::MAX),
+        std::sync::atomic::Ordering::SeqCst,
+    );
+}
+
+#[cfg(test)]
+pub(crate) fn advance_test_virtual_clock_ms(delta_ms: u64) {
+    let cur = TEST_VIRTUAL_CLOCK_MS.load(std::sync::atomic::Ordering::SeqCst);
+    if cur != u64::MAX {
+        TEST_VIRTUAL_CLOCK_MS.store(
+            cur.saturating_add(delta_ms),
+            std::sync::atomic::Ordering::SeqCst,
+        );
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn set_test_sleep_hook(hook: Option<Box<dyn FnMut(u32) + Send>>) {
+    if let Ok(mut slot) = test_sleep_hook_slot().lock() {
+        *slot = hook;
+    }
+}
+
 pub fn sdl_ticks_ms() -> u64 {
+    #[cfg(test)]
+    {
+        let v = TEST_VIRTUAL_CLOCK_MS.load(std::sync::atomic::Ordering::SeqCst);
+        if v != u64::MAX {
+            return v;
+        }
+    }
     #[cfg(all(not(test), any(target_os = "linux", target_os = "android")))]
     unsafe {
         raw_sdl::SDL_GetTicks() as u64
@@ -1837,6 +1991,19 @@ pub fn sdl_ticks_ms() -> u64 {
 }
 
 pub fn sdl_sleep_ms(ms: u32) {
+    #[cfg(test)]
+    {
+        let v = TEST_VIRTUAL_CLOCK_MS.load(std::sync::atomic::Ordering::SeqCst);
+        if v != u64::MAX {
+            advance_test_virtual_clock_ms(ms as u64);
+            if let Ok(mut slot) = test_sleep_hook_slot().lock() {
+                if let Some(ref mut cb) = *slot {
+                    cb(ms);
+                }
+            }
+            return;
+        }
+    }
     #[cfg(all(not(test), any(target_os = "linux", target_os = "android")))]
     unsafe {
         raw_sdl::SDL_Delay(ms);

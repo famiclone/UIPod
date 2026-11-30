@@ -1211,9 +1211,22 @@ impl PluginContextMenu {
         self.help_modal.close();
     }
 
+    /// Opens the context menu idempotently, preserving selection and any open `Help` modal if already open.
+    #[inline]
+    pub fn open_idempotent(&mut self) {
+        if !self.open {
+            self.open();
+        }
+    }
+
     pub fn close(&mut self) {
         self.open = false;
         self.help_modal.close();
+    }
+
+    #[inline]
+    pub const fn is_open(&self) -> bool {
+        self.open
     }
 
     #[inline]

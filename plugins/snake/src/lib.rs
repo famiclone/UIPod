@@ -680,7 +680,18 @@ fn run_snake(ctx: &mut HostContext, _file: Option<&Path>) -> i32 {
             save_state(ctx, &game, scores);
             return 0;
         }
+        if inp.suspend_to_menu() {
+            save_state(ctx, &game, scores);
+            if !popup.open {
+                if open_system_menu(ctx, &mut game, &mut scores, &mut popup) {
+                    return 0;
+                }
+                last_step_ms = ctx.ticks_ms();
+                continue;
+            }
+        }
         if inp.menu_requested {
+            save_state(ctx, &game, scores);
             if open_system_menu(ctx, &mut game, &mut scores, &mut popup) {
                 return 0;
             }

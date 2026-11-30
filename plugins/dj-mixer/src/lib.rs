@@ -1053,7 +1053,16 @@ fn run_dj_mixer(ctx: &mut HostContext, _open_path: Option<&Path>) -> i32 {
 
         let tel = ctx.dj_telemetry().unwrap_or_default();
 
-        if input.menu_requested {
+        if input.suspend_to_menu() && state.loader.open {
+            for d in [DjDeckId::DeckA, DjDeckId::DeckB] {
+                ctx.dj_deck_set_tempo(d, state.deck_ratios[d.index()], state.tempo_mode, 0.0);
+            }
+            state.cue_preview_held = [false, false];
+            last_ms = ctx.ticks_ms();
+            continue;
+        }
+
+        if input.menu_requested || input.suspend_to_menu() {
             // Release any active momentary bend / stutter before entering modal system menu
             for d in [DjDeckId::DeckA, DjDeckId::DeckB] {
                 ctx.dj_deck_set_tempo(d, state.deck_ratios[d.index()], state.tempo_mode, 0.0);

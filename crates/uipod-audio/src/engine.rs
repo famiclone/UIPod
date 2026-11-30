@@ -185,6 +185,15 @@ pub struct SharedEngineBridge {
     pub manual_dj_telemetry: SeqLock<PluginDjTelemetry>,
     stream_prepare_hook: Mutex<Option<StreamPrepareFn>>,
     seek_gen: AtomicU32,
+
+    /// Lock-free real-time mode handoff gate (`hw:0,0 <-> dmix`) read directly on every sink quantum
+    /// with zero `DecodeWorker` `AudioCmd` queue roundtrip.
+    pub handoff_mute_gate: AtomicBool,
+    pub bg_mode_flag: AtomicBool,
+    handoff_req_seq: AtomicU64,
+    handoff_ack_seq: AtomicU64,
+    handoff_sync_mtx: Mutex<()>,
+    handoff_sync_cv: Condvar,
 }
 
 impl SharedEngineBridge {
@@ -220,7 +229,89 @@ impl SharedEngineBridge {
             manual_dj_telemetry: SeqLock::new(PluginDjTelemetry::default()),
             stream_prepare_hook: Mutex::new(None),
             seek_gen: AtomicU32::new(1),
+            handoff_mute_gate: AtomicBool::new(false),
+            bg_mode_flag: AtomicBool::new(false),
+            handoff_req_seq: AtomicU64::new(0),
+            handoff_ack_seq: AtomicU64::new(0),
+            handoff_sync_mtx: Mutex::new(()),
+            handoff_sync_cv: Condvar::new(),
         })
+    }
+
+    #[inline]
+    pub fn is_handoff_mute_gated(&self) -> bool {
+        self.handoff_mute_gate.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub fn is_background_mode(&self) -> bool {
+        self.bg_mode_flag.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub fn handoff_req_seq(&self) -> u64 {
+        self.handoff_req_seq.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub fn handoff_ack_seq(&self) -> u64 {
+        self.handoff_ack_seq.load(Ordering::Acquire)
+    }
+
+    /// Arm a lock-free `Foreground <-> Background` handoff pre-gate directly on `SharedEngineBridge`.
+    #[inline]
+    pub fn request_mode_handoff(&self, background: bool) -> u64 {
+        self.bg_mode_flag.store(background, Ordering::Release);
+        self.handoff_mute_gate.store(true, Ordering::Release);
+        self.handoff_req_seq.fetch_add(1, Ordering::AcqRel) + 1
+    }
+
+    /// Signal completion of Step 4 (old PCM silent & closed, HW mixer updated while silent, new PCM
+    /// opened at `current_sw_gain = 0.0` ready to fade in).
+    pub fn complete_mode_handoff_step4(&self, ack_seq: u64) {
+        let mut cur = self.handoff_ack_seq.load(Ordering::Relaxed);
+        while ack_seq > cur {
+            match self.handoff_ack_seq.compare_exchange_weak(
+                cur,
+                ack_seq,
+                Ordering::AcqRel,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => break,
+                Err(actual) => cur = actual,
+            }
+        }
+        if self.handoff_ack_seq.load(Ordering::Acquire)
+            >= self.handoff_req_seq.load(Ordering::Acquire)
+        {
+            self.handoff_mute_gate.store(false, Ordering::Release);
+        }
+        let _g = self.handoff_sync_mtx.lock().unwrap();
+        self.handoff_sync_cv.notify_all();
+    }
+
+    /// Bounded wait (`<= timeout`) for the real-time sink thread to finish Step 4 of the mode handoff.
+    pub fn wait_mode_handoff_step4(&self, req_seq: u64, timeout: Duration) -> bool {
+        if self.handoff_ack_seq.load(Ordering::Acquire) >= req_seq {
+            return true;
+        }
+        let mut g = self.handoff_sync_mtx.lock().unwrap();
+        let deadline = std::time::Instant::now() + timeout;
+        while self.handoff_ack_seq.load(Ordering::Acquire) < req_seq {
+            let now = std::time::Instant::now();
+            if now >= deadline {
+                return false;
+            }
+            let (ng, res) = self
+                .handoff_sync_cv
+                .wait_timeout(g, deadline.duration_since(now))
+                .unwrap();
+            g = ng;
+            if res.timed_out() && std::time::Instant::now() >= deadline {
+                break;
+            }
+        }
+        self.handoff_ack_seq.load(Ordering::Acquire) >= req_seq
     }
 
     #[inline]
@@ -2616,9 +2707,34 @@ impl AudioEngine {
         });
     }
 
-    pub fn set_background_mode(&self, background: bool) {
-        self.sink.set_background_mode(background);
+    /// Synchronously arm the lock-free RT handoff pre-gate (`handoff_mute_gate` + `bg_mode_flag`)
+    /// and wait (`<= 35 ms` bounded condvar/atomic ack; `< 2 ms` when paused/stopped) for the
+    /// hardware sink to fade out to `0.0`, flush 1 silent period, close the old PCM handle,
+    /// reconfigure `hw:audiocodec` while silent, and reopen at `current_sw_gain = 0.0`.
+    pub fn begin_background_handoff(&self, background: bool) {
+        if self.bridge.is_background_mode() == background
+            && self.bridge.handoff_ack_seq() >= self.bridge.handoff_req_seq()
+        {
+            return;
+        }
+        let req_seq = self.bridge.request_mode_handoff(background);
+        self.sink.begin_background_handoff(background, req_seq);
+        if self.sink.supports_async_handoff() {
+            if !self
+                .bridge
+                .wait_mode_handoff_step4(req_seq, Duration::from_millis(35))
+            {
+                // Timeout fail-safe so UI can never hang even if a kernel driver stalls
+                self.bridge.complete_mode_handoff_step4(req_seq);
+            }
+        } else {
+            self.bridge.complete_mode_handoff_step4(req_seq);
+        }
         self.send_cmd(AudioCmd::SetBackgroundMode { background });
+    }
+
+    pub fn set_background_mode(&self, background: bool) {
+        self.begin_background_handoff(background);
     }
 
     pub fn adjust_background_volume_steps(&self, delta_steps: i32) {

@@ -35,6 +35,7 @@ void backlight_hw_on(void);
 void backlight_hw_off(void);
 void backlight_hw_brightness(int brightness);
 void backlight_hw_complete_wake(void);
+bool backlight_hw_has_woke_flag(void);
 bool backlight_hw_take_woke_flag(void);
 bool backlight_hw_is_panel_dark(void);
 

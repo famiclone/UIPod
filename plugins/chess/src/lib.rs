@@ -412,7 +412,33 @@ impl ChessApp {
         (by_white, by_black, mat[0] - mat[1])
     }
 
+    pub fn suspend_to_menu(&mut self) -> StepOutcome {
+        self.ai_job = None;
+        if !self.help_modal.open
+            && !self.result_popup.open
+            && self.pending_promo.is_none()
+            && self.modal == ChessModal::None
+        {
+            self.modal = ChessModal::Pause { sel: 0 };
+        }
+        StepOutcome::StateMutated
+    }
+
+    #[inline]
+    pub fn elapsed_total_ms(&self) -> u64 {
+        (self.elapsed_sec as u64) * 1_000 + (self.sec_accum_ms as u64)
+    }
+
+    #[inline]
+    pub fn undo_depth(&self) -> usize {
+        self.history.len()
+    }
+
     pub fn step(&mut self, dt_ms: u32, pressed: u32, menu_requested: bool, salt: u64) -> StepOutcome {
+        if (pressed & btn::SUSPEND_MENU) != 0 {
+            return self.suspend_to_menu();
+        }
+
         if self.help_modal.open {
             if menu_requested {
                 self.help_modal.close();
@@ -431,7 +457,7 @@ impl ChessApp {
             if menu_requested || (pressed & (btn::START | btn::MENU)) != 0 {
                 self.result_popup.close();
                 self.modal = ChessModal::Pause { sel: 0 };
-                return StepOutcome::Continue;
+                return StepOutcome::StateMutated;
             }
             match self.result_popup.handle_input(pressed) {
                 PopupAction::Selected(0) => {
@@ -470,8 +496,9 @@ impl ChessApp {
         }
 
         if menu_requested || (pressed & (btn::START | btn::MENU)) != 0 {
+            self.ai_job = None;
             self.modal = ChessModal::Pause { sel: 0 };
-            return StepOutcome::Continue;
+            return StepOutcome::StateMutated;
         }
 
         if self.status.is_over() {
@@ -481,7 +508,7 @@ impl ChessApp {
             }
             if (pressed & btn::B) != 0 {
                 self.modal = ChessModal::Pause { sel: 0 };
-                return StepOutcome::Continue;
+                return StepOutcome::StateMutated;
             }
             if (pressed & (btn::Y | btn::L)) != 0 && self.undo() {
                 return StepOutcome::StateMutated;
@@ -538,8 +565,9 @@ impl ChessApp {
         if let ChessMode::VsAi { level, human_color } = self.mode {
             if !self.status.is_over() && self.pos.side != human_color {
                 if (pressed & btn::B) != 0 {
+                    self.ai_job = None;
                     self.modal = ChessModal::Pause { sel: 0 };
-                    return StepOutcome::Continue;
+                    return StepOutcome::StateMutated;
                 }
                 let job = self.ai_job.get_or_insert_with(|| {
                     ChessAiSearch::start(
@@ -567,10 +595,10 @@ impl ChessApp {
         if (pressed & btn::B) != 0 {
             if self.selected_sq.is_some() {
                 self.selected_sq = None;
-            } else {
-                self.modal = ChessModal::Pause { sel: 0 };
+                return StepOutcome::Continue;
             }
-            return StepOutcome::Continue;
+            self.modal = ChessModal::Pause { sel: 0 };
+            return StepOutcome::StateMutated;
         }
 
         let mut df = 0i32;
@@ -850,6 +878,8 @@ impl ChessApp {
             b.push(sl);
             b.extend_from_slice(&sb[..sl as usize]);
         }
+        b.extend_from_slice(b"UCH2");
+        b.extend_from_slice(&self.sec_accum_ms.to_le_bytes());
         b
     }
 
@@ -948,6 +978,17 @@ impl ChessApp {
         let cached_legal = pos.legal_moves();
         let status = pos.evaluate_status(&hash_history);
 
+        let mut sec_accum_ms = 0u32;
+        if bytes.len() >= p + 8 && &bytes[p..p + 4] == b"UCH2" {
+            sec_accum_ms = u32::from_le_bytes([
+                bytes[p + 4],
+                bytes[p + 5],
+                bytes[p + 6],
+                bytes[p + 7],
+            ])
+            .min(999);
+        }
+
         Some(Self {
             mode,
             side_pref,
@@ -968,7 +1009,7 @@ impl ChessApp {
             hash_history,
             cached_legal,
             ai_job: None,
-            sec_accum_ms: 0,
+            sec_accum_ms,
             seed_counter: pos.zobrist | 1,
         })
     }
@@ -1357,5 +1398,61 @@ mod tests {
         );
         assert_eq!(canvas.header_title.as_deref(), Some("Chess"));
         assert!(canvas.min_fsz >= 24.0, "unexpected micro-font {}", canvas.min_fsz);
+    }
+
+    #[test]
+    fn power_suspend_atomic_autosave_restores_board_move_stack_timer_and_idempotent_menu() {
+        let tmp = std::env::temp_dir().join(format!(
+            "uipod_chess_suspend_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let state_path = tmp.join(SAVE_KEY);
+
+        let mut app = ChessApp::new(2026_11_30);
+        app.start_new_game(ChessMode::PassAndPlay, 7);
+        let start_squares = app.pos.squares;
+
+        let mv1 = app.cached_legal[0];
+        app.apply_move(mv1);
+        let after_one_squares = app.pos.squares;
+        let mv2 = app.cached_legal[0];
+        app.apply_move(mv2);
+        assert_eq!(app.step(4_320, 0, false, 8), StepOutcome::Continue);
+        assert_eq!(app.undo_depth(), 2);
+        assert_eq!(app.elapsed_total_ms(), 4_320);
+        assert!(!app.is_menu_open());
+
+        // Dispatch POWER pre-sleep (`btn::SUSPEND_MENU`) without exiting
+        let out = app.step(16, btn::SUSPEND_MENU, false, 9);
+        assert_eq!(out, StepOutcome::StateMutated);
+        assert!(uipod_plugin_sdk::write_atomic_synced(
+            &state_path,
+            &app.serialize()
+        ));
+        assert!(state_path.is_file(), "chess_state.bin must exist immediately");
+        assert!(!tmp.join("chess_state.bin.tmp").exists());
+        assert!(app.is_menu_open());
+        assert_eq!(app.elapsed_total_ms(), 4_320);
+
+        // Idempotent second suspend while menu is already open
+        assert_eq!(
+            app.step(16, btn::SUSPEND_MENU, false, 10),
+            StepOutcome::StateMutated
+        );
+        assert!(app.is_menu_open());
+
+        let raw = std::fs::read(&state_path).unwrap();
+        let mut restored = ChessApp::deserialize(&raw).expect("deserialize chess_state.bin");
+        assert_eq!(restored.pos.squares, app.pos.squares);
+        assert_eq!(restored.undo_depth(), 2);
+        assert_eq!(restored.elapsed_total_ms(), 4_320);
+        assert!(restored.undo());
+        assert_eq!(restored.pos.squares, after_one_squares);
+        assert!(restored.undo());
+        assert_eq!(restored.pos.squares, start_squares);
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

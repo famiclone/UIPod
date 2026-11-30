@@ -436,6 +436,23 @@ impl MahjongApp {
         ok
     }
 
+    pub fn suspend_to_menu(&mut self) -> StepOutcome {
+        if !self.help_modal.open && !self.result_popup.open && !self.menu_open {
+            self.open_menu();
+        }
+        StepOutcome::StateMutated
+    }
+
+    #[inline]
+    pub fn elapsed_total_ms(&self) -> u64 {
+        (self.elapsed_sec as u64) * 1_000 + (self.sec_accum_ms as u64)
+    }
+
+    #[inline]
+    pub fn undo_depth(&self) -> usize {
+        self.undo_stack.len()
+    }
+
     pub fn step(
         &mut self,
         dt_ms: u32,
@@ -443,6 +460,10 @@ impl MahjongApp {
         menu_requested: bool,
         salt: u64,
     ) -> StepOutcome {
+        if (pressed & btn::SUSPEND_MENU) != 0 {
+            return self.suspend_to_menu();
+        }
+
         if let Some(mut pop) = self.pop_anim {
             if dt_ms >= pop.rem_ms {
                 self.pop_anim = None;
@@ -470,7 +491,7 @@ impl MahjongApp {
             if menu_requested || (pressed & (btn::START | btn::MENU)) != 0 {
                 self.close_popup();
                 self.open_menu();
-                return StepOutcome::Continue;
+                return StepOutcome::StateMutated;
             }
             match (self.popup_kind, self.result_popup.handle_input(pressed)) {
                 (MahjongPopupKind::Victory, PopupAction::Selected(0)) => {
@@ -480,7 +501,7 @@ impl MahjongApp {
                 (MahjongPopupKind::Victory, PopupAction::Selected(1)) => {
                     self.close_popup();
                     self.open_menu();
-                    return StepOutcome::Continue;
+                    return StepOutcome::StateMutated;
                 }
                 (MahjongPopupKind::Victory, PopupAction::Selected(_)) => return StepOutcome::Exit,
                 (MahjongPopupKind::DeadEnd, PopupAction::Selected(0)) => {
@@ -529,6 +550,7 @@ impl MahjongApp {
             }
             if (pressed & btn::B) != 0 {
                 self.open_menu();
+                return StepOutcome::StateMutated;
             }
             return StepOutcome::Continue;
         }
@@ -761,6 +783,8 @@ impl MahjongApp {
             b.push(u.kind_a.0);
             b.push(u.kind_b.0);
         }
+        b.extend_from_slice(b"UMJ2");
+        b.extend_from_slice(&self.sec_accum_ms.to_le_bytes());
         b
     }
 
@@ -814,6 +838,17 @@ impl MahjongApp {
             off += 4;
         }
 
+        let mut sec_accum_ms = 0u32;
+        if bytes.len() >= off + 8 && &bytes[off..off + 4] == b"UMJ2" {
+            sec_accum_ms = u32::from_le_bytes([
+                bytes[off + 4],
+                bytes[off + 5],
+                bytes[off + 6],
+                bytes[off + 7],
+            ])
+            .min(999);
+        }
+
         let coords = build_layout_coords(layout);
         let open_pairs = open_matching_pairs(&coords, &tiles, &present);
         let rem = present.iter().filter(|&&p| p).count();
@@ -840,7 +875,7 @@ impl MahjongApp {
             uk_locale: false,
             popup_kind: MahjongPopupKind::None,
             undo_stack,
-            sec_accum_ms: 0,
+            sec_accum_ms,
             seed_counter: (elapsed_sec as u64).wrapping_mul(0x9E37_79B9) | 1,
         };
         if has_unfinished {
@@ -1220,5 +1255,59 @@ mod tests {
         );
         assert_eq!(canvas.header_title.as_deref(), Some("Mahjong"));
         assert!(canvas.min_fsz >= 16.0, "unexpected micro-font {}", canvas.min_fsz);
+    }
+
+    #[test]
+    fn power_suspend_atomic_autosave_restores_board_undo_stack_timer_and_idempotent_menu() {
+        let tmp = std::env::temp_dir().join(format!(
+            "uipod_mahjong_suspend_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let state_path = tmp.join(SAVE_KEY);
+
+        let mut app = MahjongApp::new(2026_11_30);
+        let initial_present = app.present;
+        let (sa, sb) = app.open_pairs[0];
+        app.cursor_slot = sa;
+        assert_eq!(app.step(16, btn::A, false, 1), StepOutcome::Continue);
+        app.cursor_slot = sb;
+        assert_eq!(
+            app.step(6_410, btn::A, false, 2),
+            StepOutcome::StateMutated
+        );
+        assert_eq!(app.undo_depth(), 1);
+        assert_eq!(app.elapsed_total_ms(), 6_426);
+        assert!(!app.is_menu_open());
+
+        let out = app.step(16, btn::SUSPEND_MENU, false, 3);
+        assert_eq!(out, StepOutcome::StateMutated);
+        assert!(uipod_plugin_sdk::write_atomic_synced(
+            &state_path,
+            &app.serialize()
+        ));
+        assert!(state_path.is_file(), "mahjong_state.bin must exist immediately");
+        assert!(!tmp.join("mahjong_state.bin.tmp").exists());
+        assert!(app.is_menu_open());
+        assert_eq!(app.elapsed_total_ms(), 6_426);
+
+        // Idempotent second suspend while menu is already open
+        assert_eq!(
+            app.step(16, btn::SUSPEND_MENU, false, 4),
+            StepOutcome::StateMutated
+        );
+        assert!(app.is_menu_open());
+
+        let raw = std::fs::read(&state_path).unwrap();
+        let mut restored =
+            MahjongApp::deserialize(&raw).expect("deserialize mahjong_state.bin");
+        assert_eq!(restored.present, app.present);
+        assert_eq!(restored.undo_depth(), 1);
+        assert_eq!(restored.elapsed_total_ms(), 6_426);
+        assert!(restored.undo());
+        assert_eq!(restored.present, initial_present);
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

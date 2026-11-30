@@ -322,7 +322,38 @@ impl SolitaireSuite {
         true
     }
 
+    pub fn suspend_to_menu(&mut self) -> StepOutcome {
+        self.klondike.autocompleting = false;
+        self.klondike.grabbed = None;
+        if !self.help_modal.open
+            && !self.result_popup.open
+            && self.modal == SolitaireModal::None
+        {
+            self.modal = self.default_menu_state();
+        }
+        StepOutcome::StateMutated
+    }
+
+    #[inline]
+    pub fn elapsed_total_ms(&self) -> u64 {
+        (self.elapsed_sec as u64) * 1_000 + (self.sec_accum_ms as u64)
+    }
+
+    #[inline]
+    pub fn undo_depth(&self) -> usize {
+        match self.mode {
+            SolitaireMode::KlondikeDraw1 | SolitaireMode::KlondikeDraw3 => {
+                self.klondike.undo_depth()
+            }
+            SolitaireMode::TriPeaks => self.tripeaks.undo_depth(),
+        }
+    }
+
     pub fn step(&mut self, dt_ms: u32, pressed: u32, menu_requested: bool, salt: u64) -> StepOutcome {
+        if (pressed & btn::SUSPEND_MENU) != 0 {
+            return self.suspend_to_menu();
+        }
+
         // Tick animations
         self.klondike.shake_ms = self.klondike.shake_ms.saturating_sub(dt_ms);
         self.tripeaks.shake_ms = self.tripeaks.shake_ms.saturating_sub(dt_ms);
@@ -349,7 +380,7 @@ impl SolitaireSuite {
                 self.result_popup.close();
                 self.popup_dismissed = true;
                 self.modal = SolitaireModal::Pause { sel: 0 };
-                return StepOutcome::Continue;
+                return StepOutcome::StateMutated;
             }
             match (self.popup_kind, self.result_popup.handle_input(pressed)) {
                 (SolitairePopupKind::KlondikeWon, PopupAction::Selected(0)) => {
@@ -446,7 +477,7 @@ impl SolitaireSuite {
 
         if menu_requested || (pressed & (btn::START | btn::MENU)) != 0 {
             self.modal = SolitaireModal::Pause { sel: 0 };
-            return StepOutcome::Continue;
+            return StepOutcome::StateMutated;
         }
 
         let res = match self.mode {
@@ -474,7 +505,7 @@ impl SolitaireSuite {
                 return StepOutcome::Continue;
             }
             self.modal = self.default_menu_state();
-            return StepOutcome::Continue;
+            return StepOutcome::StateMutated;
         }
 
         if self.klondike.won {
@@ -515,7 +546,7 @@ impl SolitaireSuite {
     fn step_tripeaks_input(&mut self, pressed: u32, _salt: u64) -> StepOutcome {
         if (pressed & btn::B) != 0 {
             self.modal = self.default_menu_state();
-            return StepOutcome::Continue;
+            return StepOutcome::StateMutated;
         }
 
         if self.tripeaks.round_cleared {
@@ -720,6 +751,10 @@ impl SolitaireSuite {
         w.u64(self.seed_counter);
         self.klondike.write_bin(&mut w);
         self.tripeaks.write_bin(&mut w);
+        w.buf.extend_from_slice(b"USL2");
+        w.u32(self.sec_accum_ms);
+        self.klondike.write_undo_bin(&mut w);
+        self.tripeaks.write_undo_bin(&mut w);
         w.buf
     }
 
@@ -734,8 +769,16 @@ impl SolitaireSuite {
         let hs2 = r.u32()?;
         let elapsed_sec = r.u32()?;
         let seed_counter = r.u64()?;
-        let klondike = KlondikeGame::read_bin(&mut r)?;
-        let tripeaks = TriPeaksGame::read_bin(&mut r)?;
+        let mut klondike = KlondikeGame::read_bin(&mut r)?;
+        let mut tripeaks = TriPeaksGame::read_bin(&mut r)?;
+        let mut sec_accum_ms = 0u32;
+        if r.take_magic(b"USL2") {
+            if let Some(ms) = r.u32() {
+                sec_accum_ms = ms.min(999);
+                let _ = klondike.read_undo_bin(&mut r);
+                let _ = tripeaks.read_undo_bin(&mut r);
+            }
+        }
 
         Some(Self {
             mode,
@@ -750,7 +793,7 @@ impl SolitaireSuite {
             popup_kind: SolitairePopupKind::None,
             popup_dismissed: false,
             seed_counter: seed_counter | 1,
-            sec_accum_ms: 0,
+            sec_accum_ms,
             autocomp_accum_ms: 0,
         })
     }
@@ -1160,5 +1203,61 @@ mod tests {
         );
         assert_eq!(canvas.header_title.as_deref(), Some("Solitaire"));
         assert!(canvas.min_fsz >= 22.0, "unexpected micro-font {}", canvas.min_fsz);
+    }
+
+    #[test]
+    fn power_suspend_atomic_autosave_restores_board_undo_stack_timer_and_idempotent_menu() {
+        let tmp = std::env::temp_dir().join(format!(
+            "uipod_solitaire_suspend_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let state_path = tmp.join(SAVE_KEY);
+
+        let mut suite = SolitaireSuite::new(2026_11_30);
+        let init_stock = suite.klondike.stock.clone();
+        suite.klondike.cursor = crate::klondike::KlondikeCursor::Top(0);
+        assert_eq!(suite.step(0, btn::A, false, 1), StepOutcome::StateMutated);
+        let after_one_waste = suite.klondike.waste.clone();
+        assert_eq!(
+            suite.step(2_750, btn::A, false, 2),
+            StepOutcome::StateMutated
+        );
+        assert_eq!(suite.undo_depth(), 2);
+        assert_eq!(suite.elapsed_total_ms(), 2_750);
+        assert!(!suite.is_menu_open());
+
+        let out = suite.step(16, btn::SUSPEND_MENU, false, 3);
+        assert_eq!(out, StepOutcome::StateMutated);
+        assert!(uipod_plugin_sdk::write_atomic_synced(
+            &state_path,
+            &suite.serialize()
+        ));
+        assert!(state_path.is_file(), "solitaire_state.bin must exist immediately");
+        assert!(!tmp.join("solitaire_state.bin.tmp").exists());
+        assert!(suite.is_menu_open());
+        assert_eq!(suite.elapsed_total_ms(), 2_750);
+
+        // Idempotent second suspend while menu is already open
+        assert_eq!(
+            suite.step(16, btn::SUSPEND_MENU, false, 4),
+            StepOutcome::StateMutated
+        );
+        assert!(suite.is_menu_open());
+
+        let raw = std::fs::read(&state_path).unwrap();
+        let mut restored =
+            SolitaireSuite::deserialize(&raw).expect("deserialize solitaire_state.bin");
+        assert_eq!(restored.klondike.waste, suite.klondike.waste);
+        assert_eq!(restored.undo_depth(), 2);
+        assert_eq!(restored.elapsed_total_ms(), 2_750);
+        assert!(restored.klondike.undo());
+        assert_eq!(restored.klondike.waste, after_one_waste);
+        assert!(restored.klondike.undo());
+        assert_eq!(restored.klondike.stock, init_stock);
+        assert!(restored.klondike.waste.is_empty());
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

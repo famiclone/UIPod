@@ -1065,7 +1065,21 @@ fn run_tetris(ctx: &mut HostContext, _file: Option<&Path>) -> i32 {
             save_tetris(ctx, &game);
             return 0;
         }
+        if inp.suspend_to_menu() {
+            save_tetris(ctx, &game);
+            if !popup.open {
+                if open_system_menu(ctx, &mut game, &mut popup) {
+                    return 0;
+                }
+                let resumed = ctx.ticks_ms();
+                game.last_grav_ms = resumed;
+                game.lock_since_ms = None;
+                das = DasTracker::default();
+                continue;
+            }
+        }
         if inp.menu_requested {
+            save_tetris(ctx, &game);
             if open_system_menu(ctx, &mut game, &mut popup) {
                 return 0;
             }

@@ -248,6 +248,12 @@ impl Game2048 {
                 self.grid[r][0], self.grid[r][1], self.grid[r][2], self.grid[r][3]
             ));
         }
+        if let Some((pg, ps)) = self.prev_grid {
+            s.push_str(&format!("UNDO {ps}\n"));
+            for r in 0..4 {
+                s.push_str(&format!("{} {} {} {}\n", pg[r][0], pg[r][1], pg[r][2], pg[r][3]));
+            }
+        }
         s
     }
 
@@ -275,9 +281,36 @@ impl Game2048 {
         if !non_zero {
             return None;
         }
+        let mut prev_grid = None;
+        if let Some(uhdr) = lines.next() {
+            let mut uit = uhdr.split_whitespace();
+            if uit.next() == Some("UNDO") {
+                if let Some(ps) = uit.next().and_then(|v| v.parse::<u32>().ok()) {
+                    let mut pg = [[0u32; 4]; 4];
+                    let mut ok = true;
+                    for r in 0..4 {
+                        if let Some(rl) = lines.next() {
+                            let mut rit = rl.split_whitespace();
+                            for c in 0..4 {
+                                if let Some(val) = rit.next().and_then(|v| v.parse::<u32>().ok()) {
+                                    pg[r][c] = val;
+                                } else {
+                                    ok = false;
+                                }
+                            }
+                        } else {
+                            ok = false;
+                        }
+                    }
+                    if ok {
+                        prev_grid = Some((pg, ps));
+                    }
+                }
+            }
+        }
         let mut g = Self {
             grid,
-            prev_grid: None,
+            prev_grid,
             score,
             best,
             allow_undo,
@@ -478,7 +511,19 @@ fn run_2048(ctx: &mut HostContext, _file: Option<&Path>) -> i32 {
             save_board(ctx, &game);
             return 0;
         }
+        if inp.suspend_to_menu() {
+            save_board(ctx, &game);
+            if !popup.open && open_system_menu(ctx, &mut game, &mut popup) {
+                return 0;
+            }
+            if game.game_over && popup.open {
+                sync_2048_popup(ctx, &game, &mut popup);
+            }
+            draw_2048(ctx, &game, &popup);
+            continue;
+        }
         if inp.menu_requested {
+            save_board(ctx, &game);
             if open_system_menu(ctx, &mut game, &mut popup) {
                 return 0;
             }

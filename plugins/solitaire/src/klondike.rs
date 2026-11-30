@@ -757,6 +757,103 @@ impl KlondikeGame {
         g.clamp_cursor();
         Some(g)
     }
+
+    #[inline]
+    pub fn undo_depth(&self) -> usize {
+        self.undo_stack.len()
+    }
+
+    pub fn write_undo_bin(&self, w: &mut BinWriter) {
+        let cnt = self.undo_stack.len().min(MAX_UNDO);
+        w.u16(cnt as u16);
+        let skip = self.undo_stack.len().saturating_sub(cnt);
+        for snap in &self.undo_stack[skip..] {
+            w.cards(&snap.stock);
+            w.cards(&snap.waste);
+            for f in &snap.foundations {
+                w.cards(f);
+            }
+            for col in &snap.tableau {
+                w.u8(col.len() as u8);
+                for tc in col {
+                    w.u8(tc.card.0);
+                    w.bool(tc.face_up);
+                }
+            }
+            match snap.cursor {
+                KlondikeCursor::Top(s) => {
+                    w.u8(0);
+                    w.u8(s as u8);
+                    w.u8(0);
+                }
+                KlondikeCursor::Tableau { col, card_idx } => {
+                    w.u8(1);
+                    w.u8(col as u8);
+                    w.u8(card_idx as u8);
+                }
+            }
+            w.u32(snap.score);
+            w.u32(snap.moves);
+        }
+    }
+
+    pub fn read_undo_bin(&mut self, r: &mut BinReader<'_>) -> Option<()> {
+        let cnt = (r.u16()? as usize).min(MAX_UNDO);
+        let mut out = Vec::with_capacity(cnt);
+        for _ in 0..cnt {
+            let stock = r.cards(52)?;
+            let waste = r.cards(52)?;
+            let mut foundations: [Vec<Card>; 4] = Default::default();
+            for f in &mut foundations {
+                *f = r.cards(13)?;
+            }
+            let mut tableau: [Vec<TableauCard>; 7] = Default::default();
+            for col in &mut tableau {
+                let n = r.u8()? as usize;
+                if n > 24 {
+                    return None;
+                }
+                let mut v = Vec::with_capacity(n);
+                for _ in 0..n {
+                    let card = Card::from_raw(r.u8()?)?;
+                    let face_up = r.bool()?;
+                    v.push(TableauCard { card, face_up });
+                }
+                *col = v;
+            }
+            let ck = r.u8()?;
+            let ca = r.u8()? as usize;
+            let cb = r.u8()? as usize;
+            let cursor = if ck == 0 {
+                KlondikeCursor::Top(ca.min(5))
+            } else {
+                KlondikeCursor::Tableau {
+                    col: ca.min(6),
+                    card_idx: cb,
+                }
+            };
+            let score = r.u32()?;
+            let moves = r.u32()?;
+            let total = stock.len()
+                + waste.len()
+                + foundations.iter().map(Vec::len).sum::<usize>()
+                + tableau.iter().map(Vec::len).sum::<usize>();
+            if total != 52 {
+                return None;
+            }
+            out.push(KlondikeSnapshot {
+                stock,
+                waste,
+                foundations,
+                tableau,
+                score,
+                moves,
+                cursor,
+            });
+        }
+        self.undo_stack = out;
+        Some(())
+    }
 }
 
 #[derive(Clone, Copy)]

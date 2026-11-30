@@ -535,6 +535,24 @@ impl NonogramApp {
         mutated
     }
 
+    pub fn suspend_to_menu(&mut self) -> StepOutcome {
+        self.drag = None;
+        if !self.help_modal.open && !self.result_popup.open && !self.menu_open {
+            self.open_menu();
+        }
+        StepOutcome::StateMutated
+    }
+
+    #[inline]
+    pub fn elapsed_total_ms(&self) -> u64 {
+        (self.elapsed_sec as u64) * 1_000 + (self.sec_accum_ms as u64)
+    }
+
+    #[inline]
+    pub fn undo_depth(&self) -> usize {
+        self.undo_stack.len()
+    }
+
     pub fn step(
         &mut self,
         dt_ms: u32,
@@ -543,6 +561,10 @@ impl NonogramApp {
         menu_requested: bool,
         salt: u64,
     ) -> StepOutcome {
+        if (pressed & btn::SUSPEND_MENU) != 0 {
+            return self.suspend_to_menu();
+        }
+
         if self.help_modal.open {
             self.drag = None;
             if menu_requested {
@@ -564,7 +586,7 @@ impl NonogramApp {
             if menu_requested || (pressed & (btn::START | btn::MENU)) != 0 {
                 self.result_popup.close();
                 self.open_menu();
-                return StepOutcome::Continue;
+                return StepOutcome::StateMutated;
             }
             match self.result_popup.handle_input(pressed) {
                 PopupAction::Selected(0) => {
@@ -574,7 +596,7 @@ impl NonogramApp {
                 PopupAction::Selected(1) => {
                     self.result_popup.close();
                     self.open_menu();
-                    return StepOutcome::Continue;
+                    return StepOutcome::StateMutated;
                 }
                 PopupAction::Selected(_) => return StepOutcome::Exit,
                 PopupAction::Cancelled => {
@@ -893,6 +915,23 @@ impl NonogramApp {
         for &c in &self.cells {
             b.push(c as u8);
         }
+        // Extended v2 trailer (`UNG2`): sub-second timer + packed 2-bit-per-cell undo stack
+        b.extend_from_slice(b"UNG2");
+        b.extend_from_slice(&self.sec_accum_ms.to_le_bytes());
+        let cnt = self.undo_stack.len().min(MAX_UNDO) as u16;
+        b.extend_from_slice(&cnt.to_le_bytes());
+        let skip = self.undo_stack.len().saturating_sub(cnt as usize);
+        for u in &self.undo_stack[skip..] {
+            b.push(u.cursor_row);
+            b.push(u.cursor_col);
+            for chunk in u.cells.chunks_exact(4) {
+                let packed = (chunk[0] as u8 & 0x03)
+                    | ((chunk[1] as u8 & 0x03) << 2)
+                    | ((chunk[2] as u8 & 0x03) << 4)
+                    | ((chunk[3] as u8 & 0x03) << 6);
+                b.push(packed);
+            }
+        }
         b
     }
 
@@ -928,6 +967,42 @@ impl NonogramApp {
             off += 1;
         }
 
+        let mut sec_accum_ms = 0u32;
+        let mut undo_stack = Vec::with_capacity(MAX_UNDO);
+        if bytes.len() >= off + 10 && &bytes[off..off + 4] == b"UNG2" {
+            let mut p = off + 4;
+            sec_accum_ms =
+                u32::from_le_bytes([bytes[p], bytes[p + 1], bytes[p + 2], bytes[p + 3]]).min(999);
+            p += 4;
+            let cnt = (u16::from_le_bytes([bytes[p], bytes[p + 1]]) as usize).min(MAX_UNDO);
+            p += 2;
+            const PACKED_ENTRY_BYTES: usize = 2 + (MAX_CELLS / 4);
+            if p + cnt * PACKED_ENTRY_BYTES <= bytes.len() {
+                for _ in 0..cnt {
+                    let crow = bytes[p].min((dim - 1) as u8);
+                    let ccol = bytes[p + 1].min((dim - 1) as u8);
+                    p += 2;
+                    let mut u_cells = [CellMark::Empty; MAX_CELLS];
+                    for (ci, &pk) in bytes[p..p + (MAX_CELLS / 4)].iter().enumerate() {
+                        let base = ci * 4;
+                        u_cells[base] = CellMark::from_u8(pk & 0x03).unwrap_or(CellMark::Empty);
+                        u_cells[base + 1] =
+                            CellMark::from_u8((pk >> 2) & 0x03).unwrap_or(CellMark::Empty);
+                        u_cells[base + 2] =
+                            CellMark::from_u8((pk >> 4) & 0x03).unwrap_or(CellMark::Empty);
+                        u_cells[base + 3] =
+                            CellMark::from_u8((pk >> 6) & 0x03).unwrap_or(CellMark::Empty);
+                    }
+                    p += MAX_CELLS / 4;
+                    undo_stack.push(UndoEntry {
+                        cells: u_cells,
+                        cursor_row: crow,
+                        cursor_col: ccol,
+                    });
+                }
+            }
+        }
+
         let clues = extract_puzzle_clues(&solution, dim);
         let has_unfinished = active_puzzle && !solved;
         Some(Self {
@@ -951,9 +1026,9 @@ impl NonogramApp {
             help_modal: PluginHelpModal::new(),
             result_popup: NativeConfirmPopup::new(),
             uk_locale: false,
-            undo_stack: Vec::with_capacity(MAX_UNDO),
+            undo_stack,
             drag: None,
-            sec_accum_ms: 0,
+            sec_accum_ms,
             seed_counter: (elapsed_sec as u64).wrapping_mul(0x9E37_79B9) | 1,
         })
     }
@@ -1282,5 +1357,60 @@ mod tests {
         );
         assert_eq!(canvas.header_title.as_deref(), Some("Nonograms"));
         assert!(canvas.min_fsz >= 16.0, "unexpected micro-font {}", canvas.min_fsz);
+    }
+
+    #[test]
+    fn power_suspend_atomic_autosave_restores_board_undo_stack_timer_and_idempotent_menu() {
+        let tmp = std::env::temp_dir().join(format!(
+            "uipod_nonogram_suspend_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let state_path = tmp.join(SAVE_KEY);
+
+        let mut app = NonogramApp::new(2026_11_30);
+        let blank_cells = app.cells;
+        assert_eq!(app.step(16, btn::A, 0, false, 1), StepOutcome::StateMutated);
+        let after_one_cells = app.cells;
+        assert_eq!(app.step(16, btn::RIGHT, 0, false, 2), StepOutcome::Continue);
+        assert_eq!(
+            app.step(5_180, btn::X, 0, false, 3),
+            StepOutcome::StateMutated
+        );
+        assert_eq!(app.undo_depth(), 2);
+        assert_eq!(app.elapsed_total_ms(), 5_212);
+        assert!(!app.is_menu_open());
+
+        let out = app.step(16, btn::SUSPEND_MENU, 0, false, 4);
+        assert_eq!(out, StepOutcome::StateMutated);
+        assert!(uipod_plugin_sdk::write_atomic_synced(
+            &state_path,
+            &app.serialize()
+        ));
+        assert!(state_path.is_file(), "nonogram_state.bin must exist immediately");
+        assert!(!tmp.join("nonogram_state.bin.tmp").exists());
+        assert!(app.is_menu_open());
+        assert_eq!(app.elapsed_total_ms(), 5_212);
+
+        // Idempotent second suspend while menu is already open
+        assert_eq!(
+            app.step(16, btn::SUSPEND_MENU, 0, false, 5),
+            StepOutcome::StateMutated
+        );
+        assert!(app.is_menu_open());
+
+        let raw = std::fs::read(&state_path).unwrap();
+        let mut restored =
+            NonogramApp::deserialize(&raw).expect("deserialize nonogram_state.bin");
+        assert_eq!(restored.cells, app.cells);
+        assert_eq!(restored.undo_depth(), 2);
+        assert_eq!(restored.elapsed_total_ms(), 5_212);
+        assert!(restored.undo());
+        assert_eq!(restored.cells, after_one_cells);
+        assert!(restored.undo());
+        assert_eq!(restored.cells, blank_cells);
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

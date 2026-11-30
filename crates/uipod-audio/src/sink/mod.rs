@@ -1,5 +1,6 @@
 //! Hardware output sink trait & delay-compensated `VisualizerTapRing` (`16,384` stereo frames).
 
+pub mod gain_handoff;
 pub mod sink_null;
 
 #[cfg(all(target_os = "linux", not(target_os = "android")))]
@@ -12,6 +13,10 @@ use std::cell::UnsafeCell;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
+pub use gain_handoff::{
+    compute_bg_sw_gains_ddb, HandoffPhase, SinkGainController, HANDOFF_FADE_IN_MS,
+    HANDOFF_FADE_OUT_MS, STEADY_SLEW_MS,
+};
 pub use sink_null::NullTestSink;
 
 #[cfg(all(target_os = "linux", not(target_os = "android")))]
@@ -202,6 +207,12 @@ pub trait AudioSink: Send + Sync {
     fn hardware_latency_frames(&self) -> usize;
     fn set_volume_ddb(&self, vol_l_ddb: i32, vol_r_ddb: i32);
     fn set_background_mode(&self, background: bool);
+    fn begin_background_handoff(&self, background: bool, _req_seq: u64) {
+        self.set_background_mode(background);
+    }
+    fn supports_async_handoff(&self) -> bool {
+        false
+    }
     fn adjust_background_volume_steps(&self, delta_steps: i32);
     fn set_direct_dac_hw0(&self, enabled: bool);
     fn set_suspended(&self, _suspended: bool) {}

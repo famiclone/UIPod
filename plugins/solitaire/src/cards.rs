@@ -253,4 +253,13 @@ impl<'a> BinReader<'a> {
         }
         Some(out)
     }
+
+    pub fn take_magic(&mut self, magic: &[u8; 4]) -> bool {
+        if self.data.get(self.pos..self.pos + 4) == Some(magic.as_slice()) {
+            self.pos += 4;
+            true
+        } else {
+            false
+        }
+    }
 }

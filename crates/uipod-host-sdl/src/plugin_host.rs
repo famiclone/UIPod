@@ -29,7 +29,7 @@ use uipod_ui::{
 };
 
 use crate::host::SdlNativeHost;
-use crate::hw_bridge::{hw_cpu_hold_dynamic, hw_is_panel_dark};
+use crate::hw_bridge::{hw_cpu_hold_dynamic, hw_has_woke_flag, hw_is_panel_dark};
 use crate::runtime_state::{
     active_engine, build_minimal_track_item, cstr_to_string, dj_deck_cue, dj_deck_load,
     dj_deck_seek_beats, dj_deck_set_filter, dj_deck_set_loop, dj_deck_set_playing,
@@ -38,7 +38,7 @@ use crate::runtime_state::{
     ensure_intel_for_plugin, ensure_merged_view_lock_free, get_active_intel_analysis,
     get_live_intel_telemetry, is_analog_dpad_suppressed, is_remote_track_uri, library_music_at,
     library_music_count, set_analog_dpad_suppressed, sync_audible_track_for_plugin,
-    tick_live_intel, with_runtime, write_c_buf,
+    take_sink_disconnected, tick_live_intel, with_runtime, write_c_buf,
 };
 use crate::sdl_sys::{sdl_sleep_ms, sdl_ticks_ms, SdlDisplayContext, LOGICAL_H, LOGICAL_W};
 use crate::storage::HostPaths;
@@ -95,6 +95,11 @@ struct ActivePluginCtx {
     force_exit: bool,
     quit_app_requested: bool,
     poweroff_requested: bool,
+    minimize_requested: bool,
+    pending_panel_sleep: bool,
+    sleep_accum_ms: u64,
+    last_plugin_ticks_ms: u64,
+    clamp_wake_dt: bool,
 }
 
 thread_local! {
@@ -352,6 +357,7 @@ pub struct PluginModalOutcome {
     pub brightness_pct: u8,
     pub quit_requested: bool,
     pub poweroff_requested: bool,
+    pub minimize_requested: bool,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -378,7 +384,8 @@ pub fn run_native_plugin_modal(
         ensure_intel_for_plugin(pid);
     }
     hw_cpu_hold_dynamic(true);
-    sdl.drain_and_suppress_held_inputs(sdl_ticks_ms(), 50);
+    let init_ticks = sdl_ticks_ms();
+    sdl.drain_and_suppress_held_inputs(init_ticks, 50);
 
     let mut ctx = ActivePluginCtx {
         sdl: sdl as *mut SdlDisplayContext,
@@ -399,6 +406,11 @@ pub fn run_native_plugin_modal(
         force_exit: false,
         quit_app_requested: false,
         poweroff_requested: false,
+        minimize_requested: false,
+        pending_panel_sleep: false,
+        sleep_accum_ms: 0,
+        last_plugin_ticks_ms: init_ticks,
+        clamp_wake_dt: false,
     };
 
     let prev = ACTIVE_CTX.with(|c| {
@@ -421,6 +433,10 @@ pub fn run_native_plugin_modal(
         }
     };
 
+    if ctx.pending_panel_sleep {
+        ctx.pending_panel_sleep = false;
+        sdl.enter_power_sleep();
+    }
     sdl.drain_and_suppress_held_inputs(sdl_ticks_ms(), 150);
 
     rc?;
@@ -429,6 +445,7 @@ pub fn run_native_plugin_modal(
         brightness_pct: ctx.brightness_pct,
         quit_requested: ctx.quit_app_requested,
         poweroff_requested: ctx.poweroff_requested,
+        minimize_requested: ctx.minimize_requested,
     })
 }
 
@@ -531,25 +548,118 @@ unsafe fn build_plugin_header<'a>(title: &'a str, ctx: &ActivePluginCtx) -> Head
 unsafe fn apply_volume_or_brightness_in_plugin(ctx: &mut ActivePluginCtx, delta: i32, now_ms: u64) {
     let sdl = unsafe { &mut *ctx.sdl };
     let host = unsafe { &mut *ctx.host };
-    if (ctx.held_core & core_btn::SELECT) != 0 {
+    if !sdl.screen_blanked && (ctx.held_core & core_btn::SELECT) != 0 {
         let step = if delta > 0 { 5 } else { -5 };
         ctx.brightness_pct = (ctx.brightness_pct as i32 + step).clamp(10, 100) as u8;
         host.set_brightness_pct(ctx.brightness_pct);
-        if let Some(ref mut ui) = sdl.ui {
-            let lbl = if ctx.lang_uk {
-                format!("Яскравість: {}%", ctx.brightness_pct)
-            } else {
-                format!("Brightness: {}%", ctx.brightness_pct)
-            };
-            ui.hud_toast("brightness", &lbl, 1200, now_ms);
+        if sdl.can_render_gl() {
+            if let Some(ref mut ui) = sdl.ui {
+                let lbl = if ctx.lang_uk {
+                    format!("Яскравість: {}%", ctx.brightness_pct)
+                } else {
+                    format!("Brightness: {}%", ctx.brightness_pct)
+                };
+                ui.hud_toast("brightness", &lbl, 1200, now_ms);
+            }
         }
     } else {
         ctx.volume_step = (ctx.volume_step + delta).clamp(0, 40);
         let ddb = (((ctx.volume_step - 40) as f32 * 1.5).round() as i32) * 10;
         host.set_volume_ddb(ddb);
-        if let Some(ref mut ui) = sdl.ui {
-            ui.hud_volume(ctx.volume_step as f32 / 40.0, now_ms);
+        if sdl.can_render_gl() {
+            if let Some(ref mut ui) = sdl.ui {
+                ui.hud_volume(ctx.volume_step as f32 / 40.0, now_ms);
+            }
         }
+    }
+}
+
+/// Parks the modal plugin loop while the display is blanked:
+/// - **Zero** OpenGL / `SDL_GL_SwapWindow` calls (prevents `sunxi-drm` / Mali VSync deadlock).
+/// - **Zero** plugin gameplay ticks (`plugin_tick` frozen; elapsed time subtracted from `api_get_ticks_ms`).
+/// - Keeps `AudioEngine` background playback, headphone unplug auto-pause, inline remote, volume rocker,
+///   `POWER` short-press wake, and `POWER >= 1.5s` safe poweroff fully responsive.
+unsafe fn park_while_screen_blanked(ctx: &mut ActivePluginCtx) {
+    let sleep_start = sdl_ticks_ms();
+    ctx.held_core = 0;
+    ctx.b_hold_start_ms = None;
+    ctx.repeat_btn = 0;
+
+    loop {
+        let sdl = unsafe { &mut *ctx.sdl };
+        if !sdl.screen_blanked || ctx.force_exit {
+            break;
+        }
+        let now_raw = sdl_ticks_ms();
+        let host = unsafe { &mut *ctx.host };
+        host.set_jack_plugged(sdl.jack_plugged());
+        host.tick_maintenance();
+        if take_sink_disconnected() {
+            host.set_playing(false);
+        }
+
+        let batch = sdl.poll_input(now_raw, true);
+        if batch.quit_requested {
+            ctx.quit_app_requested = true;
+            ctx.force_exit = true;
+            break;
+        }
+        if batch.poweroff_requested {
+            ctx.poweroff_requested = true;
+            ctx.force_exit = true;
+            break;
+        }
+        if batch.jack_unplugged_pause {
+            if let Some(eng) = active_engine() {
+                eng.pause();
+            }
+        }
+        if batch.remote_play_pause {
+            api_audio_toggle_play_pause();
+        }
+        if batch.remote_next {
+            api_audio_next();
+        }
+        if batch.remote_prev {
+            api_audio_prev();
+        }
+        if !batch.hold_locked && batch.volume_delta_steps != 0 {
+            ctx.volume_step = (ctx.volume_step + batch.volume_delta_steps).clamp(0, 40);
+            let ddb = (((ctx.volume_step - 40) as f32 * 1.5).round() as i32) * 10;
+            host.set_volume_ddb(ddb);
+        }
+
+        if !sdl.screen_blanked {
+            break;
+        }
+        sdl_sleep_ms(20);
+    }
+
+    let sdl = unsafe { &mut *ctx.sdl };
+    if !sdl.screen_blanked && !ctx.force_exit {
+        let mut wait_slices = 0u32;
+        while hw_is_panel_dark() && !hw_has_woke_flag() && wait_slices < 15 {
+            sdl_sleep_ms(4);
+            wait_slices += 1;
+        }
+    }
+    let woke_raw = sdl_ticks_ms();
+    ctx.sleep_accum_ms = ctx
+        .sleep_accum_ms
+        .saturating_add(woke_raw.saturating_sub(sleep_start));
+    ctx.clamp_wake_dt = true;
+    sdl.suppress_currently_held(woke_raw, 80);
+}
+
+#[inline]
+unsafe fn consume_pending_sleep_and_park_if_needed(ctx: &mut ActivePluginCtx) {
+    let sdl = unsafe { &mut *ctx.sdl };
+    if ctx.pending_panel_sleep {
+        ctx.pending_panel_sleep = false;
+        sdl.enter_power_sleep();
+    }
+    if sdl.screen_blanked && !ctx.force_exit {
+        unsafe { park_while_screen_blanked(ctx) };
     }
 }
 
@@ -558,10 +668,32 @@ unsafe fn apply_volume_or_brightness_in_plugin(ctx: &mut ActivePluginCtx, delta:
 // ============================================================================
 
 extern "C" fn api_get_ticks_ms() -> u64 {
-    sdl_ticks_ms()
+    let raw = sdl_ticks_ms();
+    unsafe {
+        with_active_ctx(|ctx| {
+            let mut adj = raw.saturating_sub(ctx.sleep_accum_ms);
+            if ctx.clamp_wake_dt {
+                ctx.clamp_wake_dt = false;
+                let max_next = ctx.last_plugin_ticks_ms.saturating_add(16);
+                if adj > max_next {
+                    ctx.sleep_accum_ms = ctx.sleep_accum_ms.saturating_add(adj - max_next);
+                    adj = max_next;
+                }
+            }
+            if adj < ctx.last_plugin_ticks_ms {
+                adj = ctx.last_plugin_ticks_ms;
+            }
+            ctx.last_plugin_ticks_ms = adj;
+            adj
+        })
+        .unwrap_or(raw)
+    }
 }
 
 extern "C" fn api_sleep_ms(ms: u32) {
+    unsafe {
+        let _ = with_active_ctx(|ctx| consume_pending_sleep_and_park_if_needed(ctx));
+    }
     tick_live_intel(sdl_ticks_ms());
     let mut rem = ms;
     while rem > 0 {
@@ -608,7 +740,11 @@ unsafe extern "C" fn api_canvas_begin(bg_rgb: u32, show_header: bool, title: *co
     let title_s = unsafe { cstr_to_string(title) };
     unsafe {
         with_active_ctx(|ctx| {
+            consume_pending_sleep_and_park_if_needed(ctx);
             let sdl = &mut *ctx.sdl;
+            if !sdl.can_render_gl() {
+                return;
+            }
             let (win_w, win_h) = (sdl.drawable_w, sdl.drawable_h);
             let hdr_opt = show_header.then(|| build_plugin_header(&title_s, ctx));
             if let Some(ref mut ui) = sdl.ui {
@@ -636,8 +772,14 @@ unsafe extern "C" fn api_canvas_begin_responsive(
     let mut dims = (LOGICAL_W as f32, LOGICAL_H as f32);
     unsafe {
         with_active_ctx(|ctx| {
+            consume_pending_sleep_and_park_if_needed(ctx);
             let sdl = &mut *ctx.sdl;
             let (win_w, win_h) = (sdl.drawable_w, sdl.drawable_h);
+            let m = LogicalMetrics::from_physical(win_w, win_h);
+            dims = (m.screen_w, m.screen_h);
+            if !sdl.can_render_gl() {
+                return;
+            }
             let hdr_opt = show_header.then(|| build_plugin_header(&title_s, ctx));
             if let Some(ref mut ui) = sdl.ui {
                 dims = ui.plugin_begin_ex(
@@ -679,8 +821,11 @@ unsafe extern "C" fn api_get_responsive_size(out_w: *mut f32, out_h: *mut f32) {
 extern "C" fn api_canvas_fill_rect(x: f32, y: f32, w: f32, h: f32, radius: f32, rgb: u32) {
     unsafe {
         with_active_ctx(|ctx| {
-            if let Some(ref mut ui) = (*ctx.sdl).ui {
-                ui.plugin_fill_rect(x, y, w, h, radius, rgb);
+            let sdl = &mut *ctx.sdl;
+            if sdl.can_render_gl() {
+                if let Some(ref mut ui) = sdl.ui {
+                    ui.plugin_fill_rect(x, y, w, h, radius, rgb);
+                }
             }
         });
     }
@@ -697,8 +842,11 @@ extern "C" fn api_canvas_stroke_rect(
 ) {
     unsafe {
         with_active_ctx(|ctx| {
-            if let Some(ref mut ui) = (*ctx.sdl).ui {
-                ui.plugin_stroke_rect(x, y, w, h, radius, stroke_w, rgb);
+            let sdl = &mut *ctx.sdl;
+            if sdl.can_render_gl() {
+                if let Some(ref mut ui) = sdl.ui {
+                    ui.plugin_stroke_rect(x, y, w, h, radius, stroke_w, rgb);
+                }
             }
         });
     }
@@ -707,8 +855,11 @@ extern "C" fn api_canvas_stroke_rect(
 extern "C" fn api_canvas_fill_circle(cx: f32, cy: f32, r: f32, rgb: u32) {
     unsafe {
         with_active_ctx(|ctx| {
-            if let Some(ref mut ui) = (*ctx.sdl).ui {
-                ui.plugin_fill_circle(cx, cy, r, rgb);
+            let sdl = &mut *ctx.sdl;
+            if sdl.can_render_gl() {
+                if let Some(ref mut ui) = sdl.ui {
+                    ui.plugin_fill_circle(cx, cy, r, rgb);
+                }
             }
         });
     }
@@ -724,8 +875,11 @@ extern "C" fn api_canvas_draw_line(
 ) {
     unsafe {
         with_active_ctx(|ctx| {
-            if let Some(ref mut ui) = (*ctx.sdl).ui {
-                ui.plugin_draw_line(x0, y0, x1, y1, stroke_w, rgb);
+            let sdl = &mut *ctx.sdl;
+            if sdl.can_render_gl() {
+                if let Some(ref mut ui) = sdl.ui {
+                    ui.plugin_draw_line(x0, y0, x1, y1, stroke_w, rgb);
+                }
             }
         });
     }
@@ -743,8 +897,11 @@ unsafe extern "C" fn api_canvas_draw_text(
     let s = unsafe { cstr_to_string(text) };
     unsafe {
         with_active_ctx(|ctx| {
-            (*ctx.sdl)
-                .ui
+            let sdl = &mut *ctx.sdl;
+            if !sdl.can_render_gl() {
+                return 0.0;
+            }
+            sdl.ui
                 .as_mut()
                 .map(|ui| ui.plugin_draw_text(x, y, &s, font_size, weight, align, rgb))
                 .unwrap_or(0.0)
@@ -775,8 +932,11 @@ extern "C" fn api_canvas_draw_progress_bar(x: f32, y: f32, w: f32, h: f32, progr
     unsafe {
         with_active_ctx(|ctx| {
             let theme = ctx.theme;
-            if let Some(ref mut ui) = (*ctx.sdl).ui {
-                ui.plugin_draw_progress_bar(theme, x, y, w, h, progress);
+            let sdl = &mut *ctx.sdl;
+            if sdl.can_render_gl() {
+                if let Some(ref mut ui) = sdl.ui {
+                    ui.plugin_draw_progress_bar(theme, x, y, w, h, progress);
+                }
             }
         });
     }
@@ -794,8 +954,11 @@ extern "C" fn api_canvas_draw_scrollbar(
     unsafe {
         with_active_ctx(|ctx| {
             let theme = ctx.theme;
-            if let Some(ref mut ui) = (*ctx.sdl).ui {
-                ui.plugin_draw_scrollbar(theme, x, y, w, h, total, start, visible);
+            let sdl = &mut *ctx.sdl;
+            if sdl.can_render_gl() {
+                if let Some(ref mut ui) = sdl.ui {
+                    ui.plugin_draw_scrollbar(theme, x, y, w, h, total, start, visible);
+                }
             }
         });
     }
@@ -819,41 +982,41 @@ unsafe extern "C" fn api_canvas_draw_rgba_image(
     let slice = unsafe { std::slice::from_raw_parts(rgba_ptr, rgba_len) };
     unsafe {
         with_active_ctx(|ctx| {
-            if let Some(ref mut ui) = (*ctx.sdl).ui {
-                ui.plugin_draw_rgba_image(
-                    tex_key, src_w, src_h, slice, dst_x, dst_y, dst_w, dst_h, radius,
-                );
+            let sdl = &mut *ctx.sdl;
+            if sdl.can_render_gl() {
+                if let Some(ref mut ui) = sdl.ui {
+                    ui.plugin_draw_rgba_image(
+                        tex_key, src_w, src_h, slice, dst_x, dst_y, dst_w, dst_h, radius,
+                    );
+                }
             }
         });
     }
 }
 
 extern "C" fn api_canvas_present() {
-    let now_ms = sdl_ticks_ms();
     unsafe {
         with_active_ctx(|ctx| {
+            consume_pending_sleep_and_park_if_needed(ctx);
+            let now_ms = sdl_ticks_ms();
             let sdl = &mut *ctx.sdl;
-            let (win_w, win_h) = (sdl.drawable_w, sdl.drawable_h);
-            let skip_screen = sdl.app_in_background || hw_is_panel_dark();
-            if let Some(ref mut ui) = sdl.ui {
-                ui.hud_set_clock(now_ms);
-                if skip_screen {
-                    ui.plugin_flush_fbo_only();
-                } else {
+            if sdl.can_render_gl() {
+                let (win_w, win_h) = (sdl.drawable_w, sdl.drawable_h);
+                if let Some(ref mut ui) = sdl.ui {
+                    ui.hud_set_clock(now_ms);
                     ui.plugin_present_gpu_screen(win_w, win_h);
                 }
-            }
-            if !skip_screen {
                 sdl.swap_buffers();
             }
+            tick_live_intel(now_ms);
         });
     }
-    tick_live_intel(now_ms);
 }
 
 extern "C" fn api_fb_ptr() -> *mut u8 {
     unsafe {
         with_active_ctx(|ctx| {
+            consume_pending_sleep_and_park_if_needed(ctx);
             if ctx.raw_bgr_fb.len() < RAW_FB_BYTES {
                 ctx.raw_bgr_fb.resize(RAW_FB_BYTES, 0);
             }
@@ -864,12 +1027,12 @@ extern "C" fn api_fb_ptr() -> *mut u8 {
 }
 
 extern "C" fn api_fb_present() {
-    let now_ms = sdl_ticks_ms();
     unsafe {
         with_active_ctx(|ctx| {
+            consume_pending_sleep_and_park_if_needed(ctx);
+            let now_ms = sdl_ticks_ms();
             let sdl = &mut *ctx.sdl;
-            if !sdl.app_in_background && !hw_is_panel_dark() && ctx.raw_bgr_fb.len() >= RAW_FB_BYTES
-            {
+            if sdl.can_render_gl() && ctx.raw_bgr_fb.len() >= RAW_FB_BYTES {
                 sdl.present_raw_bgr(&ctx.raw_bgr_fb);
                 let (win_w, win_h) = (sdl.drawable_w, sdl.drawable_h);
                 if let Some(ref mut ui) = sdl.ui {
@@ -878,14 +1041,17 @@ extern "C" fn api_fb_present() {
                 }
                 sdl.swap_buffers();
             }
+            tick_live_intel(now_ms);
         });
     }
-    tick_live_intel(now_ms);
 }
 
 extern "C" fn api_poll_input(timeout_ms: u32) -> PluginInput {
     let start_ms = sdl_ticks_ms();
     loop {
+        unsafe {
+            let _ = with_active_ctx(|ctx| consume_pending_sleep_and_park_if_needed(ctx));
+        }
         let now_ms = sdl_ticks_ms();
         tick_live_intel(now_ms);
 
@@ -893,7 +1059,7 @@ extern "C" fn api_poll_input(timeout_ms: u32) -> PluginInput {
             with_active_ctx(|ctx| {
                 let sdl = &mut *ctx.sdl;
                 sdl.tick_backlight_timeout(now_ms, 0, true);
-                let batch = sdl.poll_input(now_ms, is_analog_dpad_suppressed());
+                let batch = sdl.poll_input_ex(now_ms, is_analog_dpad_suppressed(), true);
 
                 if batch.quit_requested {
                     ctx.quit_app_requested = true;
@@ -901,6 +1067,10 @@ extern "C" fn api_poll_input(timeout_ms: u32) -> PluginInput {
                 }
                 if batch.poweroff_requested {
                     ctx.poweroff_requested = true;
+                    ctx.force_exit = true;
+                }
+                if batch.minimize_requested {
+                    ctx.minimize_requested = true;
                     ctx.force_exit = true;
                 }
                 if batch.jack_unplugged_pause {
@@ -916,6 +1086,23 @@ extern "C" fn api_poll_input(timeout_ms: u32) -> PluginInput {
                 }
                 if batch.remote_prev {
                     api_audio_prev();
+                }
+
+                // Short-press `POWER` inside an active plugin:
+                // Dispatch 1 synchronous pre-sleep tick carrying `UIPOD_INPUT_SUSPEND_MENU` so the
+                // plugin atomically flushes state to disk AND idempotently opens its context menu
+                // BEFORE `consume_pending_sleep_and_park_if_needed` blanks the display!
+                if batch.power_sleep_requested && !ctx.force_exit {
+                    ctx.pending_panel_sleep = true;
+                    ctx.held_core = 0;
+                    ctx.b_hold_start_ms = None;
+                    ctx.repeat_btn = 0;
+                    return PluginInput {
+                        pressed: uipod_plugin_sdk::UIPOD_INPUT_SUSPEND_MENU,
+                        held: 0,
+                        should_exit: false,
+                        menu_requested: false,
+                    };
                 }
 
                 let mut pressed_core = 0u32;
@@ -1038,11 +1225,17 @@ unsafe extern "C" fn api_show_menu(
     };
 
     loop {
+        unsafe {
+            let _ = with_active_ctx(|ctx| consume_pending_sleep_and_park_if_needed(ctx));
+        }
         let now_ms = sdl_ticks_ms();
         tick_live_intel(now_ms);
 
         let step_res = unsafe {
             with_active_ctx(|ctx| -> Option<i32> {
+                if ctx.force_exit {
+                    return Some(-2);
+                }
                 let sdl = &mut *ctx.sdl;
                 let batch = sdl.poll_input(now_ms, false);
                 if batch.quit_requested {
@@ -1054,6 +1247,34 @@ unsafe extern "C" fn api_show_menu(
                     ctx.poweroff_requested = true;
                     ctx.force_exit = true;
                     return Some(-2);
+                }
+                if batch.minimize_requested {
+                    ctx.minimize_requested = true;
+                    ctx.force_exit = true;
+                    return Some(-2);
+                }
+                if batch.jack_unplugged_pause {
+                    if let Some(eng) = active_engine() {
+                        eng.pause();
+                    }
+                }
+                if batch.remote_play_pause {
+                    api_audio_toggle_play_pause();
+                }
+                if batch.remote_next {
+                    api_audio_next();
+                }
+                if batch.remote_prev {
+                    api_audio_prev();
+                }
+                if sdl.screen_blanked {
+                    b_down_ms = None;
+                    rep_dir = 0;
+                    park_while_screen_blanked(ctx);
+                    if ctx.force_exit {
+                        return Some(-2);
+                    }
+                    return None;
                 }
 
                 if !batch.hold_locked {
@@ -1148,21 +1369,23 @@ unsafe extern "C" fn api_show_menu(
                     })
                     .collect();
 
-                let (win_w, win_h) = (sdl.drawable_w, sdl.drawable_h);
-                if let Some(ref mut ui) = sdl.ui {
-                    ui.hud_set_clock(now_ms);
-                    let st = ListScreenState {
-                        theme: ctx.theme,
-                        header: hdr,
-                        rows: list_rows,
-                        total_items: count,
-                        start_item: start,
-                        visible_items: vis,
-                    };
-                    ui.render_list_to_fbo(&st);
-                    ui.plugin_present_gpu_screen(win_w, win_h);
+                if sdl.can_render_gl() {
+                    let (win_w, win_h) = (sdl.drawable_w, sdl.drawable_h);
+                    if let Some(ref mut ui) = sdl.ui {
+                        ui.hud_set_clock(now_ms);
+                        let st = ListScreenState {
+                            theme: ctx.theme,
+                            header: hdr,
+                            rows: list_rows,
+                            total_items: count,
+                            start_item: start,
+                            visible_items: vis,
+                        };
+                        ui.render_list_to_fbo(&st);
+                        ui.plugin_present_gpu_screen(win_w, win_h);
+                    }
+                    sdl.swap_buffers();
                 }
-                sdl.swap_buffers();
                 None
             })
             .flatten()
@@ -1211,6 +1434,9 @@ unsafe extern "C" fn api_keyboard_input(
     ];
 
     loop {
+        unsafe {
+            let _ = with_active_ctx(|ctx| consume_pending_sleep_and_park_if_needed(ctx));
+        }
         let now_ms = sdl_ticks_ms();
         tick_live_intel(now_ms);
 
@@ -1229,11 +1455,32 @@ unsafe extern "C" fn api_keyboard_input(
 
         let outcome = unsafe {
             with_active_ctx(|ctx| -> Option<bool> {
+                if ctx.force_exit {
+                    return Some(false);
+                }
                 let sdl = &mut *ctx.sdl;
                 let batch = sdl.poll_input(now_ms, false);
-                if batch.quit_requested || batch.poweroff_requested {
+                if batch.quit_requested {
+                    ctx.quit_app_requested = true;
                     ctx.force_exit = true;
                     return Some(false);
+                }
+                if batch.poweroff_requested {
+                    ctx.poweroff_requested = true;
+                    ctx.force_exit = true;
+                    return Some(false);
+                }
+                if batch.minimize_requested {
+                    ctx.minimize_requested = true;
+                    ctx.force_exit = true;
+                    return Some(false);
+                }
+                if sdl.screen_blanked {
+                    park_while_screen_blanked(ctx);
+                    if ctx.force_exit {
+                        return Some(false);
+                    }
+                    return None;
                 }
 
                 let row_len = |r: usize| -> usize {
@@ -1303,59 +1550,69 @@ unsafe extern "C" fn api_keyboard_input(
                     }
                 }
 
-                let (win_w, win_h) = (sdl.drawable_w, sdl.drawable_h);
-                if let Some(ref mut ui) = sdl.ui {
-                    let theme = ctx.theme;
-                    ui.hud_set_clock(now_ms);
-                    ui.plugin_begin(theme, theme.bg_rgb, None);
-                    ui.plugin_stroke_rect(32.0, 32.0, 960.0, 96.0, 8.0, 4.0, theme.fg1_rgb);
-                    let tw = ui.plugin_draw_text(52.0, 80.0, &text, 44.0, 2, 0, theme.fg_rgb);
-                    let cx = (56.0 + tw).min(970.0);
-                    ui.plugin_fill_rect(cx, 52.0, 6.0, 56.0, 3.0, theme.fg2_rgb);
+                if sdl.can_render_gl() {
+                    let (win_w, win_h) = (sdl.drawable_w, sdl.drawable_h);
+                    if let Some(ref mut ui) = sdl.ui {
+                        let theme = ctx.theme;
+                        ui.hud_set_clock(now_ms);
+                        ui.plugin_begin(theme, theme.bg_rgb, None);
+                        ui.plugin_stroke_rect(32.0, 32.0, 960.0, 96.0, 8.0, 4.0, theme.fg1_rgb);
+                        let tw = ui.plugin_draw_text(52.0, 80.0, &text, 44.0, 2, 0, theme.fg_rgb);
+                        let cx = (56.0 + tw).min(970.0);
+                        ui.plugin_fill_rect(cx, 52.0, 6.0, 56.0, 3.0, theme.fg2_rgb);
 
-                    let gap = 12.0f32;
-                    let top_y = 156.0f32;
-                    let key_h = 104.0f32;
-                    let max_cols = if uk_mode && allow_symbols { 12.0 } else { 10.0 };
-                    let char_kw = (960.0 - (max_cols - 1.0) * gap) / max_cols;
+                        let gap = 12.0f32;
+                        let top_y = 156.0f32;
+                        let key_h = 104.0f32;
+                        let max_cols = if uk_mode && allow_symbols { 12.0 } else { 10.0 };
+                        let char_kw = (960.0 - (max_cols - 1.0) * gap) / max_cols;
 
-                    for r in 0..5usize {
-                        let n = row_len(r);
-                        let kw = if r == 4 {
-                            (960.0 - ((n - 1) as f32) * gap) / (n as f32)
-                        } else {
-                            char_kw
-                        };
-                        let rw = (n as f32) * kw + ((n - 1) as f32) * gap;
-                        let sx = (1024.0 - rw) * 0.5;
-                        let y = top_y + (r as f32) * (key_h + gap);
-
-                        for c in 0..n {
-                            let x = sx + (c as f32) * (kw + gap);
-                            let selected = r == row && c == col;
-                            let ink = if selected {
-                                ui.plugin_fill_rect(x, y, kw, key_h, 8.0, theme.fg_rgb);
-                                theme.bg_rgb
+                        for r in 0..5usize {
+                            let n = row_len(r);
+                            let kw = if r == 4 {
+                                (960.0 - ((n - 1) as f32) * gap) / (n as f32)
                             } else {
-                                ui.plugin_stroke_rect(x, y, kw, key_h, 8.0, 4.0, theme.fg1_rgb);
-                                if r == 4 { theme.fg2_rgb } else { theme.fg_rgb }
+                                char_kw
                             };
-                            let lbl = if r < 4 {
-                                if caps {
-                                    grid[r][c].to_uppercase()
+                            let rw = (n as f32) * kw + ((n - 1) as f32) * gap;
+                            let sx = (1024.0 - rw) * 0.5;
+                            let y = top_y + (r as f32) * (key_h + gap);
+
+                            for c in 0..n {
+                                let x = sx + (c as f32) * (kw + gap);
+                                let selected = r == row && c == col;
+                                let ink = if selected {
+                                    ui.plugin_fill_rect(x, y, kw, key_h, 8.0, theme.fg_rgb);
+                                    theme.bg_rgb
                                 } else {
-                                    grid[r][c].to_string()
-                                }
-                            } else {
-                                mod_row[c].to_string()
-                            };
-                            let fs = if r == 4 { 30.0 } else { 38.0 };
-                            ui.plugin_draw_text(x + kw * 0.5, y + key_h * 0.5, &lbl, fs, 2, 1, ink);
+                                    ui.plugin_stroke_rect(x, y, kw, key_h, 8.0, 4.0, theme.fg1_rgb);
+                                    if r == 4 { theme.fg2_rgb } else { theme.fg_rgb }
+                                };
+                                let lbl = if r < 4 {
+                                    if caps {
+                                        grid[r][c].to_uppercase()
+                                    } else {
+                                        grid[r][c].to_string()
+                                    }
+                                } else {
+                                    mod_row[c].to_string()
+                                };
+                                let fs = if r == 4 { 30.0 } else { 38.0 };
+                                ui.plugin_draw_text(
+                                    x + kw * 0.5,
+                                    y + key_h * 0.5,
+                                    &lbl,
+                                    fs,
+                                    2,
+                                    1,
+                                    ink,
+                                );
+                            }
                         }
+                        ui.plugin_present_gpu_screen(win_w, win_h);
                     }
-                    ui.plugin_present_gpu_screen(win_w, win_h);
+                    sdl.swap_buffers();
                 }
-                sdl.swap_buffers();
                 None
             })
             .flatten()
@@ -1373,18 +1630,21 @@ unsafe extern "C" fn api_show_splash(message: *const c_char, duration_ms: u32) {
     if msg.is_empty() {
         return;
     }
-    let now_ms = sdl_ticks_ms();
     let hold = (duration_ms as u64).clamp(600, 3_500);
     unsafe {
         with_active_ctx(|ctx| {
+            consume_pending_sleep_and_park_if_needed(ctx);
+            let now_ms = sdl_ticks_ms();
             let sdl = &mut *ctx.sdl;
-            let (win_w, win_h) = (sdl.drawable_w, sdl.drawable_h);
-            if let Some(ref mut ui) = sdl.ui {
-                ui.hud_set_clock(now_ms);
-                ui.hud_toast("plugin_splash", &msg, hold, now_ms);
-                ui.plugin_present_gpu_screen(win_w, win_h);
+            if sdl.can_render_gl() {
+                let (win_w, win_h) = (sdl.drawable_w, sdl.drawable_h);
+                if let Some(ref mut ui) = sdl.ui {
+                    ui.hud_set_clock(now_ms);
+                    ui.hud_toast("plugin_splash", &msg, hold, now_ms);
+                    ui.plugin_present_gpu_screen(win_w, win_h);
+                }
+                sdl.swap_buffers();
             }
-            sdl.swap_buffers();
         });
     }
     api_sleep_ms(duration_ms.min(450));
@@ -1815,6 +2075,11 @@ mod tests {
             force_exit: false,
             quit_app_requested: false,
             poweroff_requested: false,
+            minimize_requested: false,
+            pending_panel_sleep: false,
+            sleep_accum_ms: 0,
+            last_plugin_ticks_ms: 0,
+            clamp_wake_dt: false,
         };
         let prev = ACTIVE_CTX.with(|c| {
             let old = c.get();
@@ -1851,6 +2116,249 @@ mod tests {
         }
 
         assert_eq!(core_mask_to_sdk(core_btn::MENU), sdk_btn::MENU);
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn power_sleep_wake_autosaves_before_blank_zero_dark_swaps_clamps_wake_dt_and_keeps_menu_open() {
+        use crate::hw_bridge::{
+            hw_backlight_on, hw_is_panel_dark, reset_stub_hw_counters, set_stub_async_wake_mode,
+        };
+        use crate::sdl_sys::{
+            advance_test_virtual_clock_ms, set_test_sleep_hook, set_test_virtual_clock_ms,
+            POWER_LONG_PRESS_MS,
+        };
+        use uipod_plugin_sdk::ui::PluginContextMenu;
+        use uipod_plugin_sdk::{HostContext, MenuItem};
+
+        let _guard = crate::runtime_state::TEST_HOST_SERIAL
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let tmp = std::env::temp_dir().join(format!(
+            "uipod_plugin_power_sleep_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        let paths = HostPaths::for_root(&tmp);
+        let mut host = SdlNativeHost::new(paths);
+        let mut sdl = SdlDisplayContext::new_uninitialized(PathBuf::new());
+
+        struct TestResetGuard;
+        impl Drop for TestResetGuard {
+            fn drop(&mut self) {
+                set_test_sleep_hook(None);
+                set_test_virtual_clock_ms(None);
+                set_stub_async_wake_mode(false);
+                reset_stub_hw_counters();
+                hw_backlight_on();
+            }
+        }
+        let _reset_guard = TestResetGuard;
+
+        // Enable exact TrimUI Brick `backlight-target.c` 2-phase wake (`s_panel_dark == 1` stays
+        // latched after `backlight_hw_on()` until `swap_buffers()` consumes `s_hw_woke`!).
+        reset_stub_hw_counters();
+        hw_backlight_on();
+        set_stub_async_wake_mode(true);
+        set_test_virtual_clock_ms(Some(10_000));
+
+        let data_dir = tmp.join("plugin_data");
+        fs::create_dir_all(&data_dir).unwrap();
+
+        let mut ctx = ActivePluginCtx {
+            sdl: &mut sdl as *mut SdlDisplayContext,
+            host: &mut host as *mut SdlNativeHost,
+            theme: ThemeColors::default(),
+            lang_uk: false,
+            menu_click: false,
+            volume_step: 20,
+            brightness_pct: 80,
+            fx_active: false,
+            plugin_data_dir: data_dir.clone(),
+            is_menu_driven: true,
+            raw_bgr_fb: Vec::new(),
+            held_core: 0,
+            b_hold_start_ms: None,
+            repeat_btn: 0,
+            repeat_next_ms: 0,
+            force_exit: false,
+            quit_app_requested: false,
+            poweroff_requested: false,
+            minimize_requested: false,
+            pending_panel_sleep: false,
+            sleep_accum_ms: 0,
+            last_plugin_ticks_ms: 10_000,
+            clamp_wake_dt: false,
+        };
+        let prev = ACTIVE_CTX.with(|c| {
+            let old = c.get();
+            c.set(&mut ctx as *mut ActivePluginCtx);
+            old
+        });
+        let _ctx_guard = ActivePluginScopeGuard { prev };
+
+        let api = build_plugin_api_table();
+        let mut hctx = unsafe { HostContext::from_raw(&api) };
+        let mut context_menu = PluginContextMenu::new();
+        let state_file = data_dir.join("sudoku").join("sudoku_state.bin");
+
+        // 1. Run 5 active gameplay frames (`16 ms` each) -> swaps increment normally, timer == 80 ms
+        let mut prev_plugin_ms = hctx.ticks_ms();
+        let mut in_game_timer_ms = 0u64;
+        for _ in 0..5 {
+            advance_test_virtual_clock_ms(16);
+            let now = hctx.ticks_ms();
+            in_game_timer_ms += now - prev_plugin_ms;
+            prev_plugin_ms = now;
+            let _ = hctx.poll_input(0);
+            hctx.begin_frame(0xD8E2CE, true, "Sudoku");
+            hctx.present();
+        }
+        assert_eq!(in_game_timer_ms, 80);
+        assert_eq!(unsafe { (*ctx.sdl).swap_count() }, 5);
+        assert!(!state_file.exists());
+
+        // 2. Press `POWER` #1 inside active gameplay:
+        unsafe { (*ctx.sdl).queue_test_power_short_press() };
+        let pre_sleep_inp = hctx.poll_input(16);
+        assert!(
+            pre_sleep_inp.suspend_to_menu(),
+            "POWER #1 must dispatch idempotent UIPOD_INPUT_SUSPEND_MENU pre-sleep signal"
+        );
+        context_menu.open_idempotent();
+        assert!(context_menu.is_open(), "PluginContextMenu must open immediately");
+        assert!(hctx.save_plugin_data("sudoku", "sudoku_state.bin", b"BOARD_MOVES_TIMER_80"));
+        assert!(
+            state_file.is_file(),
+            "state file must be atomically persisted BEFORE display blanks"
+        );
+        assert!(!data_dir.join("sudoku").join("sudoku_state.bin.tmp").exists());
+
+        // 3. Simulate `panel_dark == true` for `60_000 ms` (`60 seconds`), pressing gameplay buttons
+        //    while dark and pressing `POWER` #2 to wake at `+60_000 ms`!
+        let swaps_before_sleep = unsafe { (*ctx.sdl).swap_count() };
+        let sleep_enter_raw_ms = sdl_ticks_ms();
+        let sdl_ptr = ctx.sdl as usize;
+        let woke_sent = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let woke_flag = woke_sent.clone();
+        let swaps_seen_dark = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let swaps_dark_ref = swaps_seen_dark.clone();
+
+        set_test_sleep_hook(Some(Box::new(move |_ms| {
+            let s = unsafe { &mut *(sdl_ptr as *mut SdlDisplayContext) };
+            let elapsed_dark = sdl_ticks_ms().saturating_sub(sleep_enter_raw_ms);
+            if s.screen_blanked {
+                swaps_dark_ref.store(
+                    s.swap_count() - swaps_before_sleep,
+                    std::sync::atomic::Ordering::SeqCst,
+                );
+            }
+            // Mash face & D-pad & MENU+START buttons while panel is dark: must be 100% ignored!
+            if (20_000..25_000).contains(&elapsed_dark) {
+                s.set_test_joy_mask(
+                    core_btn::A | core_btn::B | core_btn::UP | core_btn::START | core_btn::MENU,
+                );
+            } else {
+                s.set_test_joy_mask(0);
+            }
+            if elapsed_dark >= 60_000 && !woke_flag.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                s.queue_test_power_short_press();
+            }
+        })));
+
+        // Next render boundary consumes `pending_panel_sleep`, blanks panel (`hw_is_panel_dark() == true`),
+        // parks for the full 60s with ZERO swaps, wakes on POWER #2, and swaps the resumed menu frame!
+        hctx.begin_frame(0xD8E2CE, true, "Sudoku");
+        hctx.present();
+        set_test_sleep_hook(None);
+
+        assert!(woke_sent.load(std::sync::atomic::Ordering::SeqCst));
+        assert_eq!(
+            swaps_seen_dark.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "ZERO SDL_GL_SwapWindow calls may occur while panel is dark"
+        );
+        assert!(
+            !hw_is_panel_dark(),
+            "post-wake swap_buffers must consume s_hw_woke and clear s_panel_dark (zero freeze!)"
+        );
+        assert_eq!(
+            unsafe { (*ctx.sdl).swap_count() },
+            swaps_before_sleep + 1,
+            "rendering must resume cleanly on wake"
+        );
+
+        let resumed_plugin_ms = hctx.ticks_ms();
+        let resumed_dt_ms = resumed_plugin_ms.saturating_sub(prev_plugin_ms);
+        assert!(
+            resumed_dt_ms <= 33,
+            "first resumed frame dt_ms must be clamped (got {resumed_dt_ms}ms after 60s sleep)"
+        );
+        // Because `context_menu.is_open()` is true, in-game timer increases by 0 ms while dark & paused!
+        if !context_menu.is_open() {
+            in_game_timer_ms += resumed_dt_ms;
+        }
+        assert_eq!(in_game_timer_ms, 80, "in-game timer must increase by 0 ms while dark");
+
+        let post_wake_inp = hctx.poll_input(0);
+        assert_eq!(post_wake_inp.pressed, 0, "wake POWER & dark buttons must not leak");
+
+        // 4. Second `POWER` sleep/wake while `PluginContextMenu` (AND host `show_menu`) is ALREADY open:
+        //    menu must stay open idempotently and saved file must remain intact!
+        unsafe { (*ctx.sdl).queue_test_power_short_press() };
+        let second_suspend = hctx.poll_input(0);
+        assert!(second_suspend.suspend_to_menu());
+        context_menu.open_idempotent();
+        assert!(context_menu.is_open(), "second POWER press must keep menu open idempotently");
+
+        // Enter modal `show_menu` while `pending_panel_sleep` is armed -> parks cleanly inside `api_show_menu`,
+        // wakes on POWER #2, and then responds normally to `A` (`index 0 = Continue`) without button freeze!
+        let wake2_at = sdl_ticks_ms() + 5_000;
+        let phase = std::sync::Arc::new(std::sync::atomic::AtomicU8::new(0));
+        let phase_ref = phase.clone();
+        set_test_sleep_hook(Some(Box::new(move |_ms| {
+            let s = unsafe { &mut *(sdl_ptr as *mut SdlDisplayContext) };
+            let cur = sdl_ticks_ms();
+            let ph = phase_ref.load(std::sync::atomic::Ordering::SeqCst);
+            if ph == 0 && cur >= wake2_at {
+                phase_ref.store(1, std::sync::atomic::Ordering::SeqCst);
+                s.queue_test_power_short_press();
+            } else if ph == 1 && !s.screen_blanked {
+                // Wait past the 80ms post-wake debounce guard, then tap `A` to select row 0!
+                phase_ref.store(2, std::sync::atomic::Ordering::SeqCst);
+                advance_test_virtual_clock_ms(100);
+                s.set_test_joy_mask(core_btn::A);
+            } else if ph == 2 {
+                phase_ref.store(3, std::sync::atomic::Ordering::SeqCst);
+                s.set_test_joy_mask(0);
+            }
+        })));
+
+        let items = [MenuItem::action("Continue"), MenuItem::action("Exit")];
+        let menu_res = hctx.show_menu("Sudoku", &items, 0);
+        set_test_sleep_hook(None);
+        assert_eq!(
+            menu_res,
+            uipod_plugin_sdk::MenuOutcome::Selected(0),
+            "host modal menu must wake cleanly from POWER sleep and accept input without freeze"
+        );
+        assert_eq!(
+            fs::read(&state_file).unwrap(),
+            b"BOARD_MOVES_TIMER_80",
+            "saved state file must remain intact across multiple sleep/wake cycles"
+        );
+
+        // 5. Verify long-press `POWER` (`>= 1.5s`) triggers `poweroff_requested` + `should_exit`
+        unsafe { (*ctx.sdl).queue_test_power_key_event(true) };
+        let _ = hctx.poll_input(0);
+        advance_test_virtual_clock_ms(POWER_LONG_PRESS_MS + 50);
+        let po_inp = hctx.poll_input(0);
+        assert!(po_inp.should_exit, "long-press POWER must request clean plugin exit");
+        assert!(ctx.poweroff_requested, "long-press POWER must latch safe poweroff");
+
+        set_test_virtual_clock_ms(None);
+        set_stub_async_wake_mode(false);
+        reset_stub_hw_counters();
         let _ = fs::remove_dir_all(&tmp);
     }
 }

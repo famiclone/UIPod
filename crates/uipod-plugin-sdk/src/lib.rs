@@ -97,7 +97,16 @@ pub mod btn {
     pub const L2: u32 = 0x0000_1000;
     pub const R2: u32 = 0x0000_2000;
     pub const MENU: u32 = 0x0001_0000;
+    /// Host-synthesized idempotent pre-sleep / suspend signal (`POWER` screen sleep, daemon detach, etc.).
+    pub const SUSPEND_MENU: u32 = 0x4000_0000;
 }
+
+/// Dedicated `UIPodPluginInput` (`PluginInput::pressed`) flag instructing stateful plugins to
+/// idempotently open their context menu (if in active gameplay) and atomically flush state to disk.
+pub const UIPOD_INPUT_SUSPEND_MENU: u32 = btn::SUSPEND_MENU;
+
+/// Alias matching `TASK_SPEC` `UIPodPluginInput`.
+pub type UIPodPluginInput = PluginInput;
 
 /// `Geologica` / `Noto Serif` font weight selector for GPU canvas text rendering.
 #[repr(u8)]
@@ -677,6 +686,20 @@ impl PluginInput {
     pub const fn held(&self, mask: u32) -> bool {
         (self.held & mask) != 0
     }
+
+    /// Returns `true` when the host is suspending (e.g. `POWER` screen-sleep, `MENU + START`
+    /// daemon detach, or `SIGTERM`) and requires the plugin to idempotently open its context menu
+    /// and atomically flush current state to disk.
+    #[inline]
+    pub const fn suspend_to_menu(&self) -> bool {
+        (self.pressed & UIPOD_INPUT_SUSPEND_MENU) != 0
+    }
+
+    #[inline]
+    pub const fn with_suspend_to_menu(mut self) -> Self {
+        self.pressed |= UIPOD_INPUT_SUSPEND_MENU;
+        self
+    }
 }
 
 /// C-ABI descriptor for a single row in the native UIPod System Menu (`HostContext::show_menu`).
@@ -1021,10 +1044,7 @@ impl<'a> HostContext<'a> {
 
     pub fn save_plugin_data(&self, plugin_id: &str, key: &str, data: &[u8]) -> bool {
         let dir = self.data_dir().join(plugin_id);
-        if fs::create_dir_all(&dir).is_err() {
-            return false;
-        }
-        fs::write(dir.join(key), data).is_ok()
+        write_atomic_synced(&dir.join(key), data)
     }
 
     pub fn load_plugin_data(&self, plugin_id: &str, key: &str) -> Option<Vec<u8>> {
@@ -1708,6 +1728,44 @@ impl<'a> HostContext<'a> {
             duration_ms: dur_ms,
         })
     }
+}
+
+/// Crash-safe atomic file writer: writes `<path>.tmp`, flushes via `sync_all()` (`fsync`),
+/// atomically renames `<path>.tmp` -> `<path>`, and syncs the parent directory on POSIX so
+/// SD-card corruption on sudden battery loss or `POWER` long-press shutdown is impossible.
+pub fn write_atomic_synced(path: &Path, data: &[u8]) -> bool {
+    use std::io::Write;
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() && fs::create_dir_all(parent).is_err() {
+            return false;
+        }
+    }
+    let Some(file_name) = path.file_name().and_then(|n| n.to_str()).filter(|s| !s.is_empty())
+    else {
+        return false;
+    };
+    let tmp_path = path.with_file_name(format!("{file_name}.tmp"));
+    let write_ok = (|| -> std::io::Result<()> {
+        let mut f = fs::File::create(&tmp_path)?;
+        f.write_all(data)?;
+        f.sync_all()?;
+        Ok(())
+    })();
+    if write_ok.is_err() {
+        let _ = fs::remove_file(&tmp_path);
+        return false;
+    }
+    if fs::rename(&tmp_path, path).is_err() {
+        let _ = fs::remove_file(&tmp_path);
+        return false;
+    }
+    #[cfg(unix)]
+    if let Some(parent) = path.parent() {
+        if let Ok(dir_f) = fs::File::open(parent) {
+            let _ = dir_f.sync_all();
+        }
+    }
+    true
 }
 
 #[inline]

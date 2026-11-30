@@ -56,6 +56,8 @@ static DRAWABLE_H: AtomicI32 = AtomicI32::new(768);
 static VIDEO_THROUGH_ON: AtomicBool = AtomicBool::new(false);
 static VIDEO_OVERLAY_ROWS: AtomicI32 = AtomicI32::new(0);
 static STUB_PANEL_DARK: AtomicBool = AtomicBool::new(false);
+static STUB_ASYNC_WAKE_MODE: AtomicBool = AtomicBool::new(false);
+static STUB_WOKE_FLAG: AtomicBool = AtomicBool::new(false);
 static STUB_BRIGHTNESS: AtomicI32 = AtomicI32::new(12);
 static STUB_CPU_KHZ: AtomicI32 = AtomicI32::new(0);
 static STUB_CHARGE_LIMIT: AtomicI32 = AtomicI32::new(80);
@@ -82,8 +84,19 @@ pub fn set_drawable_size_atomic(w: i32, h: i32) {
     DRAWABLE_W.store(w.max(1), Ordering::Release);
     DRAWABLE_H.store(h.max(1), Ordering::Release);
 }
-pub fn reset_stub_hw_counters() { STUB_BL_WRITES.store(0, Ordering::Release); STUB_HW_READS.store(0, Ordering::Release); }
+pub fn reset_stub_hw_counters() {
+    STUB_BL_WRITES.store(0, Ordering::Release);
+    STUB_HW_READS.store(0, Ordering::Release);
+    STUB_WOKE_FLAG.store(false, Ordering::Release);
+}
 pub fn stub_hw_counters() -> (u64, u64) { (STUB_BL_WRITES.load(Ordering::Acquire), STUB_HW_READS.load(Ordering::Acquire)) }
+#[cfg(test)]
+pub fn set_stub_async_wake_mode(on: bool) {
+    STUB_ASYNC_WAKE_MODE.store(on, Ordering::Release);
+    if !on {
+        STUB_WOKE_FLAG.store(false, Ordering::Release);
+    }
+}
 
 #[cfg(all(not(test), any(target_os = "linux", target_os = "android")))]
 mod raw_hw {
@@ -94,6 +107,7 @@ mod raw_hw {
         pub fn backlight_hw_off();
         pub fn backlight_hw_brightness(brightness: c_int);
         pub fn backlight_hw_complete_wake();
+        pub fn backlight_hw_has_woke_flag() -> bool;
         pub fn backlight_hw_take_woke_flag() -> bool;
         pub fn backlight_hw_is_panel_dark() -> bool;
         pub fn retrohh_power_init();
@@ -139,14 +153,24 @@ pub fn hw_backlight_on() {
     #[cfg(all(not(test), any(target_os = "linux", target_os = "android")))]
     unsafe { raw_hw::backlight_hw_on(); }
     #[cfg(any(test, not(any(target_os = "linux", target_os = "android"))))]
-    { STUB_PANEL_DARK.store(false, Ordering::Release); STUB_BL_WRITES.fetch_add(1, Ordering::AcqRel); }
+    {
+        if STUB_ASYNC_WAKE_MODE.load(Ordering::Acquire) {
+            STUB_WOKE_FLAG.store(true, Ordering::Release);
+        } else {
+            STUB_PANEL_DARK.store(false, Ordering::Release);
+        }
+        STUB_BL_WRITES.fetch_add(1, Ordering::AcqRel);
+    }
 }
 
 pub fn hw_backlight_off() {
     #[cfg(all(not(test), any(target_os = "linux", target_os = "android")))]
     unsafe { raw_hw::backlight_hw_off(); }
     #[cfg(any(test, not(any(target_os = "linux", target_os = "android"))))]
-    STUB_PANEL_DARK.store(true, Ordering::Release);
+    {
+        STUB_WOKE_FLAG.store(false, Ordering::Release);
+        STUB_PANEL_DARK.store(true, Ordering::Release);
+    }
 }
 
 pub fn hw_set_brightness(step: i32) {
@@ -157,8 +181,24 @@ pub fn hw_set_brightness(step: i32) {
     STUB_BRIGHTNESS.store(clamped, Ordering::Release);
 }
 
-pub fn hw_complete_wake() { #[cfg(all(not(test), any(target_os = "linux", target_os = "android")))] unsafe { raw_hw::backlight_hw_complete_wake(); } }
-pub fn hw_take_woke_flag() -> bool { #[cfg(all(not(test), any(target_os = "linux", target_os = "android")))] unsafe { return raw_hw::backlight_hw_take_woke_flag(); } #[cfg(any(test, not(any(target_os = "linux", target_os = "android"))))] false }
+pub fn hw_complete_wake() {
+    #[cfg(all(not(test), any(target_os = "linux", target_os = "android")))]
+    unsafe { raw_hw::backlight_hw_complete_wake(); }
+    #[cfg(any(test, not(any(target_os = "linux", target_os = "android"))))]
+    STUB_PANEL_DARK.store(false, Ordering::Release);
+}
+pub fn hw_has_woke_flag() -> bool {
+    #[cfg(all(not(test), any(target_os = "linux", target_os = "android")))]
+    unsafe { return raw_hw::backlight_hw_has_woke_flag(); }
+    #[cfg(any(test, not(any(target_os = "linux", target_os = "android"))))]
+    STUB_WOKE_FLAG.load(Ordering::Acquire)
+}
+pub fn hw_take_woke_flag() -> bool {
+    #[cfg(all(not(test), any(target_os = "linux", target_os = "android")))]
+    unsafe { return raw_hw::backlight_hw_take_woke_flag(); }
+    #[cfg(any(test, not(any(target_os = "linux", target_os = "android"))))]
+    STUB_WOKE_FLAG.swap(false, Ordering::AcqRel)
+}
 pub fn hw_battery_status() -> (u8, bool) { #[cfg(all(not(test), any(target_os = "linux", target_os = "android")))] unsafe { return (raw_hw::power_get_battery_capacity_int().clamp(0, 100) as u8, raw_hw::charging_state()); } #[cfg(any(test, not(any(target_os = "linux", target_os = "android"))))] { STUB_HW_READS.fetch_add(1, Ordering::AcqRel); (87, false) } }
 pub fn hw_usb_host_connected() -> bool { #[cfg(all(not(test), any(target_os = "linux", target_os = "android")))] unsafe { return raw_hw::retrohh_usb_host_connected(); } #[cfg(any(test, not(any(target_os = "linux", target_os = "android"))))] { STUB_HW_READS.fetch_add(1, Ordering::AcqRel); false } }
 pub fn hw_cpu_get_khz() -> i32 { #[cfg(all(not(test), any(target_os = "linux", target_os = "android")))] unsafe { return raw_hw::retrohh_cpu_get_choice(); } #[cfg(any(test, not(any(target_os = "linux", target_os = "android"))))] STUB_CPU_KHZ.load(Ordering::Acquire) }

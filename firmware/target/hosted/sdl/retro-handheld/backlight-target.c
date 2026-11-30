@@ -22,6 +22,11 @@ bool backlight_hw_is_panel_dark(void)
     return __atomic_load_n(&s_panel_dark, __ATOMIC_ACQUIRE) != 0;
 }
 
+bool backlight_hw_has_woke_flag(void)
+{
+    return __atomic_load_n(&s_hw_woke, __ATOMIC_ACQUIRE) != 0;
+}
+
 bool backlight_hw_take_woke_flag(void)
 {
     return __atomic_exchange_n(&s_hw_woke, 0, __ATOMIC_ACQ_REL) != 0;
@@ -156,6 +161,7 @@ static pthread_mutex_t s_bl_mtx = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t  s_bl_cond;
 static bool s_worker_ready = false;
 static bool s_want_on      = true;
+static bool s_hw_on_state  = true;
 static int  s_want_step    = -1;
 static bool s_present_done = true;
 static int  last_bl        = 1;
@@ -209,6 +215,7 @@ static void *bl_worker_fn(void *arg)
 
         if (!s_want_on && hw_on)
         {
+            s_hw_on_state = false;
             pthread_mutex_unlock(&s_bl_mtx);
             hw_apply_off_sync(get_type());
             hw_on   = false;
@@ -227,6 +234,7 @@ static void *bl_worker_fn(void *arg)
             hw_on = true;
 
             pthread_mutex_lock(&s_bl_mtx);
+            s_hw_on_state = true;
             if (!s_want_on)
             {
                 pthread_mutex_unlock(&s_bl_mtx);
@@ -276,6 +284,7 @@ bool backlight_hw_init(void)
 {
     set_panel_dark(false);
     s_want_on      = true;
+    s_hw_on_state  = true;
     s_want_step    = -1;
     s_present_done = true;
 
@@ -346,21 +355,30 @@ void backlight_hw_on(void)
     }
 
     bool already_awake = false;
+    bool notify_woke   = false;
     pthread_mutex_lock(&s_bl_mtx);
-    if (s_want_on && s_present_done)
-        already_awake = true;
+    if (s_hw_on_state)
+    {
+        if (s_present_done)
+            already_awake = true;
+        else
+            notify_woke = true;
+    }
     s_want_on = true;
     pthread_cond_signal(&s_bl_cond);
     pthread_mutex_unlock(&s_bl_mtx);
 
     if (already_awake)
         set_panel_dark(false);
+    else if (notify_woke)
+        __atomic_store_n(&s_hw_woke, 1, __ATOMIC_RELEASE);
 }
 
 void backlight_hw_off(void)
 {
     if (uipod_hw_is_headless())
         return;
+    __atomic_store_n(&s_hw_woke, 0, __ATOMIC_RELEASE);
     set_panel_dark(true);
 
     if (!s_worker_ready)

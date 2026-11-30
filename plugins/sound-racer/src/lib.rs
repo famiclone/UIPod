@@ -1828,7 +1828,8 @@ fn run_sound_racer(ctx: &mut HostContext, _file: Option<&Path>) -> i32 {
             state.finalize_track_if_completed(ctx);
             return 0;
         }
-        if inp.menu_requested {
+        if inp.menu_requested || inp.suspend_to_menu() {
+            state.finalize_track_if_completed(ctx);
             let (exit_now, restarted) = open_system_menu(ctx, &mut state);
             if exit_now {
                 return 0;

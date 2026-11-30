@@ -1,6 +1,6 @@
 # UIPod — User Manual & About
 
-Version: v0.13.1
+Version: v0.13.2
 Target: TrimUI Brick / Hammer (tg5040, NextUI) & Android Handhelds (arm64-v8a)
 Repository: github.com/famiclone/UIPod
 
@@ -22,6 +22,7 @@ UIPod is an iPod Mini-inspired offline, Navidrome, and Jellyfin media player pow
 • VOL + / VOL - — Adjust volume (40 perceptual steps on TrimUI Brick; synced with hardware STREAM_MUSIC on Android)
 • SELECT + VOL + / VOL - — Adjust screen brightness anywhere; solo SELECT toggles Paginated / Scroll mode in Text Viewer
 • L2 / R2 — Previous / Next chapter in .m4b audiobooks & cuesheets; switch visualizer presets; skip tracks in Text Viewer, Beat Stack, Sound Racer & Pulsar Vanguard
+• POWER / Hold POWER — Short-press blanks or wakes the screen while keeping background music playing (inside games & plugins, automatically flushes state to disk and pauses on the plugin context menu); holding POWER (>= 1.5s) flushes state and powers off safely
 • Side Switch — Input Hold / Lock (volume rocker stays active without waking the screen)
 
 ## 2. Media Library & Sources
@@ -71,7 +72,7 @@ Open Settings -> Sound for studio-grade 32-bit DSP processing:
 
 ## 5. Extras & Native Plugins (.uipod)
 
-Open Extras -> Plugins to launch native 60 FPS GPU-accelerated Rust plugins. Press START or MENU inside any plugin to open its native context menu (including a localized Help screen with full Controls & Rules):
+Open Extras -> Plugins to launch native 60 FPS GPU-accelerated Rust plugins. Press START or MENU inside any plugin to open its native context menu (including a localized Help screen with full Controls & Rules); pressing POWER blanks the screen after atomically auto-saving in-progress game/reader state and pausing into the context menu:
 
 • Games (exit, options & Help via START / MENU):
   - Music Quiz — Classic iPod-style "Name That Tune" game! Plays a random mid-song snippet from your library or playback queue with 4 choices ("Artist - Track"). Pick with Up/Down + A (+1 point per right answer), press X for another snippet, or START/MENU for timer, round length & Help.

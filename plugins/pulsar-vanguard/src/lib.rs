@@ -2062,7 +2062,19 @@ fn run_pulsar_vanguard(ctx: &mut HostContext<'_>, _file_path: Option<&Path>) -> 
             game.prefs.save(ctx);
             return 0;
         }
+        if inp.suspend_to_menu() {
+            game.prefs.save(ctx);
+            if !over_popup.open {
+                if run_system_menu(ctx, &mut game, &mut over_popup, &mut tracker, layout) {
+                    game.prefs.save(ctx);
+                    return 0;
+                }
+                last_frame_ms = ctx.ticks_ms();
+                continue;
+            }
+        }
         if inp.menu_requested {
+            game.prefs.save(ctx);
             if run_system_menu(ctx, &mut game, &mut over_popup, &mut tracker, layout) {
                 game.prefs.save(ctx);
                 return 0;

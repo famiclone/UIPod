@@ -413,6 +413,24 @@ impl SudokuApp {
         true
     }
 
+    pub fn suspend_to_menu(&mut self) -> StepOutcome {
+        self.dial = None;
+        if !self.help_modal.open && !self.result_popup.open && self.modal == SudokuModal::None {
+            self.modal = SudokuModal::Pause { sel: 0 };
+        }
+        StepOutcome::StateMutated
+    }
+
+    #[inline]
+    pub fn elapsed_total_ms(&self) -> u64 {
+        (self.elapsed_sec as u64) * 1_000 + (self.sec_accum_ms as u64)
+    }
+
+    #[inline]
+    pub fn undo_depth(&self) -> usize {
+        self.undo_stack.len()
+    }
+
     pub fn step(
         &mut self,
         dt_ms: u32,
@@ -421,6 +439,10 @@ impl SudokuApp {
         menu_requested: bool,
         salt: u64,
     ) -> StepOutcome {
+        if (pressed & btn::SUSPEND_MENU) != 0 {
+            return self.suspend_to_menu();
+        }
+
         if self.help_modal.open {
             self.dial = None;
             if menu_requested {
@@ -442,7 +464,7 @@ impl SudokuApp {
             if menu_requested || (pressed & (btn::START | btn::MENU)) != 0 {
                 self.result_popup.close();
                 self.modal = SudokuModal::Pause { sel: 0 };
-                return StepOutcome::Continue;
+                return StepOutcome::StateMutated;
             }
             match self.result_popup.handle_input(pressed) {
                 PopupAction::Selected(0) => {
@@ -454,7 +476,7 @@ impl SudokuApp {
                     self.modal = SudokuModal::NewGame {
                         sel: self.difficulty as usize,
                     };
-                    return StepOutcome::Continue;
+                    return StepOutcome::StateMutated;
                 }
                 PopupAction::Selected(_) => return StepOutcome::Exit,
                 PopupAction::Cancelled => {
@@ -476,7 +498,7 @@ impl SudokuApp {
         if menu_requested || (pressed & (btn::START | btn::MENU)) != 0 {
             self.dial = None;
             self.modal = SudokuModal::Pause { sel: 0 };
-            return StepOutcome::Continue;
+            return StepOutcome::StateMutated;
         }
 
         // ---- Dual `Tap A` + `Hold A + D-Pad` 3x3 Quick-Dial State Machine ----
@@ -550,7 +572,7 @@ impl SudokuApp {
 
         if (pressed & btn::B) != 0 {
             self.modal = SudokuModal::Pause { sel: 0 };
-            return StepOutcome::Continue;
+            return StepOutcome::StateMutated;
         }
 
         if (pressed & btn::L) != 0 {
@@ -758,6 +780,25 @@ impl SudokuApp {
         for &n in &self.notes {
             b.extend_from_slice(&n.to_le_bytes());
         }
+        // Extended v2 trailer (`USU2`): sub-second timer + full undo stack (`MAX_UNDO`)
+        b.extend_from_slice(b"USU2");
+        b.extend_from_slice(&self.sec_accum_ms.to_le_bytes());
+        let undo_cnt = self.undo_stack.len().min(MAX_UNDO) as u16;
+        b.extend_from_slice(&undo_cnt.to_le_bytes());
+        let skip = self.undo_stack.len().saturating_sub(undo_cnt as usize);
+        for u in &self.undo_stack[skip..] {
+            b.push(u.cell_idx as u8);
+            b.push(u.prev_val);
+            let nz_cnt = u.prev_notes.iter().filter(|&&m| (m & 0x03FE) != 0).count() as u8;
+            b.push(nz_cnt);
+            for (idx, &mask) in u.prev_notes.iter().enumerate() {
+                let clean = mask & 0x03FE;
+                if clean != 0 {
+                    b.push(idx as u8);
+                    b.extend_from_slice(&clean.to_le_bytes());
+                }
+            }
+        }
         b
     }
 
@@ -810,6 +851,55 @@ impl SudokuApp {
             off += 2;
         }
 
+        let mut sec_accum_ms = 0u32;
+        let mut undo_stack = Vec::new();
+        if bytes.len() >= off + 10 && &bytes[off..off + 4] == b"USU2" {
+            let mut p = off + 4;
+            sec_accum_ms =
+                u32::from_le_bytes([bytes[p], bytes[p + 1], bytes[p + 2], bytes[p + 3]]).min(999);
+            p += 4;
+            let cnt = (u16::from_le_bytes([bytes[p], bytes[p + 1]]) as usize).min(MAX_UNDO);
+            p += 2;
+            let mut parsed = Vec::with_capacity(cnt);
+            let mut ok = true;
+            for _ in 0..cnt {
+                let Some(&hdr) = bytes.get(p..p + 3).map(|s| [s[0], s[1], s[2]]).as_ref() else {
+                    ok = false;
+                    break;
+                };
+                p += 3;
+                let cell_idx = hdr[0] as usize;
+                let prev_val = hdr[1];
+                let nz_cnt = hdr[2] as usize;
+                if cell_idx >= 81 || prev_val > 9 || nz_cnt > 81 || p + nz_cnt * 3 > bytes.len() {
+                    ok = false;
+                    break;
+                }
+                let mut prev_notes = [0u16; 81];
+                for _ in 0..nz_cnt {
+                    let ni = bytes[p] as usize;
+                    let nm = u16::from_le_bytes([bytes[p + 1], bytes[p + 2]]) & 0x03FE;
+                    p += 3;
+                    if ni >= 81 {
+                        ok = false;
+                        break;
+                    }
+                    prev_notes[ni] = nm;
+                }
+                if !ok {
+                    break;
+                }
+                parsed.push(UndoEntry {
+                    cell_idx,
+                    prev_val,
+                    prev_notes,
+                });
+            }
+            if ok {
+                undo_stack = parsed;
+            }
+        }
+
         let conflicts = compute_conflicts(&grid);
         Some(Self {
             difficulty,
@@ -830,9 +920,9 @@ impl SudokuApp {
             help_modal: PluginHelpModal::new(),
             result_popup: NativeConfirmPopup::new(),
             uk_locale: false,
-            undo_stack: Vec::new(),
+            undo_stack,
             dial: None,
-            sec_accum_ms: 0,
+            sec_accum_ms,
             seed_counter: (elapsed_sec as u64) | 1,
         })
     }
@@ -1110,5 +1200,73 @@ mod tests {
         );
         assert_eq!(canvas.header_title.as_deref(), Some("Sudoku"));
         assert!(canvas.min_fsz >= 18.0, "unexpected micro-font {}", canvas.min_fsz);
+    }
+
+    #[test]
+    fn power_suspend_atomic_autosave_restores_board_undo_stack_timer_and_idempotent_menu() {
+        let tmp = std::env::temp_dir().join(format!(
+            "uipod_sudoku_suspend_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let state_path = tmp.join(SAVE_KEY);
+
+        let mut app = SudokuApp::new(2026_11_30);
+        let initial_grid = app.grid;
+        let open_cells: Vec<usize> = app
+            .given
+            .iter()
+            .enumerate()
+            .filter_map(|(i, &g)| (g == 0).then_some(i))
+            .collect();
+        let c0 = open_cells[0];
+        let c1 = open_cells[1];
+
+        assert!(app.apply_digit_at(c0 / 9, c0 % 9, app.solution[c0]));
+        app.notes_mode = true;
+        assert!(app.apply_digit_at(c1 / 9, c1 % 9, 5));
+        app.notes_mode = false;
+        assert_eq!(app.step(3_450, 0, 0, false, 1), StepOutcome::Continue);
+        assert_eq!(app.elapsed_total_ms(), 3_450);
+        assert_eq!(app.undo_depth(), 2);
+        assert!(!app.is_menu_open());
+
+        // Dispatch POWER pre-sleep (`btn::SUSPEND_MENU`) without exiting the plugin:
+        let out = app.step(16, btn::SUSPEND_MENU, 0, false, 2);
+        assert_eq!(out, StepOutcome::StateMutated);
+        assert!(uipod_plugin_sdk::write_atomic_synced(
+            &state_path,
+            &app.serialize()
+        ));
+        assert!(state_path.is_file(), "sudoku_state.bin must exist immediately");
+        assert!(!tmp.join("sudoku_state.bin.tmp").exists());
+        assert!(app.is_menu_open(), "context menu must open on POWER suspend");
+        assert_eq!(
+            app.elapsed_total_ms(),
+            3_450,
+            "suspend tick must not advance gameplay timer"
+        );
+
+        // Second POWER suspend while menu is already open keeps menu open idempotently!
+        assert_eq!(
+            app.step(16, btn::SUSPEND_MENU, 0, false, 3),
+            StepOutcome::StateMutated
+        );
+        assert!(app.is_menu_open(), "second suspend must keep menu open");
+
+        // Deserialize into fresh instance and verify exact board, move stack, and elapsed timer
+        let raw = std::fs::read(&state_path).unwrap();
+        let mut restored = SudokuApp::deserialize(&raw).expect("deserialize sudoku_state.bin");
+        assert_eq!(restored.grid, app.grid);
+        assert_eq!(restored.notes, app.notes);
+        assert_eq!(restored.undo_depth(), 2);
+        assert_eq!(restored.elapsed_total_ms(), 3_450);
+        assert!(restored.undo());
+        assert!(restored.undo());
+        assert_eq!(restored.grid, initial_grid);
+        assert_eq!(restored.notes, [0u16; 81]);
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

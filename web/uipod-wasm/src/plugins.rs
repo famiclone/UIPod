@@ -29,6 +29,7 @@ pub mod btn {
     pub const L2: u32 = 0x1000;
     pub const R2: u32 = 0x2000;
     pub const MENU: u32 = 0x4000;
+    pub const SUSPEND_MENU: u32 = uipod_plugin_sdk::UIPOD_INPUT_SUSPEND_MENU;
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

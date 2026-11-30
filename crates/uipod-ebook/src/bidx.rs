@@ -644,6 +644,10 @@ pub fn save_bidx_atomic(
         f.write_all(&encoded)
             .map_err(|e| BidxError::Io(e.to_string()))?;
         let _ = f.flush();
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let _ = f.sync_all();
+        }
     }
     fs::rename(&tmp_path, &final_path).map_err(|e| {
         let _ = fs::remove_file(&tmp_path);

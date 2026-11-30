@@ -235,7 +235,13 @@ fn run_stopwatch(ctx: &mut HostContext, _file: Option<&Path>) -> i32 {
             }
         }
 
-        if inp.menu_requested || inp.pressed(btn::START | btn::MENU) {
+        if inp.suspend_to_menu() && done_popup.open {
+            if tm_running {
+                tm_last_tick = ctx.ticks_ms();
+            }
+            continue;
+        }
+        if inp.menu_requested || inp.pressed(btn::START | btn::MENU) || inp.suspend_to_menu() {
             let pause_at = ctx.ticks_ms();
             if open_stopwatch_menu(
                 ctx,
