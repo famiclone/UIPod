@@ -31,16 +31,16 @@ An iPod Mini-inspired offline, **Navidrome**, and **Jellyfin** media player for 
 - Direct hardware DAC output and 3.5mm headphone bass shelf tuning on TrimUI Brick.
 
 ### Extras & Handheld Utilities
-- **10 four-shade audio visualizers** including Cassette Deck, Analog VU Meter, Sonic Vortex, and Phosphor Scope, with optional palette inversion.
+- **11 four-shade audio visualizers** including DVD Bounce, Cassette Deck, Analog VU Meter, Sonic Vortex, and Phosphor Scope, with optional palette inversion.
 - **4-Shade E-Book Reader** for `.epub`, `.fb2`, `.mobi`, `.md`, and `.txt` with chapters, footnotes, dithered illustrations, and Sans/Serif fonts.
 - Built-in games & tools: **DJ Mixer** (live dual-deck mixing with beat sync, loops, and DJ filter), **Beat Stack**, **Music Quiz**, **Sound Racer**, **Pulsar Vanguard**, **Solitaire**, **Chess**, **Sudoku**, **Nonograms**, **Mahjong**, **Tetris**, **Snake**, **Brick Breaker**, **2048**, **Stopwatch**, and **LCD Plasma**.
 - TrimUI Brick background music mode while gaming in NextUI, Android screen-off audio, live USB-C MTP, Sleep Timer, and charge limit.
 
 ## Installation
 
-- **TrimUI Brick (NextUI):** Install via **NextUI Pak Store** (`UIPod.pak.zip`) or extract `UIPod-v0.13.2-brick.zip` into `/mnt/SDCARD/Tools/tg5040/UIPod.pak`.
-- **Android Handhelds:** Install `UIPod-v0.13.2-android-arm64.apk` (Android 8.0+ `arm64-v8a`) and grant media storage access.
-- **Browser:** Open [**famiclone.dev/UIPod**](https://famiclone.dev/UIPod) (or self-host `UIPod-v0.13.2-web.zip`).
+- **TrimUI Brick (NextUI):** Install via **NextUI Pak Store** (`UIPod.pak.zip`) or extract `UIPod-v0.13.3-brick.zip` into `/mnt/SDCARD/Tools/tg5040/UIPod.pak`.
+- **Android Handhelds:** Install `UIPod-v0.13.3-android-arm64.apk` (Android 8.0+ `arm64-v8a`) and grant media storage access.
+- **Browser:** Open [**famiclone.dev/UIPod**](https://famiclone.dev/UIPod) (or self-host `UIPod-v0.13.3-web.zip`).
 
 ## Controls
 

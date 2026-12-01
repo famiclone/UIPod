@@ -110,6 +110,7 @@ struct AlsaFns {
     pcm_drop: unsafe extern "C" fn(*mut SndPcm) -> c_int,
     pcm_prepare: unsafe extern "C" fn(*mut SndPcm) -> c_int,
     pcm_start: unsafe extern "C" fn(*mut SndPcm) -> c_int,
+    pcm_pause: Option<unsafe extern "C" fn(*mut SndPcm, c_int) -> c_int>,
     pcm_resume: unsafe extern "C" fn(*mut SndPcm) -> c_int,
     pcm_recover: unsafe extern "C" fn(*mut SndPcm, c_int, c_int) -> c_int,
     pcm_wait: unsafe extern "C" fn(*mut SndPcm, c_int) -> c_int,
@@ -185,6 +186,15 @@ fn alsa_fns() -> Option<&'static AlsaFns> {
                 pcm_drop: sym!("snd_pcm_drop"),
                 pcm_prepare: sym!("snd_pcm_prepare"),
                 pcm_start: sym!("snd_pcm_start"),
+                pcm_pause: {
+                    let c = CString::new("snd_pcm_pause").unwrap();
+                    let p = dlsym(h, c.as_ptr());
+                    if p.is_null() {
+                        None
+                    } else {
+                        Some(std::mem::transmute(p))
+                    }
+                },
                 pcm_resume: sym!("snd_pcm_resume"),
                 pcm_recover: sym!("snd_pcm_recover"),
                 pcm_wait: sym!("snd_pcm_wait"),
@@ -789,6 +799,7 @@ impl AlsaSink {
             })
             .expect("Failed to spawn uipod-alsa-sink OS thread");
         let writer_thread_handle = writer_thread.thread().clone();
+        bridge.register_sink_thread(writer_thread_handle.clone());
 
         Self {
             bridge,
@@ -932,9 +943,20 @@ impl AlsaSink {
         let mut s16_period = vec![0i16; 4096 * 2];
         let mut pending_off = 0usize;
         let mut pending_rem = 0usize;
+        let mut silent_zero_periods = 0usize;
+        let mut pcm_idle_parked = false;
+        let mut pcm_hw_paused = false;
+        let mut idle_muted_speaker_amp = false;
+        let mut just_woke_from_idle = false;
+        let mut period_is_all_zero = false;
 
         while running.load(Ordering::Acquire) {
             if suspended.load(Ordering::Acquire) {
+                Self::restore_idle_speaker_mute(&mut idle_muted_speaker_amp);
+                pcm_idle_parked = false;
+                pcm_hw_paused = false;
+                silent_zero_periods = 0;
+                just_woke_from_idle = false;
                 if !matches!(handle, ActiveAlsaHandle::None) {
                     Self::close_handle(&mut handle);
                     pending_off = 0;
@@ -988,7 +1010,9 @@ impl AlsaSink {
 
                 if audiodev_override.is_none() && cur_shm_sink == TRIMPOD_SINK_SPEAKER {
                     let (cur_pf, has_pcm) = match &handle {
-                        ActiveAlsaHandle::Pcm { period_frames, .. } => (*period_frames, true),
+                        ActiveAlsaHandle::Pcm { period_frames, .. } => {
+                            (*period_frames, !pcm_idle_parked)
+                        }
                         _ => (DIRECT_HW_PERIOD, false),
                     };
                     if let Ok(mut g) = gain_ctl.lock() {
@@ -1009,6 +1033,11 @@ impl AlsaSink {
 
             if let Some((target_bg, seq)) = gain_ctl.lock().ok().and_then(|g| g.ready_switch_request())
             {
+                Self::restore_idle_speaker_mute(&mut idle_muted_speaker_amp);
+                pcm_idle_parked = false;
+                pcm_hw_paused = false;
+                silent_zero_periods = 0;
+                just_woke_from_idle = false;
                 Self::execute_handoff_steps_2_to_4(
                     &mut handle,
                     &mut pending_off,
@@ -1036,6 +1065,11 @@ impl AlsaSink {
                 route_poll_at = now + Duration::from_millis(ROUTE_POLL_MS);
                 let next_sink = read_brick_shared_sink_offset(SHM_SETTINGS_PATH);
                 if next_sink != cur_shm_sink {
+                    Self::restore_idle_speaker_mute(&mut idle_muted_speaker_amp);
+                    pcm_idle_parked = false;
+                    pcm_hw_paused = false;
+                    silent_zero_periods = 0;
+                    just_woke_from_idle = false;
                     let was_private = matches!(
                         handle,
                         ActiveAlsaHandle::Pcm {
@@ -1084,11 +1118,21 @@ impl AlsaSink {
                         let mut immediate_switch = false;
                         if let Ok(mut g) = gain_ctl.lock() {
                             if !g.is_handoff_in_progress() {
-                                g.begin_handoff(cur_bg, 0, is_active, period_frames);
+                                g.begin_handoff(
+                                    cur_bg,
+                                    0,
+                                    is_active && !pcm_idle_parked,
+                                    period_frames,
+                                );
                                 immediate_switch = g.is_ready_to_switch_device();
                             }
                         }
                         if immediate_switch {
+                            Self::restore_idle_speaker_mute(&mut idle_muted_speaker_amp);
+                            pcm_idle_parked = false;
+                            pcm_hw_paused = false;
+                            silent_zero_periods = 0;
+                            just_woke_from_idle = false;
                             Self::execute_handoff_steps_2_to_4(
                                 &mut handle,
                                 &mut pending_off,
@@ -1155,6 +1199,10 @@ impl AlsaSink {
                                 let (tl, tr) = g.target_gains();
                                 g.complete_device_switch_and_begin_fade_in(cur_bg, tl, tr);
                             }
+                            pcm_idle_parked = false;
+                            pcm_hw_paused = false;
+                            silent_zero_periods = 0;
+                            just_woke_from_idle = false;
                             route_lost_sent = false;
                             handle = opened;
                         }
@@ -1175,7 +1223,10 @@ impl AlsaSink {
                 }
             }
 
-            // 5. Invariant 6: Close private routes after 3s idle silence
+            // 5. Private route lifecycle:
+            //    - Bluetooth A2DP child pipe closes after 3s idle silence.
+            //    - External USB-C DACs (`AlsaRouteKind::UsbDac`) keep streaming pure bit-zero (`0`)
+            //      frames while paused/idle so external DAC relays never click or enter standby.
             let is_private = matches!(
                 handle,
                 ActiveAlsaHandle::Pcm {
@@ -1183,7 +1234,7 @@ impl AlsaSink {
                     ..
                 } | ActiveAlsaHandle::BtPipe { .. }
             );
-            if is_private
+            if matches!(handle, ActiveAlsaHandle::BtPipe { .. })
                 && !is_active
                 && pending_rem == 0
                 && now.duration_since(last_active_at) >= Duration::from_millis(PRIVATE_IDLE_CLOSE_MS)
@@ -1270,18 +1321,53 @@ impl AlsaSink {
                     }
                     ActiveAlsaHandle::Pcm {
                         pcm,
+                        route,
                         rate,
                         period_frames,
                         buffer_frames,
-                        ..
                     } => {
                         let Some(fns) = alsa_fns() else {
                             break 'step false;
                         };
                         let pcm_ptr = *pcm;
+                        let is_internal_codec = !matches!(*route, AlsaRouteKind::UsbDac(_));
                         let sr = *rate;
                         let pf = *period_frames;
                         let bf = *buffer_frames;
+                        let idle_drain_periods = (bf / pf.max(1)).max(2);
+
+                        if pcm_idle_parked {
+                            if !is_active && !in_handoff {
+                                // Internal codec (`hw:0,0` / `dmix`) is parked silent with PCM handle
+                                // kept warm and DMA halted; `wake_sink_worker()` wakes in `< 1 ms`!
+                                thread::park_timeout(Duration::from_millis(20));
+                                break 'step true;
+                            }
+
+                            // Instantaneous (`< 3 ms`) wake with 4 ms `0.0 -> target_gain` micro-ramp
+                            Self::restore_idle_speaker_mute(&mut idle_muted_speaker_amp);
+                            unsafe {
+                                if pcm_hw_paused {
+                                    let unpaused =
+                                        fns.pcm_pause.map(|f| f(pcm_ptr, 0) == 0).unwrap_or(false);
+                                    if !unpaused {
+                                        let _ = (fns.pcm_prepare)(pcm_ptr);
+                                    }
+                                } else if (fns.pcm_state)(pcm_ptr) != SND_PCM_STATE_PREPARED {
+                                    let _ = (fns.pcm_prepare)(pcm_ptr);
+                                }
+                            }
+                            pcm_idle_parked = false;
+                            pcm_hw_paused = false;
+                            silent_zero_periods = 0;
+                            if !in_handoff {
+                                just_woke_from_idle = true;
+                                if let Ok(mut g) = gain_ctl.lock() {
+                                    g.set_sample_rate(sr);
+                                    g.begin_wake_micro_ramp_ms(4);
+                                }
+                            }
+                        }
 
                         let mut space = unsafe { (fns.pcm_avail_update)(pcm_ptr) };
                         if space < 0 {
@@ -1295,12 +1381,6 @@ impl AlsaSink {
                         }
 
                         if (space as usize) < pf && !(pending_rem > 0 && space > 0) {
-                            if !is_active && !in_handoff {
-                                // When paused/stopped, park interruptibly (`<= 8 ms`) so `unpark()`
-                                // switches modes in `< 2 ms` while keeping the speaker codec warm!
-                                thread::park_timeout(Duration::from_millis(8));
-                                break 'step true;
-                            }
                             let wrc = unsafe { (fns.pcm_wait)(pcm_ptr, WAIT_TIMEOUT_MS) };
                             if wrc == 0 {
                                 break 'step true;
@@ -1346,18 +1426,43 @@ impl AlsaSink {
                                 }
 
                                 if drain_silence {
+                                    just_woke_from_idle = false;
                                     if let Ok(mut g) = gain_ctl.lock() {
                                         g.set_sample_rate(sr);
                                         g.fill_silent_drain_s16(&mut s16_period[..pf * 2]);
                                     }
+                                    period_is_all_zero = true;
                                 } else {
                                     let cur_dly = hw_delay_frames.load(Ordering::Relaxed) as usize;
-                                    render_core.render_f32(
-                                        &mut f32_period[..pf * 2],
-                                        sr,
-                                        cur_dly.max(bf / 2),
-                                        monotonic_now_ms(),
-                                    );
+                                    if just_woke_from_idle {
+                                        just_woke_from_idle = false;
+                                        if !bridge.is_transport_or_dj_active()
+                                            && bridge.click_synth.is_active()
+                                        {
+                                            let lead = (((sr as usize) * 4) / 1000).min(pf / 2);
+                                            f32_period[..lead * 2].fill(0.0);
+                                            render_core.render_f32(
+                                                &mut f32_period[lead * 2..pf * 2],
+                                                sr,
+                                                cur_dly.max(bf / 2),
+                                                monotonic_now_ms(),
+                                            );
+                                        } else {
+                                            render_core.render_f32(
+                                                &mut f32_period[..pf * 2],
+                                                sr,
+                                                cur_dly.max(bf / 2),
+                                                monotonic_now_ms(),
+                                            );
+                                        }
+                                    } else {
+                                        render_core.render_f32(
+                                            &mut f32_period[..pf * 2],
+                                            sr,
+                                            cur_dly.max(bf / 2),
+                                            monotonic_now_ms(),
+                                        );
+                                    }
                                     bridge.wake_decode_worker();
                                     if let Ok(mut g) = gain_ctl.lock() {
                                         g.set_sample_rate(sr);
@@ -1367,6 +1472,8 @@ impl AlsaSink {
                                             &mut dither_rng,
                                         );
                                     }
+                                    period_is_all_zero =
+                                        s16_period[..pf * 2].iter().all(|&s| s == 0);
                                 }
                                 pending_off = 0;
                                 pending_rem = pf;
@@ -1381,18 +1488,28 @@ impl AlsaSink {
                                 if wrote >= pending_rem {
                                     pending_off = 0;
                                     pending_rem = 0;
+                                    if !bridge.is_audio_active() && !in_handoff && period_is_all_zero {
+                                        silent_zero_periods = silent_zero_periods.saturating_add(1);
+                                    } else {
+                                        silent_zero_periods = 0;
+                                    }
                                 } else {
                                     pending_off += wrote;
                                     pending_rem -= wrote;
                                 }
                                 space -= n;
-                                if pending_rem == 0
-                                    && gain_ctl
+                                if pending_rem == 0 {
+                                    let switch_ready = gain_ctl
                                         .lock()
                                         .map(|g| g.is_ready_to_switch_device())
-                                        .unwrap_or(false)
-                                {
-                                    break;
+                                        .unwrap_or(false);
+                                    let idle_ready = is_internal_codec
+                                        && !bridge.is_audio_active()
+                                        && !in_handoff
+                                        && silent_zero_periods >= idle_drain_periods;
+                                    if switch_ready || idle_ready {
+                                        break;
+                                    }
                                 }
                                 continue;
                             }
@@ -1416,6 +1533,32 @@ impl AlsaSink {
                                     hw_delay_frames.store(dly as u32, Ordering::Release);
                                 }
                             }
+
+                            if is_internal_codec
+                                && !bridge.is_audio_active()
+                                && !in_handoff
+                                && pending_rem == 0
+                                && silent_zero_periods >= idle_drain_periods
+                            {
+                                if audiodev_override.is_none()
+                                    && cur_shm_sink == TRIMPOD_SINK_SPEAKER
+                                {
+                                    Self::engage_idle_speaker_mute(&mut idle_muted_speaker_amp);
+                                }
+                                unsafe {
+                                    let hw_paused =
+                                        fns.pcm_pause.map(|f| f(pcm_ptr, 1) == 0).unwrap_or(false);
+                                    if hw_paused {
+                                        pcm_hw_paused = true;
+                                    } else {
+                                        let _ = (fns.pcm_drop)(pcm_ptr);
+                                        let _ = (fns.pcm_prepare)(pcm_ptr);
+                                        pcm_hw_paused = false;
+                                    }
+                                }
+                                hw_delay_frames.store(0, Ordering::Release);
+                                pcm_idle_parked = true;
+                            }
                         }
                         ok
                     }
@@ -1425,6 +1568,11 @@ impl AlsaSink {
             // Immediately execute Steps 2 -> 3 -> 4 as soon as Step 1's silent period finishes!
             if let Some((target_bg, seq)) = gain_ctl.lock().ok().and_then(|g| g.ready_switch_request())
             {
+                Self::restore_idle_speaker_mute(&mut idle_muted_speaker_amp);
+                pcm_idle_parked = false;
+                pcm_hw_paused = false;
+                silent_zero_periods = 0;
+                just_woke_from_idle = false;
                 Self::execute_handoff_steps_2_to_4(
                     &mut handle,
                     &mut pending_off,
@@ -1449,6 +1597,11 @@ impl AlsaSink {
             }
 
             if !step_ok {
+                Self::restore_idle_speaker_mute(&mut idle_muted_speaker_amp);
+                pcm_idle_parked = false;
+                pcm_hw_paused = false;
+                silent_zero_periods = 0;
+                just_woke_from_idle = false;
                 // Invariant 5: Notify private route loss BEFORE closing!
                 if is_private && !route_lost_sent {
                     route_lost_sent = true;
@@ -1470,7 +1623,33 @@ impl AlsaSink {
             }
         }
 
+        Self::restore_idle_speaker_mute(&mut idle_muted_speaker_amp);
         Self::close_handle(&mut handle);
+    }
+
+    fn engage_idle_speaker_mute(idle_muted_speaker_amp: &mut bool) {
+        if *idle_muted_speaker_amp {
+            return;
+        }
+        if let Ok(cur) = std::fs::read_to_string(SPK_MUTE_PATH) {
+            if cur.trim() == "0" {
+                if let Ok(mut f) = File::create(SPK_MUTE_PATH) {
+                    if f.write_all(b"1").is_ok() {
+                        *idle_muted_speaker_amp = true;
+                    }
+                }
+            }
+        }
+    }
+
+    fn restore_idle_speaker_mute(idle_muted_speaker_amp: &mut bool) {
+        if !*idle_muted_speaker_amp {
+            return;
+        }
+        if let Ok(mut f) = File::create(SPK_MUTE_PATH) {
+            let _ = f.write_all(b"0");
+        }
+        *idle_muted_speaker_amp = false;
     }
 
     fn recover_alsa(fns: &AlsaFns, pcm: *mut SndPcm, err: c_int) -> bool {

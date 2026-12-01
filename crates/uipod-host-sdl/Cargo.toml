@@ -23,5 +23,6 @@ uipod-navidrome = { path = "../uipod-navidrome" }
 uipod-jellyfin = { path = "../uipod-jellyfin" }
 uipod-lastfm = { path = "../uipod-lastfm" }
 uipod-listenbrainz = { path = "../uipod-listenbrainz" }
+uipod-ebook = { path = "../uipod-ebook" }
 uipod-plugin-sdk = { path = "../uipod-plugin-sdk" }
 uipod-plugins = { path = "../uipod-plugins" }

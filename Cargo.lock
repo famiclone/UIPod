@@ -866,6 +866,7 @@ dependencies = [
  "uipod-codecs",
  "uipod-core",
  "uipod-dj",
+ "uipod-ebook",
  "uipod-jellyfin",
  "uipod-lastfm",
  "uipod-library",

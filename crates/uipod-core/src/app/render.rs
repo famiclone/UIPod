@@ -1057,6 +1057,43 @@ impl UIPodApp {
 
         if matches!(top, Screen::VisualizerActive) {
             self.viz_fade = (self.viz_fade + dt * 2.8).min(1.0);
+            let is_dvd_bounce = !self.viz_custom
+                && VIZ_PRESETS
+                    .get(self.viz_preset)
+                    .is_some_and(|p| p.id == "dvd_bounce");
+            if is_dvd_bounce {
+                let eff_theme = if self.settings.invert_visualizer {
+                    uipod_ui::ThemeColors {
+                        bg_rgb: self.theme.fg_rgb,
+                        fg_rgb: self.theme.bg_rgb,
+                        fg1_rgb: self.theme.fg2_rgb,
+                        fg2_rgb: self.theme.fg1_rgb,
+                    }
+                } else {
+                    self.theme
+                };
+                let effective_pos_ms = if self.seek_active {
+                    self.scrub_pos_ms.round() as u32
+                } else {
+                    self.pos_ms
+                };
+                self.bounce_viz.step_and_render_ui(
+                    ui,
+                    eff_theme,
+                    dt,
+                    self.play_mode == PlayMode::Play,
+                    effective_pos_ms,
+                    pcm_interleaved,
+                    sample_rate,
+                    win_w,
+                    win_h,
+                    self.viz_fade,
+                    self.theme.bg_rgb,
+                );
+                ui.render_volume_popup_over_screen(win_w, win_h, self.theme, self.clock_ms);
+                return;
+            }
+
             let prog = if self.dur_ms > 0 {
                 if self.seek_active {
                     (self.scrub_pos_ms / self.dur_ms as f64).clamp(0.0, 1.0) as f32

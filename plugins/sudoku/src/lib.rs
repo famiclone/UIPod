@@ -13,8 +13,8 @@ use uipod_plugin_sdk::puzzle_kit::{
     fmt_clock_sec, HudAudioState, KeyRepeat, NativeMenuDesc, NativeMenuRow, PluginCanvas,
 };
 use uipod_plugin_sdk::ui::{
-    begin_screen, label_continue, label_exit, label_help, label_new_game, run_help_modal,
-    HelpControl, NativeConfirmPopup, PluginHelpContent, PluginHelpModal, PopupAction,
+    begin_screen, label_continue, label_exit, label_help, label_new_game, open_help_content,
+    HelpControl, NativeConfirmPopup, PluginHelpContent, PopupAction,
 };
 use uipod_plugin_sdk::{btn, HostContext, MenuDirOutcome, MenuItem, PluginTheme};
 
@@ -31,12 +31,13 @@ pub const SUDOKU_HELP: PluginHelpContent = PluginHelpContent {
     title_en: "Sudoku",
     title_uk: "Судоку",
     controls: &[
-        HelpControl::new("D-Pad", "Хрестовина", "Move cell cursor", "Перемістити курсор"),
-        HelpControl::new("L1 / R1", "L1 / R1", "Select brush digit 1–9", "Вибрати цифру 1–9"),
-        HelpControl::new("A / Hold A", "A / Тримати A", "Stamp digit or 3x3 Quick-Dial", "Ввід цифри або 3x3 набір"),
-        HelpControl::same_key("X", "Toggle Ink / Pencil Notes", "Режим Ввід / Нотатки"),
-        HelpControl::same_key("Y", "Clear cell or Undo move", "Очистити клітинку / Скасувати"),
-        HelpControl::same_key("SELECT", "Smart Hint", "Розумна підказка"),
+        HelpControl::same_key("{DPAD}", "Move cell cursor", "Перемістити курсор"),
+        HelpControl::same_key("{L1} / {R1}", "Cycle brush digit 1–9", "Вибрати цифру 1–9"),
+        HelpControl::new("{A} / Hold {A}", "{A} / Утрим. {A}", "Stamp digit or 3x3 Quick-Dial", "Ввід цифри або 3x3 набір"),
+        HelpControl::same_key("{X}", "Toggle Ink / Pencil Notes", "Режим Ввід / Нотатки"),
+        HelpControl::same_key("{Y}", "Clear cell or Undo move", "Очистити клітинку / Скасувати"),
+        HelpControl::same_key("{SELECT}", "Smart Hint", "Розумна підказка"),
+        HelpControl::same_key("{MENU} / {START}", "Game menu", "Ігрове меню"),
     ],
     rules_en: &[
         "Fill every row, column, and 3x3 box with digits 1–9 without repeats.",
@@ -112,7 +113,7 @@ pub struct SudokuApp {
     pub solved: bool,
     pub best_times_sec: [u32; 4],
     pub modal: SudokuModal,
-    pub help_modal: PluginHelpModal,
+    pub help_requested: bool,
     pub result_popup: NativeConfirmPopup,
     pub uk_locale: bool,
     undo_stack: Vec<UndoEntry>,
@@ -141,7 +142,7 @@ impl SudokuApp {
             solved: false,
             best_times_sec: [0; 4],
             modal: SudokuModal::None,
-            help_modal: PluginHelpModal::new(),
+            help_requested: false,
             result_popup: NativeConfirmPopup::new(),
             uk_locale: false,
             undo_stack: Vec::with_capacity(MAX_UNDO),
@@ -217,7 +218,7 @@ impl SudokuApp {
         self.elapsed_sec = 0;
         self.solved = false;
         self.modal = SudokuModal::None;
-        self.help_modal.close();
+        self.help_requested = false;
         self.result_popup.close();
         self.undo_stack.clear();
         self.dial = None;
@@ -415,10 +416,15 @@ impl SudokuApp {
 
     pub fn suspend_to_menu(&mut self) -> StepOutcome {
         self.dial = None;
-        if !self.help_modal.open && !self.result_popup.open && self.modal == SudokuModal::None {
+        if !self.result_popup.open && self.modal == SudokuModal::None {
             self.modal = SudokuModal::Pause { sel: 0 };
         }
         StepOutcome::StateMutated
+    }
+
+    #[inline]
+    pub fn take_help_request(&mut self) -> bool {
+        core::mem::take(&mut self.help_requested)
     }
 
     #[inline]
@@ -441,17 +447,6 @@ impl SudokuApp {
     ) -> StepOutcome {
         if (pressed & btn::SUSPEND_MENU) != 0 {
             return self.suspend_to_menu();
-        }
-
-        if self.help_modal.open {
-            self.dial = None;
-            if menu_requested {
-                self.help_modal.close();
-            } else {
-                self.help_modal
-                    .handle_input(pressed, &SUDOKU_HELP, self.uk_locale);
-            }
-            return StepOutcome::Continue;
         }
 
         if self.modal != SudokuModal::None {
@@ -678,8 +673,7 @@ impl SudokuApp {
                     }
                 }
                 3 => {
-                    self.modal = SudokuModal::None;
-                    self.help_modal.open();
+                    self.help_requested = true;
                     StepOutcome::Continue
                 }
                 _ => StepOutcome::Exit,
@@ -695,7 +689,7 @@ impl SudokuApp {
 
     #[inline]
     pub fn is_menu_open(&self) -> bool {
-        self.modal != SudokuModal::None && !self.help_modal.open
+        self.modal != SudokuModal::None
     }
 
     pub fn set_menu_sel(&mut self, sel: usize) {
@@ -707,9 +701,6 @@ impl SudokuApp {
     }
 
     pub fn native_menu(&self, uk: bool) -> Option<NativeMenuDesc> {
-        if self.help_modal.open {
-            return None;
-        }
         let fmt_best = |sec: u32| -> String {
             if sec > 0 {
                 fmt_clock_sec(sec)
@@ -917,7 +908,7 @@ impl SudokuApp {
             solved,
             best_times_sec,
             modal: SudokuModal::None,
-            help_modal: PluginHelpModal::new(),
+            help_requested: false,
             result_popup: NativeConfirmPopup::new(),
             uk_locale: false,
             undo_stack,
@@ -961,7 +952,7 @@ pub fn run_sudoku(ctx: &mut HostContext<'_>, _file: Option<&Path>) -> i32 {
                 MenuDirOutcome::Activated { index, dir } => {
                     if matches!(app.modal, SudokuModal::Pause { .. }) && index == 3 && dir >= 0 {
                         app.set_menu_sel(3);
-                        if run_help_modal(ctx, &SUDOKU_HELP) {
+                        if open_help_content(ctx, &SUDOKU_HELP) {
                             let _ = ctx.save_plugin_data(PLUGIN_ID, SAVE_KEY, &app.serialize());
                             return 0;
                         }
@@ -1010,11 +1001,7 @@ pub fn run_sudoku(ctx: &mut HostContext<'_>, _file: Option<&Path>) -> i32 {
         audio.sync_from_host(ctx, now_ms);
         let uk = ctx.is_ukrainian();
         app.set_uk(uk);
-        let hdr_title = if app.help_modal.open {
-            SUDOKU_HELP.header_title(uk)
-        } else {
-            ctx.tr("Sudoku", "Судоку").to_string()
-        };
+        let hdr_title = ctx.tr("Sudoku", "Судоку").to_string();
         let t = begin_screen(ctx, &hdr_title);
         app.render(ctx, t, &audio, &mut cache, now_ms, uk);
         ctx.present();

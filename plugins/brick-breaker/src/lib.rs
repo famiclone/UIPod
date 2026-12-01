@@ -27,9 +27,10 @@ const BRICK_HELP: PluginHelpContent = PluginHelpContent {
     title_en: "Brick Breaker",
     title_uk: "Цеглинки",
     controls: &[
-        HelpControl::new("Left / Right", "Ліво / Право", "Move paddle", "Рухати платформу"),
-        HelpControl::new("Hold L1 / R1", "Утримувати L1 / R1", "Paddle speed boost", "Прискорення платформи"),
-        HelpControl::same_key("A", "Launch ball", "Запустити м'яч"),
+        HelpControl::same_key("{LEFT} / {RIGHT}", "Move paddle", "Рухати платформу"),
+        HelpControl::new("Hold {L1} / {R1}", "Утрим. {L1} / {R1}", "Paddle speed boost", "Прискорення платформи"),
+        HelpControl::same_key("{A}", "Launch ball", "Запустити м'яч"),
+        HelpControl::same_key("{MENU} / {START}", "Game menu", "Ігрове меню"),
     ],
     rules_en: &[
         "Bounce the ball off your paddle to shatter every brick in the arena.",

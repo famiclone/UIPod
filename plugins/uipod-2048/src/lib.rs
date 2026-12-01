@@ -37,8 +37,9 @@ const HELP_2048: PluginHelpContent = PluginHelpContent {
     title_en: "2048",
     title_uk: "2048",
     controls: &[
-        HelpControl::new("D-Pad", "Хрестовина", "Slide all tiles", "Зсунути всі плитки"),
-        HelpControl::same_key("B", "Undo last move", "Скасувати останній хід"),
+        HelpControl::same_key("{DPAD}", "Slide all tiles", "Зсунути всі плитки"),
+        HelpControl::same_key("{B}", "Undo last move", "Скасувати останній хід"),
+        HelpControl::same_key("{MENU} / {START}", "Game menu", "Ігрове меню"),
     ],
     rules_en: &[
         "Matching tiles merge into double their value when slid together.",

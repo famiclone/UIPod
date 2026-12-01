@@ -15,30 +15,10 @@ const PLASMA_HELP: PluginHelpContent = PluginHelpContent {
     title_en: "LCD Plasma — Help",
     title_uk: "LCD Плазма — Довідка",
     controls: &[
-        HelpControl {
-            key_en: "Left / Right",
-            key_uk: "Вліво / Вправо",
-            action_en: "Switch plasma shader preset",
-            action_uk: "Змінити пресет плазми",
-        },
-        HelpControl {
-            key_en: "A",
-            key_uk: "A",
-            action_en: "Pause / Resume animation",
-            action_uk: "Пауза / Продовжити анімацію",
-        },
-        HelpControl {
-            key_en: "Start / Menu",
-            key_uk: "Start / Menu",
-            action_en: "Open Plasma menu",
-            action_uk: "Відкрити меню плазми",
-        },
-        HelpControl {
-            key_en: "B",
-            key_uk: "B",
-            action_en: "Exit",
-            action_uk: "Вихід",
-        },
+        HelpControl::same_key("{LEFT} / {RIGHT}", "Switch plasma shader preset", "Змінити пресет плазми"),
+        HelpControl::same_key("{A}", "Pause / Resume animation", "Пауза / Продовжити анімацію"),
+        HelpControl::same_key("{START} / {MENU}", "Open Plasma menu", "Відкрити меню плазми"),
+        HelpControl::same_key("{B}", "Exit", "Вихід"),
     ],
     rules_en: &[
         "Full-screen 60 FPS 4-shade Bayer-dithered demoscene visualizer.",

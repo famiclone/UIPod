@@ -537,6 +537,7 @@ pub struct UIPodApp {
     pub viz_preset: usize,
     pub viz_fade: f32,
     pub viz_custom: bool,
+    pub bounce_viz: uipod_ui::BounceVisualizer,
 
     pub(crate) pending_pressed: u32,
     pub(crate) held_buttons: u32,
@@ -606,6 +607,7 @@ impl UIPodApp {
             trans_dir: 1,
             viz_fade: 0.0,
             viz_custom: false,
+            bounce_viz: uipod_ui::BounceVisualizer::default(),
             pending_pressed: 0,
             held_buttons: 0,
             repeat_timer: 0.0,

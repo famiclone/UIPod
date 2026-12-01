@@ -159,6 +159,8 @@ pub struct TapeDeckFx {
     ff_rng: u32,
     /// Normalized `[0.0 ..= 1.0]` scrub phase (`1.0` = full music audible, `0.0` = muted; `5 ms` cosine ramp).
     scrub_phase: f32,
+    last_out_l: f32,
+    last_out_r: f32,
 }
 
 impl Default for TapeDeckFx {
@@ -262,6 +264,8 @@ impl TapeDeckFx {
             ff_tape_lp: 0.0,
             ff_rng: 0x6D2B_79F5,
             scrub_phase: 1.0,
+            last_out_l: 0.0,
+            last_out_r: 0.0,
         };
         fx.update_coeffs(sr);
         fx
@@ -282,9 +286,12 @@ impl TapeDeckFx {
         if !self.is_tape_active() {
             return true;
         }
-        self.motor_mode == TapeMotorMode::Run
-            && self.seeded_frames >= TAPE_SEED_FRAMES
-            && !self.pause_req_pending
+        self.motor_mode == TapeMotorMode::Run && !self.pause_req_pending
+    }
+
+    #[inline]
+    pub fn is_pause_pending(&self) -> bool {
+        self.pause_req_pending
     }
 
     #[inline]
@@ -299,7 +306,9 @@ impl TapeDeckFx {
 
     #[inline]
     pub fn motor_rate(&self) -> f32 {
-        if !self.is_tape_active() {
+        if self.motor_mode == TapeMotorMode::Stopped {
+            0.0
+        } else if !self.is_tape_active() {
             1.0
         } else {
             self.motor_speed
@@ -307,12 +316,51 @@ impl TapeDeckFx {
     }
 
     #[inline]
+    pub fn last_output_sample(&self) -> (f32, f32) {
+        (self.last_out_l, self.last_out_r)
+    }
+
+    #[inline]
     pub fn park_stopped(&mut self) {
         self.pause_req_pending = false;
         self.motor_mode = TapeMotorMode::Stopped;
         self.motor_speed = 0.0;
+        self.ramp_prog = 0.0;
         self.click_hi_env = 0.0;
         self.click_lo_env = 0.0;
+        self.last_out_l = 0.0;
+        self.last_out_r = 0.0;
+    }
+
+    #[inline]
+    pub fn set_running_unity(&mut self) {
+        self.pause_req_pending = false;
+        self.motor_mode = TapeMotorMode::Run;
+        self.motor_speed = 1.0;
+        self.ramp_prog = 0.0;
+    }
+
+    fn clear_internal_tape_state(&mut self) {
+        self.seeded_frames = 0;
+        self.in_accum = 0.0;
+        self.base_age = TAPE_SEED_FRAMES as f64;
+        self.lfo_rem = 0;
+        self.dly_mod_l = 0.0;
+        self.dly_mod_r = 0.0;
+        self.dly_step_l = 0.0;
+        self.dly_step_r = 0.0;
+        self.cur_delay_us = 0;
+        self.crinkle_env = 0.0;
+        self.click_hi_env = 0.0;
+        self.click_lo_env = 0.0;
+        self.dc_in = [0.0; 2];
+        self.dc_out = [0.0; 2];
+        self.head_lp = [0.0; 2];
+        self.tone_lp = [0.0; 2];
+        self.hiss_lp = [0.0; 2];
+        self.hiss_hp_lp = [0.0; 2];
+        self.last_out_l = 0.0;
+        self.last_out_r = 0.0;
     }
 
     #[inline]
@@ -359,6 +407,18 @@ impl TapeDeckFx {
     }
 
     pub fn apply_config(&mut self, cfg: &DspConfig) {
+        let transport_playing =
+            self.motor_mode != TapeMotorMode::Stopped && !self.pause_req_pending;
+        let spindown_braking = self.motor_mode == TapeMotorMode::SpinDown && self.pause_req_pending;
+        self.apply_config_with_transport(cfg, transport_playing, spindown_braking);
+    }
+
+    pub fn apply_config_with_transport(
+        &mut self,
+        cfg: &DspConfig,
+        transport_playing: bool,
+        spindown_braking: bool,
+    ) {
         let prev_tape = self.is_tape_active();
         self.master_enabled = cfg.fx_enabled;
         self.enabled = cfg.tape_enabled;
@@ -372,18 +432,39 @@ impl TapeDeckFx {
         self.update_coeffs(self.sample_rate);
 
         let now_tape = self.is_tape_active();
+        let now_pause_fx = self.is_pause_fx_active();
+
+        if !transport_playing {
+            if !prev_tape && now_tape {
+                self.clear_internal_tape_state();
+                self.frames_until_first_crease = (2.8 * (self.sample_rate as f32)) as u32;
+                self.update_coeffs(self.sample_rate);
+            } else if prev_tape && !now_tape {
+                self.clear_internal_tape_state();
+            }
+
+            if spindown_braking && now_pause_fx && self.motor_mode == TapeMotorMode::SpinDown {
+                // Keep active pause-initiated SpinDown brake running undisturbed.
+            } else {
+                // Invariant 3.1.1: TransportState != Playing (and not actively finishing a Pause
+                // SpinDown) MUST keep motor_mode = Stopped and motor_speed = 0.0!
+                self.park_stopped();
+            }
+            return;
+        }
+
         if !prev_tape && now_tape {
-            self.seeded_frames = 0;
-            self.in_accum = 0.0;
-            self.base_age = TAPE_SEED_FRAMES as f64;
-            self.lfo_rem = 0;
-            self.motor_mode = TapeMotorMode::Run;
-            self.motor_speed = 1.0;
+            self.clear_internal_tape_state();
             self.frames_until_first_crease = (2.8 * (self.sample_rate as f32)) as u32;
-        } else if (prev_tape && !now_tape) || (!self.pause_fx && self.motor_mode != TapeMotorMode::Run) {
-            self.pause_req_pending = false;
-            self.motor_mode = TapeMotorMode::Run;
-            self.motor_speed = 1.0;
+            self.update_coeffs(self.sample_rate);
+            self.set_running_unity();
+        } else if prev_tape && !now_tape {
+            self.clear_internal_tape_state();
+            self.set_running_unity();
+        } else if !now_pause_fx && self.motor_mode != TapeMotorMode::Run {
+            self.set_running_unity();
+        } else if self.motor_mode == TapeMotorMode::Stopped {
+            self.set_running_unity();
         }
     }
 
@@ -812,6 +893,8 @@ impl TapeDeckFx {
         if s_r.abs() > 0.96 {
             s_r = gb_pade_tanh(s_r);
         }
+        self.last_out_l = s_l;
+        self.last_out_r = s_r;
         (s_l, s_r)
     }
 

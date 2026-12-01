@@ -1,6 +1,6 @@
 # UIPod — User Manual & About
 
-Version: v0.13.2
+Version: v0.13.3
 Target: TrimUI Brick / Hammer (tg5040, NextUI) & Android Handhelds (arm64-v8a)
 Repository: github.com/famiclone/UIPod
 
@@ -11,7 +11,7 @@ UIPod is an iPod Mini-inspired offline, Navidrome, and Jellyfin media player pow
 • D-Pad Up / Down (or Left Stick) — Navigate lists and menus (hold to fast-scroll)
 • D-Pad Left / Right (or L1 / R1) — Page up / down in lists; previous / next track on Now Playing (hold to seek)
 • A — Select / Open item (shows a non-blocking floating HUD toast if Now Playing has nothing to resume); Play / Pause on Now Playing; Confirm on floating HUD confirmation cards
-• Hold A — Open context menu on tracks, albums, folders, or playlists; in Text Viewer opens Reader Options
+• Hold A — Open context menu on tracks, albums, folders, playlists, Now Playing, or active Audio Visualizers; in Text Viewer opens Reader Options
 • B — Go back one screen; Cancel on floating HUD confirmation cards
 • Hold B — Return directly to the Main Menu from anywhere
 • X — Toggle Large Album Art on Now Playing; Bypass in Graphic EQ; aspect mode in Video; font size in Text Viewer
@@ -72,7 +72,7 @@ Open Settings -> Sound for studio-grade 32-bit DSP processing:
 
 ## 5. Extras & Native Plugins (.uipod)
 
-Open Extras -> Plugins to launch native 60 FPS GPU-accelerated Rust plugins. Press START or MENU inside any plugin to open its native context menu (including a localized Help screen with full Controls & Rules); pressing POWER blanks the screen after atomically auto-saving in-progress game/reader state and pausing into the context menu:
+Open Extras -> Plugins to launch native 60 FPS GPU-accelerated Rust plugins. Press START or MENU inside any plugin to open its native context menu (including a localized Help screen rendered via Text Viewer with inline hardware button keycap badges); pressing POWER blanks the screen after atomically auto-saving in-progress game/reader state and pausing into the context menu:
 
 • Games (exit, options & Help via START / MENU):
   - Music Quiz — Classic iPod-style "Name That Tune" game! Plays a random mid-song snippet from your library or playback queue with 4 choices ("Artist - Track"). Pick with Up/Down + A (+1 point per right answer), press X for another snippet, or START/MENU for timer, round length & Help.
@@ -99,7 +99,7 @@ Custom third-party .uipod plugins can be installed by placing compiled .uipod fi
 
 ## 6. Visualizers, USB MTP & Device Power
 
-• 4-Shade Audio Visualizers — Built-in Bayer-dithered GPU presets including Cassette Deck, Analog Stereo VU Meter, Sonic Vortex, Phosphor Scope, Spectrum Matrix, and LCD Plasma (press Y on Now Playing, or open Settings -> Visualizers), rendered strictly in your active 4-shade theme palette (or inverted via Invert Visualizer) and synced to speaker/Bluetooth latency. Press Left/Right to skip tracks (hold to rewind/fast-forward), L2/R2 to switch visualizer presets, MENU for quick visualizer options (Invert Visualizer, Preset, Exit), START to play/pause, and Y or B to exit.
+• 4-Shade Audio Visualizers — 11 built-in 4-shade presets including beat-synced DVD Bounce, Cassette Deck, Analog Stereo VU Meter, Sonic Vortex, Phosphor Scope, Spectrum Matrix, and LCD Plasma (press Y on Now Playing, or open Settings -> Visualizers), rendered strictly in your active 4-shade theme palette (or inverted via Invert Visualizer) and synced to speaker/Bluetooth latency. Press Left/Right to skip tracks (hold to rewind/fast-forward), L2/R2 to switch visualizer presets, Hold A for the Now Playing context menu, MENU for quick visualizer options (Invert Visualizer, Preset, Exit), START to play/pause, and Y or B to exit.
 • Minimize to Background (TrimUI Brick / NextUI) — Press MENU + START anywhere (or choose Settings -> Minimize to Background) to return to NextUI and play emulator games while local, chiptune, Navidrome/Jellyfin, AutoEQ, and Smart DJ audio continues uninterrupted via shared ALSA mixing. Re-launching UIPod from NextUI instantly re-attaches the window at the exact previous screen. Choose Settings -> Quit UIPod to stop background playback completely; if left paused/stopped in the background for 15 minutes, the daemon automatically saves state and exits to preserve battery.
 • USB MTP File Transfer — Plug in a USB-C cable to your computer while UIPod is running to mount /mnt/SDCARD over MTP without stopping playback.
 • Device & Battery Care (Settings -> Device) — Configure Auto Screen Off, Sleep Timer (deep suspend-to-RAM), CPU Governor (Powersave / Dynamic / Performance), and AXP2202 Battery Charge Limit (75%–95%).

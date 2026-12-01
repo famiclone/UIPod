@@ -187,7 +187,7 @@ impl StereoSincResampler {
     ) -> (usize, usize) {
         let in_frames = src_interleaved.len() / 2;
         let out_cap = dst_interleaved.len() / 2;
-        if out_cap == 0 {
+        if out_cap == 0 || speed <= 0.0 {
             return (0, 0);
         }
 

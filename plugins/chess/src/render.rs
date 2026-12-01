@@ -1,9 +1,9 @@
 //! Declarative `ChessLayoutSpec` and crisp centered 4-shade Staunton board, native
-//! Pawn Promotion popup, and `NativeConfirmPopup` / `PluginHelpModal` renderer (`1024x768`)
+//! Pawn Promotion popup, and `NativeConfirmPopup` renderer (`1024x768`)
 //! for `Chess` (`Шахи`).
 
 use uipod_plugin_sdk::puzzle_kit::{
-    build_bayer_rgba, fmt_clock_sec, rgb_to_rgba, theme_hash, HudAudioState, PluginCanvas,
+    build_bayer_rgba, fmt_clock_sec, theme_hash, HudAudioState, PluginCanvas,
 };
 use uipod_plugin_sdk::ui::{
     draw_header, draw_popup_card_frame, draw_status_strip, UI_SPEC,
@@ -11,7 +11,8 @@ use uipod_plugin_sdk::ui::{
 use uipod_plugin_sdk::{FontWeight, PluginTheme, TextAlign};
 
 use crate::board::{file_of, rank_of, Color, GameStatus, Piece, PieceKind};
-use crate::{ChessApp, CHESS_HELP};
+use crate::sprites::{sprite_bank, SPRITE_DIM, SPRITE_RGBA_LEN};
+use crate::ChessApp;
 
 pub struct ChessLayoutSpec {
     pub board_x: f32,
@@ -37,7 +38,7 @@ pub const LAYOUT: ChessLayoutSpec = ChessLayoutSpec {
     board_px: 544.0, // 8 * 68
     coord_fsz: 24.0,
     coord_offset: 24.0,
-    piece_px: 60.0, // 20x20 * 3x integer nearest-neighbor scale
+    piece_px: SPRITE_DIM as f32, // 64x64 1:1 native SVG silhouette + halo/outline sprite
     promo_w: 560.0,
     promo_h: 208.0,
     promo_slot_w: 104.0,
@@ -47,152 +48,19 @@ pub const LAYOUT: ChessLayoutSpec = ChessLayoutSpec {
     promo_lbl_fsz: 24.0,
 };
 
-const SPRITE_DIM: u32 = 20;
-
-// 20x20 Staunton silhouettes: `.` = transparent, `#` = stroke, `f` = body fill, `d` = interior detail
-// A 1px contrast halo is generated automatically around `#` so both White & Black pieces pop on any square!
-const PAWN_ART: [&str; 20] = [
-    "....................",
-    ".......######.......",
-    "......#ffffff#......",
-    ".....#ffffffff#.....",
-    ".....#ffffffff#.....",
-    "......#ffffff#......",
-    ".......######.......",
-    "......#ffffff#......",
-    ".......#ffff#.......",
-    ".......#ffff#.......",
-    "......#ffffff#......",
-    ".....#ffffffff#.....",
-    "....#ffffddffff#....",
-    "....############....",
-    "...#ffffffffffff#...",
-    "..#ffffffffffffff#..",
-    "..################..",
-    "....................",
-    "....................",
-    "....................",
-];
-
-const ROOK_ART: [&str; 20] = [
-    "....................",
-    "...###..####..###...",
-    "...#f#..#ff#..#f#...",
-    "...#f####ff####f#...",
-    "...#ffffffffffff#...",
-    "...##############...",
-    ".....#ffffffff#.....",
-    ".....#ffddddff#.....",
-    ".....#ffffffff#.....",
-    ".....#ffffffff#.....",
-    ".....#ffffffff#.....",
-    "....#ffffddffff#....",
-    "....############....",
-    "...#ffffffffffff#...",
-    "..#ffffffffffffff#..",
-    "..################..",
-    "....................",
-    "....................",
-    "....................",
-    "....................",
-];
-
-const KNIGHT_ART: [&str; 20] = [
-    "....................",
-    "......#####.........",
-    ".....#fffff###......",
-    "....#ff#ffffff#.....",
-    "...#fffffffffff#....",
-    "..#fffff###ffff#....",
-    "..#ffff#...#fff#....",
-    "...####....#fff#....",
-    ".........##ffff#....",
-    ".......##ffffff#....",
-    "......#ffffffff#....",
-    ".....#ffffddfff#....",
-    "....############....",
-    "...#ffffffffffff#...",
-    "..#ffffffffffffff#..",
-    "..################..",
-    "....................",
-    "....................",
-    "....................",
-    "....................",
-];
-
-const BISHOP_ART: [&str; 20] = [
-    ".........##.........",
-    "........#ff#........",
-    "........####........",
-    "......##ffff##......",
-    ".....#ffffdfff#.....",
-    "....#ffffddffff#....",
-    "....#fffdddffff#....",
-    "....#ffffdfffff#....",
-    ".....#ffffffff#.....",
-    "......#ffffff#......",
-    "......########......",
-    ".....#ffffffff#.....",
-    "....############....",
-    "...#ffffffffffff#...",
-    "..#ffffffffffffff#..",
-    "..################..",
-    "....................",
-    "....................",
-    "....................",
-    "....................",
-];
-
-const QUEEN_ART: [&str; 20] = [
-    "..##....####....##..",
-    "..##...#ffff#...##..",
-    "...#..##ffff##..#...",
-    "...#.#ffffffff#.#...",
-    "...##ff#ffff#ff##...",
-    "...#fff#ffff#fff#...",
-    "....#ffffddffff#....",
-    "....#ffffffffff#....",
-    ".....#ffffffff#.....",
-    ".....#ffddddff#.....",
-    ".....##########.....",
-    "....#ffffffffff#....",
-    "....############....",
-    "...#ffffffffffff#...",
-    "..#ffffffffffffff#..",
-    "..################..",
-    "....................",
-    "....................",
-    "....................",
-    "....................",
-];
-
-const KING_ART: [&str; 20] = [
-    ".........##.........",
-    ".......######.......",
-    ".........##.........",
-    ".....####ff####.....",
-    "....#ffff##ffff#....",
-    "...#fffff##fffff#...",
-    "...#ffff####ffff#...",
-    "....#ffff##ffff#....",
-    ".....#ffffffff#.....",
-    ".....#ffddddff#.....",
-    ".....##########.....",
-    "....#ffffffffff#....",
-    "....############....",
-    "...#ffffffffffff#...",
-    "..#ffffffffffffff#..",
-    "..################..",
-    "....................",
-    "....................",
-    "....................",
-    "....................",
+const ALL_KINDS: [PieceKind; 6] = [
+    PieceKind::Pawn,
+    PieceKind::Knight,
+    PieceKind::Bishop,
+    PieceKind::Rook,
+    PieceKind::Queen,
+    PieceKind::King,
 ];
 
 pub struct ChessRenderCache {
     theme_key: u64,
-    /// `[color 0..2][kind 0..6]` RGBA `20x20` sprites
-    sprites: [[[u8; (SPRITE_DIM * SPRITE_DIM * 4) as usize]; 6]; 2],
+    /// `[color 0..2][kind 0..6]` RGBA `64x64` sprites resolved from `ChessSpriteBank`
+    sprites: [[Vec<u8>; 6]; 2],
     dark_sq_rgba: Vec<u8>,
     last_mv_rgba: Vec<u8>,
     pub modal_shadow: (u64, u32, u32, Vec<u8>),
@@ -202,7 +70,10 @@ impl Default for ChessRenderCache {
     fn default() -> Self {
         Self {
             theme_key: 0,
-            sprites: [[[0; (SPRITE_DIM * SPRITE_DIM * 4) as usize]; 6]; 2],
+            sprites: [
+                std::array::from_fn(|_| vec![0u8; SPRITE_RGBA_LEN]),
+                std::array::from_fn(|_| vec![0u8; SPRITE_RGBA_LEN]),
+            ],
             dark_sq_rgba: Vec::new(),
             last_mv_rgba: Vec::new(),
             modal_shadow: (0, 0, 0, Vec::new()),
@@ -218,71 +89,12 @@ impl ChessRenderCache {
         }
         self.theme_key = th;
 
-        let c_fg = rgb_to_rgba(t.fg, 255);
-        let c_bg = rgb_to_rgba(t.bg, 255);
-        let c_fg1 = rgb_to_rgba(t.fg1, 255);
-
-        let arts = [
-            &PAWN_ART,
-            &KNIGHT_ART,
-            &BISHOP_ART,
-            &ROOK_ART,
-            &QUEEN_ART,
-            &KING_ART,
-        ];
-
-        for color_idx in 0..2 {
-            let is_white = color_idx == 0;
-            let stroke = c_fg;
-            let fill = if is_white { c_bg } else { c_fg };
-            let detail = if is_white { c_fg } else { c_bg };
-            let halo = if is_white { c_bg } else { c_bg };
-
-            for (k_idx, art) in arts.iter().enumerate() {
-                let mut mask = [[b'.'; 20]; 20];
-                for (y, row) in art.iter().enumerate() {
-                    for (x, b) in row.bytes().enumerate() {
-                        mask[y][x] = b;
-                    }
-                }
-                let dst = &mut self.sprites[color_idx][k_idx];
-                dst.fill(0);
-                for y in 0..20usize {
-                    for x in 0..20usize {
-                        let px = match mask[y][x] {
-                            b'#' => stroke,
-                            b'f' => fill,
-                            b'd' => detail,
-                            _ => {
-                                // 1px contrast halo around piece silhouette so Black pieces pop on dark squares!
-                                let mut near = false;
-                                for dy in -1i32..=1 {
-                                    for dx in -1i32..=1 {
-                                        let nx = x as i32 + dx;
-                                        let ny = y as i32 + dy;
-                                        if (0..20).contains(&nx)
-                                            && (0..20).contains(&ny)
-                                            && mask[ny as usize][nx as usize] != b'.'
-                                        {
-                                            near = true;
-                                        }
-                                    }
-                                }
-                                if near {
-                                    if is_white {
-                                        c_fg1
-                                    } else {
-                                        halo
-                                    }
-                                } else {
-                                    [0, 0, 0, 0]
-                                }
-                            }
-                        };
-                        let off = (y * 20 + x) * 4;
-                        dst[off..off + 4].copy_from_slice(&px);
-                    }
-                }
+        let bank = sprite_bank();
+        for color in [Color::White, Color::Black] {
+            let ci = color as usize;
+            for &kind in &ALL_KINDS {
+                let ki = kind as usize;
+                bank.resolve_rgba(color, kind, t, &mut self.sprites[ci][ki]);
             }
         }
 
@@ -330,11 +142,6 @@ pub fn render_chess_app(
     now_ms: u64,
     uk: bool,
 ) {
-    if app.help_modal.open {
-        app.help_modal.draw(c, t, &CHESS_HELP, uk, audio.status);
-        return;
-    }
-
     cache.ensure_theme(t);
     let l = &LAYOUT;
 
@@ -665,7 +472,7 @@ pub fn render_chess_app(
                 c,
                 Piece::new(app.pos.side, pk),
                 bx + (l.promo_slot_w - l.piece_px) * 0.5,
-                y0 + 10.0,
+                y0 + 8.0,
                 l.piece_px,
             );
             c.draw_text(

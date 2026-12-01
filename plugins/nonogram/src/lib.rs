@@ -14,8 +14,8 @@ use uipod_plugin_sdk::puzzle_kit::{
     fmt_clock_sec, HudAudioState, KeyRepeat, NativeMenuDesc, NativeMenuRow, PluginCanvas,
 };
 use uipod_plugin_sdk::ui::{
-    begin_screen, label_exit, label_help, run_help_modal, HelpControl, NativeConfirmPopup,
-    PluginHelpContent, PluginHelpModal, PopupAction,
+    begin_screen, label_exit, label_help, open_help_content, HelpControl, NativeConfirmPopup,
+    PluginHelpContent, PopupAction,
 };
 use uipod_plugin_sdk::{btn, HostContext, MenuDirOutcome, MenuItem, PluginTheme};
 
@@ -35,12 +35,13 @@ pub const NONOGRAM_HELP: PluginHelpContent = PluginHelpContent {
     title_en: "Nonograms",
     title_uk: "Нонограми",
     controls: &[
-        HelpControl::new("D-Pad", "Хрестовина", "Move cell cursor", "Перемістити курсор"),
-        HelpControl::new("A + D-Pad", "A + Хрестовина", "Drag-paint or erase filled cells", "Зафарбувати / Стерти серію"),
-        HelpControl::new("X + D-Pad", "X + Хрестовина", "Drag-mark empty cells with X", "Позначити порожні клітинки X"),
-        HelpControl::same_key("R1", "Tentative pencil shade", "Чернеткова позначка"),
-        HelpControl::new("Y / L1", "Y / L1", "Undo last stroke", "Скасувати останній штрих"),
-        HelpControl::same_key("SELECT", "Highlight next solvable line", "Підказати наступну лінію"),
+        HelpControl::same_key("{DPAD}", "Move cell cursor", "Перемістити курсор"),
+        HelpControl::same_key("{A} + {DPAD}", "Drag-paint or erase filled cells", "Зафарбувати / Стерти серію"),
+        HelpControl::same_key("{X} + {DPAD}", "Drag-mark empty cells with X", "Позначити порожні клітинки X"),
+        HelpControl::same_key("{R1}", "Tentative pencil shade", "Чернеткова позначка"),
+        HelpControl::same_key("{Y} / {L1}", "Undo last stroke", "Скасувати останній штрих"),
+        HelpControl::same_key("{SELECT}", "Highlight next solvable line", "Підказати наступну лінію"),
+        HelpControl::same_key("{MENU} / {START}", "Game menu", "Ігрове меню"),
     ],
     rules_en: &[
         "Numbers show lengths of consecutive filled blocks in each row and column.",
@@ -143,7 +144,7 @@ pub struct NonogramApp {
     pub menu_sel: usize,
     pub menu_size: GridSize,
     pub menu_source: PuzzleSource,
-    pub help_modal: PluginHelpModal,
+    pub help_requested: bool,
     pub result_popup: NativeConfirmPopup,
     pub uk_locale: bool,
     undo_stack: Vec<UndoEntry>,
@@ -176,7 +177,7 @@ impl NonogramApp {
             menu_sel: 0,
             menu_size: GridSize::Size10,
             menu_source: PuzzleSource::PixelArt,
-            help_modal: PluginHelpModal::new(),
+            help_requested: false,
             result_popup: NativeConfirmPopup::new(),
             uk_locale: false,
             undo_stack: Vec::with_capacity(MAX_UNDO),
@@ -363,7 +364,7 @@ impl NonogramApp {
         self.solved = false;
         self.hint_line = None;
         self.menu_open = false;
-        self.help_modal.close();
+        self.help_requested = false;
         self.result_popup.close();
         self.undo_stack.clear();
         self.drag = None;
@@ -537,10 +538,15 @@ impl NonogramApp {
 
     pub fn suspend_to_menu(&mut self) -> StepOutcome {
         self.drag = None;
-        if !self.help_modal.open && !self.result_popup.open && !self.menu_open {
+        if !self.result_popup.open && !self.menu_open {
             self.open_menu();
         }
         StepOutcome::StateMutated
+    }
+
+    #[inline]
+    pub fn take_help_request(&mut self) -> bool {
+        core::mem::take(&mut self.help_requested)
     }
 
     #[inline]
@@ -563,17 +569,6 @@ impl NonogramApp {
     ) -> StepOutcome {
         if (pressed & btn::SUSPEND_MENU) != 0 {
             return self.suspend_to_menu();
-        }
-
-        if self.help_modal.open {
-            self.drag = None;
-            if menu_requested {
-                self.help_modal.close();
-            } else {
-                self.help_modal
-                    .handle_input(pressed, &NONOGRAM_HELP, self.uk_locale);
-            }
-            return StepOutcome::Continue;
         }
 
         if self.menu_open {
@@ -800,8 +795,7 @@ impl NonogramApp {
                 }
             }
             MenuAction::Help => {
-                self.menu_open = false;
-                self.help_modal.open();
+                self.help_requested = true;
                 StepOutcome::Continue
             }
             MenuAction::Exit => StepOutcome::Exit,
@@ -810,7 +804,7 @@ impl NonogramApp {
 
     #[inline]
     pub fn is_menu_open(&self) -> bool {
-        self.menu_open && !self.help_modal.open
+        self.menu_open
     }
 
     pub fn set_menu_sel(&mut self, sel: usize) {
@@ -821,7 +815,7 @@ impl NonogramApp {
     }
 
     pub fn native_menu(&self, uk: bool) -> Option<NativeMenuDesc> {
-        if !self.menu_open || self.help_modal.open {
+        if !self.menu_open {
             return None;
         }
         let items = self.menu_items();
@@ -1023,7 +1017,7 @@ impl NonogramApp {
             menu_sel: if has_unfinished { 0 } else { 2 },
             menu_size: size,
             menu_source: source,
-            help_modal: PluginHelpModal::new(),
+            help_requested: false,
             result_popup: NativeConfirmPopup::new(),
             uk_locale: false,
             undo_stack,
@@ -1081,7 +1075,7 @@ pub fn run_nonogram(ctx: &mut HostContext<'_>, _file: Option<&Path>) -> i32 {
                 MenuDirOutcome::Activated { index, dir } => {
                     if items_snapshot.get(index) == Some(&MenuAction::Help) && dir >= 0 {
                         app.set_menu_sel(index);
-                        if run_help_modal(ctx, &NONOGRAM_HELP) {
+                        if open_help_content(ctx, &NONOGRAM_HELP) {
                             let _ = ctx.save_plugin_data(PLUGIN_ID, SAVE_KEY, &app.serialize());
                             return 0;
                         }
@@ -1130,11 +1124,7 @@ pub fn run_nonogram(ctx: &mut HostContext<'_>, _file: Option<&Path>) -> i32 {
         audio.sync_from_host(ctx, now_ms);
         let uk = ctx.is_ukrainian();
         app.set_uk(uk);
-        let hdr_title = if app.help_modal.open {
-            NONOGRAM_HELP.header_title(uk)
-        } else {
-            ctx.tr("Nonograms", "Нонограми").to_string()
-        };
+        let hdr_title = ctx.tr("Nonograms", "Нонограми").to_string();
         let t = begin_screen(ctx, &hdr_title);
         app.render(ctx, t, &audio, &mut cache, now_ms, uk);
         ctx.present();

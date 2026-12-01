@@ -1,7 +1,7 @@
 use std::collections::VecDeque;
 use uipod_plugin_sdk::ui::{
     draw_popup_card_frame, draw_status_strip, draw_toast_popup, HelpControl, NativeConfirmPopup,
-    PluginHelpContent, PluginHelpModal, PopupAction, ToastPosition,
+    PluginHelpContent, PopupAction, ToastPosition,
 };
 use uipod_ui::layout::LIST_VISIBLE_ROWS;
 use uipod_ui::{
@@ -32,11 +32,15 @@ pub mod btn {
     pub const SUSPEND_MENU: u32 = uipod_plugin_sdk::UIPOD_INPUT_SUSPEND_MENU;
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PluginAction {
     Continue,
     Exit,
     Click,
+    OpenHelp {
+        title: String,
+        body: String,
+    },
     PlayTrackAt(usize, u32),
     SeekMs(u32),
     EnsurePlaying,
@@ -268,16 +272,14 @@ impl ActivePlugin {
     /// Returns `true` when the active plugin uses `B` directly as an immediate gameplay button
     /// (suppressing `650 ms` Hold-`B` Home exit and `B`-on-release deferral outside Pause Menu).
     pub fn captures_b_button(&self) -> bool {
-        matches!(self, Self::BeatStack(g) if !g.menu_open && !g.help_modal.open)
-            || matches!(self, Self::DjMixer(d) if !d.menu_open && !d.loader_open && !d.help_modal.open)
-            || matches!(self, Self::Tetris(g) if g.help_modal.open || g.over_popup.open)
-            || matches!(self, Self::Snake(g) if g.help_modal.open || g.over_popup.open)
-            || matches!(self, Self::Game2048(g) if matches!(g.menu, SubMenuMode::None) || g.help_modal.open)
-            || matches!(self, Self::BrickBreaker(g) if g.help_modal.open || g.over_popup.open)
-            || matches!(self, Self::MusicQuiz(g) if g.help_modal.open || g.summary_popup.open)
-            || matches!(self, Self::SoundRacer(g) if g.help_modal.open)
-            || matches!(self, Self::Stopwatch(s) if s.help_modal.open || s.done_popup.open || s.menu_sel.is_some())
-            || matches!(self, Self::TextViewer(v) if v.help_modal.open)
+        matches!(self, Self::BeatStack(g) if !g.menu_open)
+            || matches!(self, Self::DjMixer(d) if !d.menu_open && !d.loader_open)
+            || matches!(self, Self::Tetris(g) if g.over_popup.open)
+            || matches!(self, Self::Snake(g) if g.over_popup.open)
+            || matches!(self, Self::Game2048(g) if matches!(g.menu, SubMenuMode::None))
+            || matches!(self, Self::BrickBreaker(g) if g.over_popup.open)
+            || matches!(self, Self::MusicQuiz(g) if g.summary_popup.open)
+            || matches!(self, Self::Stopwatch(s) if s.done_popup.open || s.menu_sel.is_some())
             || matches!(self, Self::Solitaire(g) if !g.inner.is_menu_open())
             || matches!(self, Self::Chess(g) if !g.inner.is_menu_open())
             || matches!(self, Self::Sudoku(g) if !g.inner.is_menu_open())
@@ -374,8 +376,7 @@ impl ActivePlugin {
                 d.render(ui, theme, header, uk, win_w, win_h);
             }
             Self::TextViewer(v) => {
-                flush_plugin_splash_to_hud(ui, &mut v.splash);
-                v.render(ui, theme, header, uk, win_w, win_h);
+                v.render_with_splash(ui, theme, header, uk, win_w, win_h);
             }
         }
     }
@@ -442,59 +443,43 @@ fn nav_menu_input(pressed: u32, sel: &mut usize, count: usize) -> (bool, bool, i
     (false, false, 0)
 }
 
-fn render_wasm_help_modal(
-    ui: &mut UiEngine,
-    t: ThemeColors,
-    header_base: &HeaderState<'_>,
-    help: &'static PluginHelpContent,
-    modal: &PluginHelpModal,
-    uk: bool,
-) {
-    let title_str = help.header_title(uk);
-    let mut hdr = *header_base;
-    hdr.title = &title_str;
-    ui.plugin_begin(t, t.bg_rgb, Some(&hdr));
-    let mut c = WasmUiCanvas(ui, t);
-    modal.draw(&mut c, to_sdk_theme(t), help, uk, 0);
-}
-
 const WASM_TETRIS_HELP: PluginHelpContent = PluginHelpContent {
     title_en: "Tetris — Help",
     title_uk: "Тетріс — Довідка",
     controls: &[
         HelpControl {
-            key_en: "Left / Right",
-            key_uk: "Вліво / Вправо",
+            key_en: "{LEFT} / {RIGHT}",
+            key_uk: "{LEFT} / {RIGHT}",
             action_en: "Move piece horizontally",
             action_uk: "Рух фігури по горизонталі",
         },
         HelpControl {
-            key_en: "A  •  B / X",
-            key_uk: "A  •  B / X",
+            key_en: "{A}  •  {B} / {X}",
+            key_uk: "{A}  •  {B} / {X}",
             action_en: "Rotate CW ↻  •  CCW ↺",
             action_uk: "Поворот ↻  •  Поворот ↺",
         },
         HelpControl {
-            key_en: "Up / Y / R1",
-            key_uk: "Вгору / Y / R1",
+            key_en: "{UP} / {Y} / {R1}",
+            key_uk: "{UP} / {Y} / {R1}",
             action_en: "Hard Drop",
             action_uk: "Миттєве скидання вниз",
         },
         HelpControl {
-            key_en: "Down",
-            key_uk: "Вниз",
+            key_en: "{DOWN}",
+            key_uk: "{DOWN}",
             action_en: "Soft Drop",
             action_uk: "Прискорене падіння",
         },
         HelpControl {
-            key_en: "L1 / Select",
-            key_uk: "L1 / Select",
+            key_en: "{L1} / {SELECT}",
+            key_uk: "{L1} / {SELECT}",
             action_en: "Hold piece",
             action_uk: "Фігура в запас",
         },
         HelpControl {
-            key_en: "Start / Menu",
-            key_uk: "Start / Menu",
+            key_en: "{START} / {MENU}",
+            key_uk: "{START} / {MENU}",
             action_en: "Pause & Options",
             action_uk: "Пауза та опції",
         },
@@ -514,26 +499,26 @@ const WASM_SNAKE_HELP: PluginHelpContent = PluginHelpContent {
     title_uk: "Змійка — Довідка",
     controls: &[
         HelpControl {
-            key_en: "Up / Down / L / R",
-            key_uk: "Хрестовина",
+            key_en: "{DPAD}",
+            key_uk: "{DPAD}",
             action_en: "Steer snake",
             action_uk: "Напрямок руху змійки",
         },
         HelpControl {
-            key_en: "Hold A",
-            key_uk: "Утрим. A",
+            key_en: "Hold {A}",
+            key_uk: "Утрим. {A}",
             action_en: "Speed boost",
             action_uk: "Прискорення руху",
         },
         HelpControl {
-            key_en: "X",
-            key_uk: "X",
+            key_en: "{X}",
+            key_uk: "{X}",
             action_en: "Toggle Walls / Wrap",
             action_uk: "Режим Стіни / Без стін",
         },
         HelpControl {
-            key_en: "Start / Menu",
-            key_uk: "Start / Menu",
+            key_en: "{START} / {MENU}",
+            key_uk: "{START} / {MENU}",
             action_en: "Pause & Options",
             action_uk: "Пауза та опції",
         },
@@ -553,20 +538,20 @@ const WASM_2048_HELP: PluginHelpContent = PluginHelpContent {
     title_uk: "2048 — Довідка",
     controls: &[
         HelpControl {
-            key_en: "Up / Down / L / R",
-            key_uk: "Хрестовина",
+            key_en: "{DPAD}",
+            key_uk: "{DPAD}",
             action_en: "Slide all tiles",
             action_uk: "Зсунути всі плитки",
         },
         HelpControl {
-            key_en: "B",
-            key_uk: "B",
+            key_en: "{B}",
+            key_uk: "{B}",
             action_en: "Undo last move",
             action_uk: "Скасувати останній хід",
         },
         HelpControl {
-            key_en: "Start / Menu",
-            key_uk: "Start / Menu",
+            key_en: "{START} / {MENU}",
+            key_uk: "{START} / {MENU}",
             action_en: "Game menu & Options",
             action_uk: "Меню гри та опції",
         },
@@ -586,26 +571,26 @@ const WASM_BRICK_HELP: PluginHelpContent = PluginHelpContent {
     title_uk: "Цеглинки — Довідка",
     controls: &[
         HelpControl {
-            key_en: "Left / Right",
-            key_uk: "Вліво / Вправо",
+            key_en: "{LEFT} / {RIGHT}",
+            key_uk: "{LEFT} / {RIGHT}",
             action_en: "Move paddle",
             action_uk: "Рух платформи",
         },
         HelpControl {
-            key_en: "A",
-            key_uk: "A",
+            key_en: "{A}",
+            key_uk: "{A}",
             action_en: "Launch ball",
             action_uk: "Запустити м'яч",
         },
         HelpControl {
-            key_en: "Hold B",
-            key_uk: "Утрим. B",
+            key_en: "Hold {B}",
+            key_uk: "Утрим. {B}",
             action_en: "Paddle speed boost",
             action_uk: "Прискорення платформи",
         },
         HelpControl {
-            key_en: "Start / Menu",
-            key_uk: "Start / Menu",
+            key_en: "{START} / {MENU}",
+            key_uk: "{START} / {MENU}",
             action_en: "Game menu & Options",
             action_uk: "Меню гри та опції",
         },
@@ -757,7 +742,6 @@ pub struct TetrisPlugin {
     das_next_ms: u64,
     last_soft_ms: u64,
     menu: SubMenuMode,
-    help_modal: PluginHelpModal,
     over_popup: NativeConfirmPopup,
     splash: Option<(String, f32)>,
 }
@@ -792,7 +776,6 @@ impl TetrisPlugin {
             das_next_ms: 0,
             last_soft_ms: 0,
             menu: SubMenuMode::None,
-            help_modal: PluginHelpModal::new(),
             over_popup: NativeConfirmPopup::default(),
             splash: None,
         };
@@ -1101,12 +1084,6 @@ impl TetrisPlugin {
             }
         }
 
-        if self.help_modal.open {
-            self.help_modal
-                .handle_input(map_wasm_mask(pressed), &WASM_TETRIS_HELP, uk);
-            return PluginAction::Continue;
-        }
-
         match self.menu {
             SubMenuMode::Main { mut sel } => {
                 let (back, act, _) = nav_menu_input(pressed, &mut sel, 6);
@@ -1133,7 +1110,12 @@ impl TetrisPlugin {
                             self.menu = SubMenuMode::None;
                         }
                         3 => self.menu = SubMenuMode::Options { sel: 0 },
-                        4 => self.help_modal.open(),
+                        4 => {
+                            return PluginAction::OpenHelp {
+                                title: WASM_TETRIS_HELP.header_title(uk),
+                                body: WASM_TETRIS_HELP.format_markdown(uk),
+                            };
+                        }
                         _ => return PluginAction::Exit,
                     }
                     return PluginAction::Click;
@@ -1290,10 +1272,6 @@ impl TetrisPlugin {
     }
 
     fn render(&self, ui: &mut UiEngine, t: ThemeColors, header: &HeaderState<'_>, uk: bool) {
-        if self.help_modal.open {
-            render_wasm_help_modal(ui, t, header, &WASM_TETRIS_HELP, &self.help_modal, uk);
-            return;
-        }
         match self.menu {
             SubMenuMode::Main { sel } => {
                 let rows = [
@@ -1578,7 +1556,6 @@ pub struct SnakePlugin {
     last_step_ms: u64,
     rng: Rng64,
     menu: SubMenuMode,
-    help_modal: PluginHelpModal,
     over_popup: NativeConfirmPopup,
     splash: Option<(String, f32)>,
 }
@@ -1603,7 +1580,6 @@ impl SnakePlugin {
             last_step_ms: 0,
             rng: Rng64::new(0x5A17_93F1_CAFE_BEEF),
             menu: SubMenuMode::None,
-            help_modal: PluginHelpModal::new(),
             over_popup: NativeConfirmPopup::default(),
             splash: None,
         };
@@ -1783,12 +1759,6 @@ impl SnakePlugin {
             }
         }
 
-        if self.help_modal.open {
-            self.help_modal
-                .handle_input(map_wasm_mask(pressed), &WASM_SNAKE_HELP, uk);
-            return PluginAction::Continue;
-        }
-
         match self.menu {
             SubMenuMode::Main { mut sel } => {
                 let (back, act, _) = nav_menu_input(pressed, &mut sel, 6);
@@ -1813,7 +1783,12 @@ impl SnakePlugin {
                             self.menu = SubMenuMode::None;
                         }
                         3 => self.menu = SubMenuMode::Options { sel: 0 },
-                        4 => self.help_modal.open(),
+                        4 => {
+                            return PluginAction::OpenHelp {
+                                title: WASM_SNAKE_HELP.header_title(uk),
+                                body: WASM_SNAKE_HELP.format_markdown(uk),
+                            };
+                        }
                         _ => return PluginAction::Exit,
                     }
                     return PluginAction::Click;
@@ -1922,10 +1897,6 @@ impl SnakePlugin {
     }
 
     fn render(&self, ui: &mut UiEngine, t: ThemeColors, header: &HeaderState<'_>, uk: bool) {
-        if self.help_modal.open {
-            render_wasm_help_modal(ui, t, header, &WASM_SNAKE_HELP, &self.help_modal, uk);
-            return;
-        }
         match self.menu {
             SubMenuMode::Main { sel } => {
                 let rows = [
@@ -2100,7 +2071,6 @@ pub struct Plugin2048 {
     game_over: bool,
     rng: Rng64,
     menu: SubMenuMode,
-    help_modal: PluginHelpModal,
     over_popup: NativeConfirmPopup,
     splash: Option<(String, f32)>,
 }
@@ -2116,7 +2086,6 @@ impl Plugin2048 {
             game_over: false,
             rng: Rng64::new(0x2048_CAFE_D1B5_4A32),
             menu: SubMenuMode::None,
-            help_modal: PluginHelpModal::new(),
             over_popup: NativeConfirmPopup::default(),
             splash: None,
         };
@@ -2270,12 +2239,6 @@ impl Plugin2048 {
             }
         }
 
-        if self.help_modal.open {
-            self.help_modal
-                .handle_input(map_wasm_mask(pressed), &WASM_2048_HELP, uk);
-            return PluginAction::Continue;
-        }
-
         match self.menu {
             SubMenuMode::Main { mut sel } => {
                 let (back, act, _) = nav_menu_input(pressed, &mut sel, 6);
@@ -2296,7 +2259,12 @@ impl Plugin2048 {
                             self.menu = SubMenuMode::None;
                         }
                         3 => self.menu = SubMenuMode::Options { sel: 0 },
-                        4 => self.help_modal.open(),
+                        4 => {
+                            return PluginAction::OpenHelp {
+                                title: WASM_2048_HELP.header_title(uk),
+                                body: WASM_2048_HELP.format_markdown(uk),
+                            };
+                        }
                         _ => return PluginAction::Exit,
                     }
                     return PluginAction::Click;
@@ -2406,10 +2374,6 @@ impl Plugin2048 {
     }
 
     fn render(&self, ui: &mut UiEngine, t: ThemeColors, header: &HeaderState<'_>, uk: bool) {
-        if self.help_modal.open {
-            render_wasm_help_modal(ui, t, header, &WASM_2048_HELP, &self.help_modal, uk);
-            return;
-        }
         match self.menu {
             SubMenuMode::Main { sel } => {
                 let rows = [
@@ -2551,7 +2515,6 @@ pub struct BrickBreakerPlugin {
     wide_paddle: bool,
     step_accum: f32,
     menu: SubMenuMode,
-    help_modal: PluginHelpModal,
     over_popup: NativeConfirmPopup,
     splash: Option<(String, f32)>,
 }
@@ -2576,7 +2539,6 @@ impl BrickBreakerPlugin {
             wide_paddle: false,
             step_accum: 0.0,
             menu: SubMenuMode::None,
-            help_modal: PluginHelpModal::new(),
             over_popup: NativeConfirmPopup::default(),
             splash: None,
         };
@@ -2778,12 +2740,6 @@ impl BrickBreakerPlugin {
             }
         }
 
-        if self.help_modal.open {
-            self.help_modal
-                .handle_input(map_wasm_mask(pressed), &WASM_BRICK_HELP, uk);
-            return PluginAction::Continue;
-        }
-
         match self.menu {
             SubMenuMode::Main { mut sel } => {
                 let (back, act, _) = nav_menu_input(pressed, &mut sel, 6);
@@ -2804,7 +2760,12 @@ impl BrickBreakerPlugin {
                             self.menu = SubMenuMode::None;
                         }
                         3 => self.menu = SubMenuMode::Options { sel: 0 },
-                        4 => self.help_modal.open(),
+                        4 => {
+                            return PluginAction::OpenHelp {
+                                title: WASM_BRICK_HELP.header_title(uk),
+                                body: WASM_BRICK_HELP.format_markdown(uk),
+                            };
+                        }
                         _ => return PluginAction::Exit,
                     }
                     return PluginAction::Click;
@@ -2887,10 +2848,6 @@ impl BrickBreakerPlugin {
     }
 
     fn render(&self, ui: &mut UiEngine, t: ThemeColors, header: &HeaderState<'_>, uk: bool) {
-        if self.help_modal.open {
-            render_wasm_help_modal(ui, t, header, &WASM_BRICK_HELP, &self.help_modal, uk);
-            return;
-        }
         match self.menu {
             SubMenuMode::Main { sel } => {
                 let rows = [
@@ -3045,38 +3002,38 @@ const WASM_STOPWATCH_HELP: PluginHelpContent = PluginHelpContent {
     title_uk: "Секундомір — Довідка",
     controls: &[
         HelpControl {
-            key_en: "A",
-            key_uk: "A",
+            key_en: "{A}",
+            key_uk: "{A}",
             action_en: "Start / Pause clock",
             action_uk: "Старт / Пауза відліку",
         },
         HelpControl {
-            key_en: "X / Y",
-            key_uk: "X / Y",
+            key_en: "{X} / {Y}",
+            key_uk: "{X} / {Y}",
             action_en: "Record Lap or Reset",
             action_uk: "Записати коло або скинути",
         },
         HelpControl {
-            key_en: "L1 / R1 / Select",
-            key_uk: "L1 / R1 / Select",
+            key_en: "{L1} / {R1} / {SELECT}",
+            key_uk: "{L1} / {R1} / {SELECT}",
             action_en: "Switch Stopwatch / Timer",
             action_uk: "Секундомір / Таймер",
         },
         HelpControl {
-            key_en: "Up / Down",
-            key_uk: "Вгору / Вниз",
+            key_en: "{UP} / {DOWN}",
+            key_uk: "{UP} / {DOWN}",
             action_en: "Scroll laps / ±1 min Timer",
             action_uk: "Прокрутка кіл / ±1 хв",
         },
         HelpControl {
-            key_en: "Start / Menu",
-            key_uk: "Start / Menu",
+            key_en: "{START} / {MENU}",
+            key_uk: "{START} / {MENU}",
             action_en: "Open menu & Help",
             action_uk: "Відкрити меню та довідку",
         },
         HelpControl {
-            key_en: "B",
-            key_uk: "B",
+            key_en: "{B}",
+            key_uk: "{B}",
             action_en: "Exit",
             action_uk: "Вихід",
         },
@@ -3102,7 +3059,6 @@ pub struct StopwatchApp {
     tm_rem_ms: u64,
     tm_finished: bool,
     menu_sel: Option<usize>,
-    help_modal: PluginHelpModal,
     done_popup: NativeConfirmPopup,
 }
 
@@ -3119,7 +3075,6 @@ impl StopwatchApp {
             tm_rem_ms: 5 * 60 * 1000,
             tm_finished: false,
             menu_sel: None,
-            help_modal: PluginHelpModal::new(),
             done_popup: NativeConfirmPopup::default(),
         }
     }
@@ -3133,11 +3088,6 @@ impl StopwatchApp {
     }
 
     fn update(&mut self, dt: f32, pressed: u32, uk: bool) -> PluginAction {
-        if self.help_modal.open {
-            self.help_modal
-                .handle_input(map_wasm_mask(pressed), &WASM_STOPWATCH_HELP, uk);
-            return PluginAction::Continue;
-        }
         if let Some(mut sel) = self.menu_sel {
             let (back, act, _) = nav_menu_input(pressed, &mut sel, 5);
             self.menu_sel = Some(sel);
@@ -3163,7 +3113,12 @@ impl StopwatchApp {
                         }
                         self.menu_sel = None;
                     }
-                    3 if (pressed & btn::A) != 0 => self.help_modal.open(),
+                    3 if (pressed & btn::A) != 0 => {
+                        return PluginAction::OpenHelp {
+                            title: WASM_STOPWATCH_HELP.header_title(uk),
+                            body: WASM_STOPWATCH_HELP.format_markdown(uk),
+                        };
+                    }
                     4 if (pressed & btn::A) != 0 => return PluginAction::Exit,
                     _ => {}
                 }
@@ -3278,10 +3233,6 @@ impl StopwatchApp {
     }
 
     fn render(&self, ui: &mut UiEngine, t: ThemeColors, header: &HeaderState<'_>, uk: bool) {
-        if self.help_modal.open {
-            render_wasm_help_modal(ui, t, header, &WASM_STOPWATCH_HELP, &self.help_modal, uk);
-            return;
-        }
         if let Some(sel) = self.menu_sel {
             let mode_lbl = if self.timer_mode {
                 tr(uk, "Timer", "Таймер")
@@ -3426,38 +3377,38 @@ const WASM_READER_HELP: PluginHelpContent = PluginHelpContent {
     title_uk: "Читалка — Довідка",
     controls: &[
         HelpControl {
-            key_en: "Left / Right",
-            key_uk: "Вліво / Вправо",
+            key_en: "{LEFT} / {RIGHT}",
+            key_uk: "{LEFT} / {RIGHT}",
             action_en: "Previous / Next page",
             action_uk: "Попередня / Наступна стор.",
         },
         HelpControl {
-            key_en: "Up / Down",
-            key_uk: "Вгору / Вниз",
+            key_en: "{UP} / {DOWN}",
+            key_uk: "{UP} / {DOWN}",
             action_en: "Scroll text or footnote",
             action_uk: "Прокрутка тексту або виноски",
         },
         HelpControl {
-            key_en: "Select",
-            key_uk: "Select",
+            key_en: "{SELECT}",
+            key_uk: "{SELECT}",
             action_en: "Toggle Pages / Scroll mode",
             action_uk: "Режим Сторінки / Прокрутка",
         },
         HelpControl {
-            key_en: "A / X",
-            key_uk: "A / X",
+            key_en: "{A} / {X}",
+            key_uk: "{A} / {X}",
             action_en: "Open Footnote · Font Size",
             action_uk: "Відкрити виноску · Розмір",
         },
         HelpControl {
-            key_en: "Menu / Hold A",
-            key_uk: "Menu / Утрим. A",
+            key_en: "{MENU} / Hold {A}",
+            key_uk: "{MENU} / Утрим. {A}",
             action_en: "Reader Options & Chapters",
             action_uk: "Опції читалки та Розділи",
         },
         HelpControl {
-            key_en: "B",
-            key_uk: "B",
+            key_en: "{B}",
+            key_uk: "{B}",
             action_en: "Save bookmark & Exit",
             action_uk: "Зберегти закладку і вийти",
         },
@@ -3483,6 +3434,7 @@ pub struct TextViewerApp {
     session: uipod_ebook::BookSession,
     book_key: Option<String>,
     is_about_manual: bool,
+    custom_title: Option<String>,
     pub prefs: uipod_ebook::ReaderPrefs,
     img_cache: uipod_ebook::DitheredImageCache,
     scroll_vel: f32,
@@ -3490,7 +3442,6 @@ pub struct TextViewerApp {
     last_sw: f32,
     last_sh: f32,
     menu: ReaderMenuState,
-    help_modal: PluginHelpModal,
     splash: Option<(String, f32)>,
 }
 
@@ -3514,6 +3465,30 @@ impl TextViewerApp {
             true,
             prefs,
         )
+    }
+
+    pub fn new_help_markdown(
+        title: String,
+        markdown: String,
+        mut prefs: uipod_ebook::ReaderPrefs,
+        uk: bool,
+    ) -> Self {
+        prefs.hide_ui = false;
+        let sess = uipod_ebook::BookSession::open_bytes(
+            "help.md",
+            markdown.into_bytes(),
+            None,
+            uipod_ebook::BookmarkHint::None,
+        )
+        .unwrap_or_else(|e| {
+            uipod_ebook::BookSession::from_single_doc(
+                uipod_ebook::error_document("help.md", &e, uk),
+                0,
+            )
+        });
+        let mut tv = Self::from_session(sess, None, false, prefs);
+        tv.custom_title = Some(title);
+        tv
     }
 
     #[cfg(test)]
@@ -3540,6 +3515,7 @@ impl TextViewerApp {
             session,
             book_key,
             is_about_manual,
+            custom_title: None,
             prefs,
             img_cache: uipod_ebook::DitheredImageCache::new(16),
             scroll_vel: 0.0,
@@ -3547,13 +3523,25 @@ impl TextViewerApp {
             last_sw: 1024.0,
             last_sh: 768.0,
             menu: ReaderMenuState::Closed,
-            help_modal: PluginHelpModal::new(),
             splash: None,
         }
     }
 
+    pub fn sync_external_prefs(&mut self, next_prefs: uipod_ebook::ReaderPrefs) {
+        if self.prefs != next_prefs {
+            self.session.view.refresh_anchor_from_mode(self.prefs.mode);
+            let spot = self.session.view.anchor_offset;
+            self.prefs = next_prefs;
+            self.session.view.ui_hidden = self.prefs.hide_ui;
+            self.session.view.sync_to_anchor(spot);
+            self.session.view.invalidate_layout();
+        }
+    }
+
     pub fn title(&self, uk: bool) -> String {
-        if self.is_about_manual {
+        if let Some(ref custom) = self.custom_title {
+            custom.clone()
+        } else if self.is_about_manual {
             tr(uk, "About UIPod", "Про UIPod").to_string()
         } else {
             self.session.title().to_string()
@@ -3575,7 +3563,6 @@ impl TextViewerApp {
 
     pub fn is_reading_body(&self) -> bool {
         matches!(self.menu, ReaderMenuState::Closed)
-            && !self.help_modal.open
             && self.session.view.open_footnote_idx.is_none()
     }
 
@@ -3589,6 +3576,29 @@ impl TextViewerApp {
         true
     }
 
+    pub fn update_help_overlay(
+        &mut self,
+        dt: f32,
+        pressed: u32,
+        held: u32,
+        uk: bool,
+    ) -> PluginAction {
+        self.update(dt, pressed, held, uk)
+    }
+
+    pub fn render_with_splash(
+        &mut self,
+        ui: &mut UiEngine,
+        t: ThemeColors,
+        header: &HeaderState<'_>,
+        uk: bool,
+        win_w: u32,
+        win_h: u32,
+    ) {
+        flush_plugin_splash_to_hud(ui, &mut self.splash);
+        self.render(ui, t, header, uk, win_w, win_h);
+    }
+
     fn update(&mut self, dt: f32, pressed: u32, held: u32, uk: bool) -> PluginAction {
         let step_ms = ((dt.clamp(0.0, 0.2) * 1000.0).round() as u64).max(1);
         self.clock_ms = self.clock_ms.saturating_add(step_ms);
@@ -3599,12 +3609,6 @@ impl TextViewerApp {
             if *rem <= 0.0 {
                 self.splash = None;
             }
-        }
-
-        if self.help_modal.open {
-            self.help_modal
-                .handle_input(map_wasm_mask(pressed), &WASM_READER_HELP, uk);
-            return PluginAction::Continue;
         }
 
         // Background music controls work globally inside Reader & Reader Options
@@ -3722,7 +3726,16 @@ impl TextViewerApp {
                             self.menu = ReaderMenuState::Closed;
                         }
                         9 if (pressed & btn::A) != 0 => {
-                            self.help_modal.open();
+                            if self.custom_title.is_some() {
+                                self.session
+                                    .jump_to_beginning(&self.prefs, self.last_sw, self.last_sh);
+                                self.menu = ReaderMenuState::Closed;
+                            } else {
+                                return PluginAction::OpenHelp {
+                                    title: WASM_READER_HELP.header_title(uk),
+                                    body: WASM_READER_HELP.format_markdown(uk),
+                                };
+                            }
                         }
                         10 if (pressed & btn::A) != 0 => {
                             return PluginAction::Exit;
@@ -3937,10 +3950,6 @@ impl TextViewerApp {
         win_w: u32,
         win_h: u32,
     ) {
-        if self.help_modal.open {
-            render_wasm_help_modal(ui, t, header, &WASM_READER_HELP, &self.help_modal, uk);
-            return;
-        }
         match self.menu {
             ReaderMenuState::Options { sel } => {
                 let toc_empty = self.session.toc().is_empty();
@@ -4241,6 +4250,46 @@ impl TextViewerApp {
     }
 }
 
+struct WasmKeyBadgeSurface<'a>(&'a mut UiEngine);
+
+impl uipod_ebook::KeyBadgeSurface for WasmKeyBadgeSurface<'_> {
+    #[inline]
+    fn badge_fill_rect(&mut self, x: f32, y: f32, w: f32, h: f32, radius: f32, rgb: u32) {
+        self.0.plugin_fill_rect(x, y, w, h, radius, rgb);
+    }
+
+    #[inline]
+    fn badge_stroke_rect(
+        &mut self,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        radius: f32,
+        stroke_w: f32,
+        rgb: u32,
+    ) {
+        self.0.plugin_stroke_rect(x, y, w, h, radius, stroke_w, rgb);
+    }
+
+    #[inline]
+    fn badge_draw_line(&mut self, x0: f32, y0: f32, x1: f32, y1: f32, thickness: f32, rgb: u32) {
+        self.0.plugin_draw_line(x0, y0, x1, y1, thickness, rgb);
+    }
+
+    #[inline]
+    fn badge_draw_centered_bold_label(
+        &mut self,
+        cx: f32,
+        cy: f32,
+        label: &str,
+        font_size: f32,
+        rgb: u32,
+    ) {
+        self.0.plugin_draw_text(cx, cy, label, font_size, 3, 1, rgb);
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn draw_wasm_reader_item(
     ui: &mut UiEngine,
@@ -4330,6 +4379,18 @@ fn draw_wasm_reader_item(
                             t.fg_rgb,
                         );
                     }
+                } else if let Some(badge) = seg.key_badge {
+                    let mut surf = WasmKeyBadgeSurface(ui);
+                    uipod_ebook::draw_inline_key_badge(
+                        &mut surf,
+                        badge,
+                        sx,
+                        cy,
+                        seg.font_size,
+                        item_h,
+                        t.fg1_rgb,
+                        t.fg_rgb,
+                    );
                 } else {
                     if seg.style == uipod_ebook::InlineStyle::Code && !*is_code {
                         let bh = (seg.font_size + 6.0).min(item_h - 2.0);
@@ -4589,26 +4650,26 @@ const WASM_QUIZ_HELP: PluginHelpContent = PluginHelpContent {
     title_uk: "Вгадай мелодію — Довідка",
     controls: &[
         HelpControl {
-            key_en: "Up / Down",
-            key_uk: "Вгору / Вниз",
+            key_en: "{UP} / {DOWN}",
+            key_uk: "{UP} / {DOWN}",
             action_en: "Select answer card",
             action_uk: "Обрати варіант відповіді",
         },
         HelpControl {
-            key_en: "A",
-            key_uk: "A",
+            key_en: "{A}",
+            key_uk: "{A}",
             action_en: "Confirm answer / Next round",
             action_uk: "Підтвердити / Далі",
         },
         HelpControl {
-            key_en: "X",
-            key_uk: "X",
+            key_en: "{X}",
+            key_uk: "{X}",
             action_en: "Play another snippet",
             action_uk: "Інший уривок треку",
         },
         HelpControl {
-            key_en: "Start / Menu",
-            key_uk: "Start / Menu",
+            key_en: "{START} / {MENU}",
+            key_uk: "{START} / {MENU}",
             action_en: "Quiz options & timer",
             action_uk: "Меню вікторини і таймер",
         },
@@ -4652,7 +4713,6 @@ pub struct MusicQuizGame {
     eq_bars: [f32; 12],
     needs_snippet: bool,
     menu_sel: Option<usize>,
-    help_modal: PluginHelpModal,
     summary_popup: NativeConfirmPopup,
     was_playing_before_menu: bool,
     pub splash: Option<(String, f32)>,
@@ -4705,7 +4765,6 @@ impl MusicQuizGame {
             eq_bars: [0.12; 12],
             needs_snippet: false,
             menu_sel: None,
-            help_modal: PluginHelpModal::new(),
             summary_popup: NativeConfirmPopup::default(),
             was_playing_before_menu: false,
             splash: None,
@@ -4856,12 +4915,6 @@ impl MusicQuizGame {
             }
         }
 
-        if self.help_modal.open {
-            self.help_modal
-                .handle_input(map_wasm_mask(pressed), &WASM_QUIZ_HELP, uk);
-            return PluginAction::Continue;
-        }
-
         if let Some(mut sel) = self.menu_sel {
             let is_source_screen = matches!(self.phase, QuizPhase::SelectSource { .. });
             let row_count = if is_source_screen { 3 } else { 6 };
@@ -4878,7 +4931,12 @@ impl MusicQuizGame {
                 if is_source_screen {
                     match sel {
                         0 => self.menu_sel = None,
-                        1 => self.help_modal.open(),
+                        1 => {
+                            return PluginAction::OpenHelp {
+                                title: WASM_QUIZ_HELP.header_title(uk),
+                                body: WASM_QUIZ_HELP.format_markdown(uk),
+                            };
+                        }
                         _ => return PluginAction::Exit,
                     }
                 } else {
@@ -4897,7 +4955,12 @@ impl MusicQuizGame {
                         }
                         2 => self.timer_cfg = self.timer_cfg.next(),
                         3 => self.len_cfg = self.len_cfg.next(),
-                        4 => self.help_modal.open(),
+                        4 => {
+                            return PluginAction::OpenHelp {
+                                title: WASM_QUIZ_HELP.header_title(uk),
+                                body: WASM_QUIZ_HELP.format_markdown(uk),
+                            };
+                        }
                         _ => return PluginAction::Exit,
                     }
                 }
@@ -5055,10 +5118,6 @@ impl MusicQuizGame {
     }
 
     fn render(&self, ui: &mut UiEngine, t: ThemeColors, header: &HeaderState<'_>, uk: bool) {
-        if self.help_modal.open {
-            render_wasm_help_modal(ui, t, header, &WASM_QUIZ_HELP, &self.help_modal, uk);
-            return;
-        }
         if let Some(sel) = self.menu_sel {
             if matches!(self.phase, QuizPhase::SelectSource { .. }) {
                 let rows = [
@@ -5364,20 +5423,20 @@ const WASM_RACER_HELP: PluginHelpContent = PluginHelpContent {
     title_uk: "Sound Racer — Довідка",
     controls: &[
         HelpControl {
-            key_en: "Left / Right",
-            key_uk: "Вліво / Вправо",
+            key_en: "{LEFT} / {RIGHT}",
+            key_uk: "{LEFT} / {RIGHT}",
             action_en: "Switch highway lane",
             action_uk: "Змінити смугу траси",
         },
         HelpControl {
-            key_en: "A",
-            key_uk: "A",
+            key_en: "{A}",
+            key_uk: "{A}",
             action_en: "Jump / Start paused track",
             action_uk: "Стрибок / Увімкнути трек",
         },
         HelpControl {
-            key_en: "Start / Menu",
-            key_uk: "Start / Menu",
+            key_en: "{START} / {MENU}",
+            key_uk: "{START} / {MENU}",
             action_en: "Pause, tracks & options",
             action_uk: "Пауза, треки та опції",
         },
@@ -5430,7 +5489,6 @@ pub struct SoundRacerGame {
     cur_dur_ms: u32,
     was_playing_before_menu: bool,
     menu: SrMenu,
-    help_modal: PluginHelpModal,
     callout: Option<(String, f32)>,
     splash: Option<(String, f32)>,
     rng: Rng64,
@@ -5522,7 +5580,6 @@ impl SoundRacerGame {
             cur_dur_ms: 0,
             was_playing_before_menu: true,
             menu: SrMenu::Launch { sel: 0 },
-            help_modal: PluginHelpModal::new(),
             callout: None,
             splash: None,
             rng: Rng64::new(0x50AD_4ACE_CAFE_1234),
@@ -5681,12 +5738,6 @@ impl SoundRacerGame {
             }
         }
 
-        if self.help_modal.open {
-            self.help_modal
-                .handle_input(map_wasm_mask(pressed), &WASM_RACER_HELP, uk);
-            return PluginAction::Continue;
-        }
-
         match self.menu {
             SrMenu::Launch { mut sel } => {
                 self.launch_pos_ms = audio.pos_ms;
@@ -5740,7 +5791,12 @@ impl SoundRacerGame {
                             return PluginAction::PrevTrack;
                         }
                         4 => self.menu = SrMenu::Options { sel: 0 },
-                        5 => self.help_modal.open(),
+                        5 => {
+                            return PluginAction::OpenHelp {
+                                title: WASM_RACER_HELP.header_title(uk),
+                                body: WASM_RACER_HELP.format_markdown(uk),
+                            };
+                        }
                         _ => return PluginAction::Exit,
                     }
                     return PluginAction::Click;
@@ -6080,10 +6136,6 @@ impl SoundRacerGame {
         header: &HeaderState<'_>,
         uk: bool,
     ) {
-        if self.help_modal.open {
-            render_wasm_help_modal(ui, t, header, &WASM_RACER_HELP, &self.help_modal, uk);
-            return;
-        }
         match self.menu {
             SrMenu::Launch { sel } => {
                 let s = self.launch_pos_ms / 1000;
@@ -6406,32 +6458,32 @@ const WASM_BEAT_STACK_HELP: PluginHelpContent = PluginHelpContent {
     title_uk: "Біт Стек — Довідка",
     controls: &[
         HelpControl {
-            key_en: "Left / Right",
-            key_uk: "Вліво / Вправо",
+            key_en: "{LEFT} / {RIGHT}",
+            key_uk: "{LEFT} / {RIGHT}",
             action_en: "Move & push single crate",
             action_uk: "Рух і штовхання ящика",
         },
         HelpControl {
-            key_en: "B",
-            key_uk: "B",
+            key_en: "{B}",
+            key_uk: "{B}",
             action_en: "Jump vertically",
             action_uk: "Вертикальний стрибок",
         },
         HelpControl {
-            key_en: "L1 / R1 or B+←/→",
-            key_uk: "L1 / R1 або B+←/→",
+            key_en: "{L1} / {R1}  •  {B}+{LEFT}/{RIGHT}",
+            key_uk: "{L1} / {R1}  •  {B}+{LEFT}/{RIGHT}",
             action_en: "Diagonal leap onto crate",
             action_uk: "Діагональний стрибок",
         },
         HelpControl {
-            key_en: "L2 / R2",
-            key_uk: "L2 / R2",
+            key_en: "{L2} / {R2}",
+            key_uk: "{L2} / {R2}",
             action_en: "Previous / Next track",
             action_uk: "Попередній / Наступний трек",
         },
         HelpControl {
-            key_en: "Start / Menu",
-            key_uk: "Start / Menu",
+            key_en: "{START} / {MENU}",
+            key_uk: "{START} / {MENU}",
             action_en: "Pause, sync & difficulty",
             action_uk: "Пауза, синхр. та складність",
         },
@@ -6846,7 +6898,6 @@ pub struct BeatStackPlugin {
     lose_reason: Option<BsLoseReason>,
     pub(crate) menu_open: bool,
     menu_sel: usize,
-    help_modal: PluginHelpModal,
     lose_popup: NativeConfirmPopup,
 
     bag: [BsCrateKind; 8],
@@ -6904,7 +6955,6 @@ impl BeatStackPlugin {
             lose_reason: None,
             menu_open: false,
             menu_sel: 0,
-            help_modal: PluginHelpModal::new(),
             lose_popup: NativeConfirmPopup::default(),
             bag: [
                 BsCrateKind::Light,
@@ -7612,12 +7662,6 @@ impl BeatStackPlugin {
             }
         }
 
-        if self.help_modal.open {
-            self.help_modal
-                .handle_input(map_wasm_mask(pressed), &WASM_BEAT_STACK_HELP, uk);
-            return PluginAction::Continue;
-        }
-
         if self.menu_open {
             let (back, act, dir) = nav_menu_input(pressed, &mut self.menu_sel, 7);
             if back || (pressed & btn::START) != 0 {
@@ -7654,7 +7698,10 @@ impl BeatStackPlugin {
                             (BS_SYNC_OFFSETS_MS[self.latency_idx] as f64) * 0.001;
                     }
                     5 if (pressed & btn::A) != 0 => {
-                        self.help_modal.open();
+                        return PluginAction::OpenHelp {
+                            title: WASM_BEAT_STACK_HELP.header_title(uk),
+                            body: WASM_BEAT_STACK_HELP.format_markdown(uk),
+                        };
                     }
                     6 if (pressed & btn::A) != 0 => {
                         return PluginAction::Exit;
@@ -8321,10 +8368,6 @@ impl BeatStackPlugin {
         win_w: u32,
         win_h: u32,
     ) {
-        if self.help_modal.open {
-            render_wasm_help_modal(ui, t, header, &WASM_BEAT_STACK_HELP, &self.help_modal, uk);
-            return;
-        }
         if self.menu_open {
             let music_lbl = if self.music_playing {
                 tr(uk, "Pause Music", "Пауза музики")
@@ -8773,60 +8816,60 @@ const WASM_DJ_HELP: PluginHelpContent = PluginHelpContent {
     title_uk: "DJ Мікшер — Довідка",
     controls: &[
         HelpControl {
-            key_en: "Select",
-            key_uk: "Select",
+            key_en: "{SELECT}",
+            key_uk: "{SELECT}",
             action_en: "Switch Deck A / Deck B focus",
             action_uk: "Перемкнути фокус Деки A / B",
         },
         HelpControl {
-            key_en: "L2 / R2",
-            key_uk: "L2 / R2",
+            key_en: "{L2} / {R2}",
+            key_uk: "{L2} / {R2}",
             action_en: "Quick Track Loader",
             action_uk: "Швидкий вибір треку",
         },
         HelpControl {
-            key_en: "Left / Right",
-            key_uk: "Вліво / Вправо",
+            key_en: "{LEFT} / {RIGHT}",
+            key_uk: "{LEFT} / {RIGHT}",
             action_en: "Crossfader (2x tap: Cut)",
             action_uk: "Кроссфейдер (2x: Зріз)",
         },
         HelpControl {
-            key_en: "Up / Down",
-            key_uk: "Вгору / Вниз",
+            key_en: "{UP} / {DOWN}",
+            key_uk: "{UP} / {DOWN}",
             action_en: "Bipolar LPF / HPF Filter",
             action_uk: "Біполярний LPF / HPF фільтр",
         },
         HelpControl {
-            key_en: "A / B",
-            key_uk: "A / B",
+            key_en: "{A} / {B}",
+            key_uk: "{A} / {B}",
             action_en: "Play/Pause · Cue & Stutter",
             action_uk: "Грати/Пауза · Cue та Stutter",
         },
         HelpControl {
-            key_en: "X / Y",
-            key_uk: "X / Y",
+            key_en: "{X} / {Y}",
+            key_uk: "{X} / {Y}",
             action_en: "Beat Loop · Beat Sync",
             action_uk: "Біт-луп · Біт-синхронізація",
         },
         HelpControl {
-            key_en: "L1 / R1",
-            key_uk: "L1 / R1",
+            key_en: "{L1} / {R1}",
+            key_uk: "{L1} / {R1}",
             action_en: "Phase Bend / ±4 Beat Jump",
             action_uk: "Підгін фази / ±4 долі",
         },
         HelpControl {
-            key_en: "Start / Menu",
-            key_uk: "Start / Menu",
+            key_en: "{START} / {MENU}",
+            key_uk: "{START} / {MENU}",
             action_en: "DJ Menu & Layout",
             action_uk: "Меню DJ та макет",
         },
     ],
     rules_en: &[
-        "Load tracks into Deck A and Deck B, lock Beat Sync (Y), and align the 4-beat grid.",
+        "Load tracks into Deck A and Deck B, lock Beat Sync ({Y}), and align the 4-beat grid.",
         "Blend smoothly with the Equal-Power Crossfader, Bass Swap, and resonant Filter.",
     ],
     rules_uk: &[
-        "Завантажте треки у Деку A та B, увімкніть Sync (Y) і вирівняйте сітку часток.",
+        "Завантажте треки у Деку A та B, увімкніть Sync ({Y}) і вирівняйте сітку часток.",
         "Зводьте треки кроссфейдером із Bass Swap, петлями та резонансним фільтром.",
     ],
 };
@@ -8925,7 +8968,6 @@ impl DjWasmLayoutSpec {
 pub struct DjMixerWasmPlugin {
     pub menu_open: bool,
     pub menu_sel: usize,
-    pub help_modal: PluginHelpModal,
     pub loader_open: bool,
     pub loader_target: DjDeckId,
     pub loader_sel: usize,
@@ -8960,7 +9002,6 @@ impl DjMixerWasmPlugin {
         Self {
             menu_open: false,
             menu_sel: 0,
-            help_modal: PluginHelpModal::new(),
             loader_open: false,
             loader_target: DjDeckId::DeckB,
             loader_sel: 0,
@@ -9013,12 +9054,6 @@ impl DjMixerWasmPlugin {
 
         self.last_tel = with_wasm_manual_dj(|c| c.snapshot_telemetry(true));
 
-        if self.help_modal.open {
-            self.help_modal
-                .handle_input(map_wasm_mask(pressed), &WASM_DJ_HELP, uk);
-            return PluginAction::Continue;
-        }
-
         if self.menu_open {
             let (cancel, act, _) = nav_menu_input(pressed, &mut self.menu_sel, 8);
             if cancel || (pressed & btn::START) != 0 {
@@ -9067,7 +9102,10 @@ impl DjMixerWasmPlugin {
                         self.single_deck_layout = !self.single_deck_layout;
                     }
                     6 if (pressed & btn::A) != 0 => {
-                        self.help_modal.open();
+                        return PluginAction::OpenHelp {
+                            title: WASM_DJ_HELP.header_title(uk),
+                            body: WASM_DJ_HELP.format_markdown(uk),
+                        };
                     }
                     7 if (pressed & btn::A) != 0 => {
                         let (track_idx, pos_ms, playing) = self.promoted_exit_state();
@@ -9545,10 +9583,6 @@ impl DjMixerWasmPlugin {
         win_w: u32,
         win_h: u32,
     ) {
-        if self.help_modal.open {
-            render_wasm_help_modal(ui, t, header, &WASM_DJ_HELP, &self.help_modal, uk);
-            return;
-        }
         if self.menu_open {
             let tempo_lbl = match self.tempo_mode {
                 DjTempoMode::MasterTempo => "Master Tempo",
@@ -10021,7 +10055,14 @@ impl WasmSolitairePlugin {
         let h_sdk = map_wasm_mask(held);
         let menu_req = (pressed & btn::MENU) != 0;
         let eff = self.repeater.filter(p_sdk, h_sdk, self.now_ms, false);
-        match self.inner.step(dt_ms, eff, menu_req, self.now_ms) {
+        let out = self.inner.step(dt_ms, eff, menu_req, self.now_ms);
+        if self.inner.take_help_request() {
+            return PluginAction::OpenHelp {
+                title: solitaire::SOLITAIRE_HELP.header_title(uk),
+                body: solitaire::SOLITAIRE_HELP.format_markdown(uk),
+            };
+        }
+        match out {
             solitaire::StepOutcome::Continue => PluginAction::Continue,
             solitaire::StepOutcome::StateMutated => {
                 self.dirty_save = true;
@@ -10039,11 +10080,7 @@ impl WasmSolitairePlugin {
             render_sdk_native_menu(ui, theme, header, &menu);
             return;
         }
-        let mut hdr = *header;
-        if self.inner.help_modal.open {
-            hdr.title = tr(uk, "Solitaire — Help", "Пасьянс — Довідка");
-        }
-        ui.plugin_begin(theme, theme.bg_rgb, Some(&hdr));
+        ui.plugin_begin(theme, theme.bg_rgb, Some(header));
         let mut c = WasmUiCanvas(ui, theme);
         self.inner.render(
             &mut c,
@@ -10098,7 +10135,14 @@ impl WasmChessPlugin {
         let h_sdk = map_wasm_mask(held);
         let menu_req = (pressed & btn::MENU) != 0;
         let eff = self.repeater.filter(p_sdk, h_sdk, self.now_ms, false);
-        match self.inner.step(dt_ms, eff, menu_req, self.now_ms) {
+        let out = self.inner.step(dt_ms, eff, menu_req, self.now_ms);
+        if self.inner.take_help_request() {
+            return PluginAction::OpenHelp {
+                title: chess::CHESS_HELP.header_title(uk),
+                body: chess::CHESS_HELP.format_markdown(uk),
+            };
+        }
+        match out {
             chess::StepOutcome::Continue => PluginAction::Continue,
             chess::StepOutcome::StateMutated => {
                 self.dirty_save = true;
@@ -10116,11 +10160,7 @@ impl WasmChessPlugin {
             render_sdk_native_menu(ui, theme, header, &menu);
             return;
         }
-        let mut hdr = *header;
-        if self.inner.help_modal.open {
-            hdr.title = tr(uk, "Chess — Help", "Шахи — Довідка");
-        }
-        ui.plugin_begin(theme, theme.bg_rgb, Some(&hdr));
+        ui.plugin_begin(theme, theme.bg_rgb, Some(header));
         let mut c = WasmUiCanvas(ui, theme);
         self.inner.render(
             &mut c,
@@ -10177,7 +10217,14 @@ impl WasmSudokuPlugin {
         let suppress = self.inner.is_dial_suppressing_dpad()
             || (h_sdk & uipod_plugin_sdk::btn::A) != 0;
         let eff = self.repeater.filter(p_sdk, h_sdk, self.now_ms, suppress);
-        match self.inner.step(dt_ms, eff, h_sdk, menu_req, self.now_ms) {
+        let out = self.inner.step(dt_ms, eff, h_sdk, menu_req, self.now_ms);
+        if self.inner.take_help_request() {
+            return PluginAction::OpenHelp {
+                title: sudoku::SUDOKU_HELP.header_title(uk),
+                body: sudoku::SUDOKU_HELP.format_markdown(uk),
+            };
+        }
+        match out {
             sudoku::StepOutcome::Continue => PluginAction::Continue,
             sudoku::StepOutcome::StateMutated => {
                 self.dirty_save = true;
@@ -10195,11 +10242,7 @@ impl WasmSudokuPlugin {
             render_sdk_native_menu(ui, theme, header, &menu);
             return;
         }
-        let mut hdr = *header;
-        if self.inner.help_modal.open {
-            hdr.title = tr(uk, "Sudoku — Help", "Судоку — Довідка");
-        }
-        ui.plugin_begin(theme, theme.bg_rgb, Some(&hdr));
+        ui.plugin_begin(theme, theme.bg_rgb, Some(header));
         let mut c = WasmUiCanvas(ui, theme);
         self.inner.render(
             &mut c,
@@ -10254,7 +10297,14 @@ impl WasmNonogramPlugin {
         let h_sdk = map_wasm_mask(held);
         let menu_req = (pressed & btn::MENU) != 0;
         let eff = nonogram::filter_dpad_repeat(&mut self.repeater, p_sdk, h_sdk, self.now_ms);
-        match self.inner.step(dt_ms, eff, h_sdk, menu_req, self.now_ms) {
+        let out = self.inner.step(dt_ms, eff, h_sdk, menu_req, self.now_ms);
+        if self.inner.take_help_request() {
+            return PluginAction::OpenHelp {
+                title: nonogram::NONOGRAM_HELP.header_title(uk),
+                body: nonogram::NONOGRAM_HELP.format_markdown(uk),
+            };
+        }
+        match out {
             nonogram::StepOutcome::Continue => PluginAction::Continue,
             nonogram::StepOutcome::StateMutated => {
                 self.dirty_save = true;
@@ -10272,11 +10322,7 @@ impl WasmNonogramPlugin {
             render_sdk_native_menu(ui, theme, header, &menu);
             return;
         }
-        let mut hdr = *header;
-        if self.inner.help_modal.open {
-            hdr.title = tr(uk, "Nonograms — Help", "Нонограми — Довідка");
-        }
-        ui.plugin_begin(theme, theme.bg_rgb, Some(&hdr));
+        ui.plugin_begin(theme, theme.bg_rgb, Some(header));
         let mut c = WasmUiCanvas(ui, theme);
         self.inner.render(
             &mut c,
@@ -10331,7 +10377,14 @@ impl WasmMahjongPlugin {
         let h_sdk = map_wasm_mask(held);
         let menu_req = (pressed & btn::MENU) != 0;
         let eff = mahjong::filter_dpad_repeat(&mut self.repeater, p_sdk, h_sdk, self.now_ms);
-        match self.inner.step(dt_ms, eff, menu_req, self.now_ms) {
+        let out = self.inner.step(dt_ms, eff, menu_req, self.now_ms);
+        if self.inner.take_help_request() {
+            return PluginAction::OpenHelp {
+                title: mahjong::MAHJONG_HELP.header_title(uk),
+                body: mahjong::MAHJONG_HELP.format_markdown(uk),
+            };
+        }
+        match out {
             mahjong::StepOutcome::Continue => PluginAction::Continue,
             mahjong::StepOutcome::StateMutated => {
                 self.dirty_save = true;
@@ -10349,11 +10402,7 @@ impl WasmMahjongPlugin {
             render_sdk_native_menu(ui, theme, header, &menu);
             return;
         }
-        let mut hdr = *header;
-        if self.inner.help_modal.open {
-            hdr.title = tr(uk, "Mahjong — Help", "Маджонг — Довідка");
-        }
-        ui.plugin_begin(theme, theme.bg_rgb, Some(&hdr));
+        ui.plugin_begin(theme, theme.bg_rgb, Some(header));
         let mut c = WasmUiCanvas(ui, theme);
         self.inner.render(
             &mut c,

@@ -75,7 +75,14 @@ pub const VIZ_PRESETS: &[VizPresetInfo] = &[
         name_en: "Cassette Deck",
         name_uk: "Касетна дека",
     },
+    VizPresetInfo {
+        id: "dvd_bounce",
+        name_en: "DVD Bounce",
+        name_uk: "Заставка",
+    },
 ];
+
+pub const VIZ_PRESET_DVD_BOUNCE_IDX: usize = 10;
 
 #[inline]
 fn unpack_rgb_f32_and_luma(rgb: u32) -> (i32, [f32; 3]) {
@@ -1351,7 +1358,7 @@ impl VizEngine {
     }
 
     pub fn set_preset(&mut self, idx: usize) {
-        let clamped = idx % self.scenes.len().max(1);
+        let clamped = idx % VIZ_PRESETS.len().max(1);
         if clamped != self.active_preset {
             self.active_preset = clamped;
         }
@@ -1731,7 +1738,8 @@ mod tests {
 
     #[test]
     fn preset_registry_matches_shader_bodies() {
-        assert_eq!(VIZ_PRESETS.len(), PRESET_BODIES.len());
+        assert_eq!(VIZ_PRESETS.len(), PRESET_BODIES.len() + 1);
+        assert_eq!(VIZ_PRESETS[VIZ_PRESET_DVD_BOUNCE_IDX].id, "dvd_bounce");
         for p in VIZ_PRESETS {
             assert!(!p.id.is_empty());
             assert!(!p.name_en.is_empty());

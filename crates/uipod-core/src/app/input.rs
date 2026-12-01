@@ -993,19 +993,10 @@ impl UIPodApp {
             return false;
         };
         match top {
-            Screen::NowPlaying => {
+            Screen::NowPlaying | Screen::VisualizerActive => {
                 self.emit_click(host);
                 self.push_screen(
                     Screen::NowPlayingContext { sel: 0 },
-                    host,
-                    ui.as_deref_mut(),
-                );
-                true
-            }
-            Screen::VisualizerActive => {
-                self.emit_click(host);
-                self.push_screen(
-                    Screen::VisualizerContextMenu { sel: 0 },
                     host,
                     ui.as_deref_mut(),
                 );

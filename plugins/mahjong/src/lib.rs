@@ -14,8 +14,8 @@ use uipod_plugin_sdk::puzzle_kit::{
     fmt_clock_sec, HudAudioState, KeyRepeat, NativeMenuDesc, NativeMenuRow, PluginCanvas,
 };
 use uipod_plugin_sdk::ui::{
-    begin_screen, label_exit, label_help, run_help_modal, HelpControl, NativeConfirmPopup,
-    PluginHelpContent, PluginHelpModal, PopupAction,
+    begin_screen, label_exit, label_help, open_help_content, HelpControl, NativeConfirmPopup,
+    PluginHelpContent, PopupAction,
 };
 use uipod_plugin_sdk::{btn, HostContext, MenuDirOutcome, MenuItem, PluginTheme};
 
@@ -35,12 +35,13 @@ pub const MAHJONG_HELP: PluginHelpContent = PluginHelpContent {
     title_en: "Mahjong",
     title_uk: "Маджонг",
     controls: &[
-        HelpControl::new("D-Pad", "Хрестовина", "Move across free tiles", "Перехід між вільними плитками"),
-        HelpControl::same_key("A", "Select tile / Match pair", "Обрати плитку / Зняти пару"),
-        HelpControl::same_key("B", "Deselect tile / Menu", "Скинути вибір / Меню"),
-        HelpControl::same_key("X", "Cycle open pair hint", "Підказати доступну пару"),
-        HelpControl::new("Y / L1", "Y / L1", "Undo last pair", "Скасувати останню пару"),
-        HelpControl::same_key("R1", "Solvable shuffle", "Перемішати залишок плиток"),
+        HelpControl::same_key("{DPAD}", "Move across free tiles", "Перехід між вільними плитками"),
+        HelpControl::same_key("{A}", "Select tile / Match pair", "Обрати плитку / Зняти пару"),
+        HelpControl::same_key("{B}", "Deselect tile / Menu", "Скинути вибір / Меню"),
+        HelpControl::same_key("{X}", "Cycle open pair hint", "Підказати доступну пару"),
+        HelpControl::same_key("{Y} / {L1}", "Undo last pair", "Скасувати останню пару"),
+        HelpControl::same_key("{R1}", "Solvable shuffle", "Перемішати залишок плиток"),
+        HelpControl::same_key("{MENU} / {START}", "Game menu", "Ігрове меню"),
     ],
     rules_en: &[
         "Match identical free tiles with no tile above and an open left or right edge.",
@@ -109,7 +110,7 @@ pub struct MahjongApp {
     pub menu_sel: usize,
     pub menu_layout: LayoutKind,
     pub pop_anim: Option<PopAnim>,
-    pub help_modal: PluginHelpModal,
+    pub help_requested: bool,
     pub result_popup: NativeConfirmPopup,
     pub uk_locale: bool,
     popup_kind: MahjongPopupKind,
@@ -144,7 +145,7 @@ impl MahjongApp {
             menu_sel: 0,
             menu_layout: layout,
             pop_anim: None,
-            help_modal: PluginHelpModal::new(),
+            help_requested: false,
             result_popup: NativeConfirmPopup::new(),
             uk_locale: false,
             popup_kind: MahjongPopupKind::None,
@@ -325,7 +326,7 @@ impl MahjongApp {
         self.sec_accum_ms = 0;
         self.menu_open = false;
         self.pop_anim = None;
-        self.help_modal.close();
+        self.help_requested = false;
         self.close_popup();
         self.undo_stack.clear();
         self.open_pairs = open_matching_pairs(&self.coords, &self.tiles, &self.present);
@@ -437,10 +438,15 @@ impl MahjongApp {
     }
 
     pub fn suspend_to_menu(&mut self) -> StepOutcome {
-        if !self.help_modal.open && !self.result_popup.open && !self.menu_open {
+        if !self.result_popup.open && !self.menu_open {
             self.open_menu();
         }
         StepOutcome::StateMutated
+    }
+
+    #[inline]
+    pub fn take_help_request(&mut self) -> bool {
+        core::mem::take(&mut self.help_requested)
     }
 
     #[inline]
@@ -471,16 +477,6 @@ impl MahjongApp {
                 pop.rem_ms -= dt_ms;
                 self.pop_anim = Some(pop);
             }
-        }
-
-        if self.help_modal.open {
-            if menu_requested {
-                self.help_modal.close();
-            } else {
-                self.help_modal
-                    .handle_input(pressed, &MAHJONG_HELP, self.uk_locale);
-            }
-            return StepOutcome::Continue;
         }
 
         if self.menu_open {
@@ -690,8 +686,7 @@ impl MahjongApp {
                 }
             }
             MenuAction::Help => {
-                self.menu_open = false;
-                self.help_modal.open();
+                self.help_requested = true;
                 StepOutcome::Continue
             }
             MenuAction::Exit => StepOutcome::Exit,
@@ -700,7 +695,7 @@ impl MahjongApp {
 
     #[inline]
     pub fn is_menu_open(&self) -> bool {
-        self.menu_open && !self.help_modal.open
+        self.menu_open
     }
 
     pub fn set_menu_sel(&mut self, sel: usize) {
@@ -711,7 +706,7 @@ impl MahjongApp {
     }
 
     pub fn native_menu(&self, uk: bool) -> Option<NativeMenuDesc> {
-        if !self.menu_open || self.help_modal.open {
+        if !self.menu_open {
             return None;
         }
         let items = self.menu_items();
@@ -870,7 +865,7 @@ impl MahjongApp {
             menu_sel: if has_unfinished { 0 } else { 1 },
             menu_layout: layout,
             pop_anim: None,
-            help_modal: PluginHelpModal::new(),
+            help_requested: false,
             result_popup: NativeConfirmPopup::new(),
             uk_locale: false,
             popup_kind: MahjongPopupKind::None,
@@ -932,7 +927,7 @@ pub fn run_mahjong(ctx: &mut HostContext<'_>, _file: Option<&Path>) -> i32 {
                 MenuDirOutcome::Activated { index, dir } => {
                     if items_snapshot.get(index) == Some(&MenuAction::Help) && dir >= 0 {
                         app.set_menu_sel(index);
-                        if run_help_modal(ctx, &MAHJONG_HELP) {
+                        if open_help_content(ctx, &MAHJONG_HELP) {
                             let _ = ctx.save_plugin_data(PLUGIN_ID, SAVE_KEY, &app.serialize());
                             return 0;
                         }
@@ -981,11 +976,7 @@ pub fn run_mahjong(ctx: &mut HostContext<'_>, _file: Option<&Path>) -> i32 {
         audio.sync_from_host(ctx, now_ms);
         let uk = ctx.is_ukrainian();
         app.set_uk(uk);
-        let hdr_title = if app.help_modal.open {
-            MAHJONG_HELP.header_title(uk)
-        } else {
-            ctx.tr("Mahjong", "Маджонг").to_string()
-        };
+        let hdr_title = ctx.tr("Mahjong", "Маджонг").to_string();
         let t = begin_screen(ctx, &hdr_title);
         app.render(ctx, t, &audio, &mut cache, now_ms, uk);
         ctx.present();

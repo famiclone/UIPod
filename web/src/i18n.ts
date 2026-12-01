@@ -66,9 +66,9 @@ export const STRINGS: Record<Lang, Record<string, string>> = {
     f_android_title: 'Android Handheld Port (arm64-v8a)',
     f_android_desc:
       'Native APK for Android 8.0+ retro handhelds (Retroid, Odin, Anbernic, Ayaneo) with responsive multi-aspect framing, screen-off background playback, hardware video with .srt subtitles, and gamepad + volume rocker sync.',
-    f_viz_title: '10 Four-Shade Visualizers',
+    f_viz_title: '11 Four-Shade Visualizers',
     f_viz_desc:
-      'Audio-reactive presets synced to output latency: Cassette Deck, Analog Stereo VU Meter, Sonic Vortex, Phosphor Scope, Spectrum Matrix, Cyber Horizon, Liquid Metal, Chladni Plate, Star Warp, and LCD Plasma.',
+      'Audio-reactive presets synced to output latency: DVD Bounce, Cassette Deck, Analog Stereo VU Meter, Sonic Vortex, Phosphor Scope, Spectrum Matrix, Cyber Horizon, Liquid Metal, Chladni Plate, Star Warp, and LCD Plasma.',
     f_lib_title: 'Unified Library, Chiptunes & Scrobbling',
     f_lib_desc:
       'SD file manager, live playback queue & playlists, unified Local + Navidrome + Jellyfin library with offline downloads, .nsf NES chiptunes, .gsf GBA audio, MIDI with custom SoundFonts, video .srt subtitles, and concurrent Last.fm & ListenBrainz scrobbling.',
@@ -153,9 +153,9 @@ export const STRINGS: Record<Lang, Record<string, string>> = {
     f_android_title: 'Нативний порт на Android (arm64-v8a)',
     f_android_desc:
       'Нативний APK для Android 8.0+ консолей (Retroid, Odin, Anbernic, Ayaneo): адаптивне кадрування, фонове відтворення з вимкненим екраном, апаратне відео з .srt субтитрами та синхронізація кнопок гучності й геймпада.',
-    f_viz_title: '10 чотиривідтінкових візуалізаторів',
+    f_viz_title: '11 чотиривідтінкових візуалізаторів',
     f_viz_desc:
-      'Аудіореактивні пресети із синхронізацією затримки: Касетна дека, Стерео VU-метр, Звуковий вихор, Осцилограф, Спектр-матриця, Кібер-горизонт, Рідкий метал, Хладні-резонанс, Зоряний стрибок та LCD Плазма.',
+      'Аудіореактивні пресети із синхронізацією затримки: Заставка (DVD Bounce), Касетна дека, Стерео VU-метр, Звуковий вихор, Осцилограф, Спектр-матриця, Кібер-горизонт, Рідкий метал, Хладні-резонанс, Зоряний стрибок та LCD Плазма.',
     f_lib_title: 'Бібліотека, чіптюн і скроблінг',
     f_lib_desc:
       'Файловий менеджер, жива черга відтворення та плейлисти, єдина бібліотека Local + Navidrome + Jellyfin з офлайн-завантаженнями, .nsf NES-чіптюн, .gsf GBA-аудіо, MIDI з власними SoundFont, .srt субтитри у відео та одночасний скроблінг Last.fm і ListenBrainz.',

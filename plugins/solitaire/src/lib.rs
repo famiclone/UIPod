@@ -4,6 +4,7 @@
 pub mod cards;
 pub mod klondike;
 pub mod render;
+pub mod sprites;
 pub mod tripeaks;
 
 use std::path::Path;
@@ -12,8 +13,8 @@ use uipod_plugin_sdk::puzzle_kit::{
     fmt_clock_sec, HudAudioState, KeyRepeat, NativeMenuDesc, NativeMenuRow, PluginCanvas,
 };
 use uipod_plugin_sdk::ui::{
-    begin_screen, label_continue, label_exit, label_help, label_new_game, run_help_modal,
-    HelpControl, NativeConfirmPopup, PluginHelpContent, PluginHelpModal, PopupAction,
+    begin_screen, label_continue, label_exit, label_help, label_new_game, open_help_content,
+    HelpControl, NativeConfirmPopup, PluginHelpContent, PopupAction,
 };
 use uipod_plugin_sdk::{btn, HostContext, MenuDirOutcome, MenuItem, PluginTheme};
 
@@ -30,11 +31,12 @@ pub const SOLITAIRE_HELP: PluginHelpContent = PluginHelpContent {
     title_en: "Solitaire",
     title_uk: "Пасьянс",
     controls: &[
-        HelpControl::new("D-Pad", "Хрестовина", "Navigate piles & cards", "Навігація між картами"),
-        HelpControl::same_key("A", "Pick / Place / Draw card", "Взяти / Покласти / З колоди"),
-        HelpControl::same_key("X", "Smart Auto-Move / Draw stock", "Авто-хід / Карта з колоди"),
-        HelpControl::new("Y / L1", "Y / L1", "Undo last move", "Скасувати останній хід"),
-        HelpControl::same_key("R1", "Auto-Complete (Klondike)", "Автозбір (Косинка)"),
+        HelpControl::same_key("{DPAD}", "Navigate piles & cards", "Навігація між картами"),
+        HelpControl::same_key("{A}", "Pick / Place / Draw card", "Взяти / Покласти / З колоди"),
+        HelpControl::same_key("{X}", "Smart Auto-Move / Draw stock", "Авто-хід / Карта з колоди"),
+        HelpControl::same_key("{Y} / {L1}", "Undo last move", "Скасувати останній хід"),
+        HelpControl::same_key("{R1}", "Auto-Complete (Klondike)", "Автозбір (Косинка)"),
+        HelpControl::same_key("{MENU} / {START}", "Game menu", "Ігрове меню"),
     ],
     rules_en: &[
         "Klondike: Build descending alternating-color stacks and ascending suit foundations.",
@@ -116,7 +118,7 @@ pub struct SolitaireSuite {
     pub high_scores: [u32; 3],
     pub elapsed_sec: u32,
     pub modal: SolitaireModal,
-    pub help_modal: PluginHelpModal,
+    pub help_requested: bool,
     pub result_popup: NativeConfirmPopup,
     pub uk_locale: bool,
     popup_kind: SolitairePopupKind,
@@ -136,7 +138,7 @@ impl SolitaireSuite {
             high_scores: [0; 3],
             elapsed_sec: 0,
             modal: SolitaireModal::None,
-            help_modal: PluginHelpModal::new(),
+            help_requested: false,
             result_popup: NativeConfirmPopup::new(),
             uk_locale: false,
             popup_kind: SolitairePopupKind::None,
@@ -275,7 +277,7 @@ impl SolitaireSuite {
         self.sec_accum_ms = 0;
         self.autocomp_accum_ms = 0;
         self.modal = SolitaireModal::None;
-        self.help_modal.close();
+        self.help_requested = false;
         self.result_popup.close();
         self.popup_kind = SolitairePopupKind::None;
         self.popup_dismissed = false;
@@ -325,13 +327,15 @@ impl SolitaireSuite {
     pub fn suspend_to_menu(&mut self) -> StepOutcome {
         self.klondike.autocompleting = false;
         self.klondike.grabbed = None;
-        if !self.help_modal.open
-            && !self.result_popup.open
-            && self.modal == SolitaireModal::None
-        {
+        if !self.result_popup.open && self.modal == SolitaireModal::None {
             self.modal = self.default_menu_state();
         }
         StepOutcome::StateMutated
+    }
+
+    #[inline]
+    pub fn take_help_request(&mut self) -> bool {
+        core::mem::take(&mut self.help_requested)
     }
 
     #[inline]
@@ -358,16 +362,6 @@ impl SolitaireSuite {
         self.klondike.shake_ms = self.klondike.shake_ms.saturating_sub(dt_ms);
         self.tripeaks.shake_ms = self.tripeaks.shake_ms.saturating_sub(dt_ms);
         self.tripeaks.banner_ms = self.tripeaks.banner_ms.saturating_sub(dt_ms);
-
-        if self.help_modal.open {
-            if menu_requested {
-                self.help_modal.close();
-            } else {
-                self.help_modal
-                    .handle_input(pressed, &SOLITAIRE_HELP, self.uk_locale);
-            }
-            return StepOutcome::Continue;
-        }
 
         // Modal handling
         if self.modal != SolitaireModal::None {
@@ -656,8 +650,7 @@ impl SolitaireSuite {
                     }
                 }
                 3 => {
-                    self.modal = SolitaireModal::None;
-                    self.help_modal.open();
+                    self.help_requested = true;
                     StepOutcome::Continue
                 }
                 _ => StepOutcome::Exit,
@@ -674,7 +667,7 @@ impl SolitaireSuite {
 
     #[inline]
     pub fn is_menu_open(&self) -> bool {
-        self.modal != SolitaireModal::None && !self.help_modal.open
+        self.modal != SolitaireModal::None
     }
 
     pub fn set_menu_sel(&mut self, sel: usize) {
@@ -686,9 +679,6 @@ impl SolitaireSuite {
     }
 
     pub fn native_menu(&self, uk: bool) -> Option<NativeMenuDesc> {
-        if self.help_modal.open {
-            return None;
-        }
         match self.modal {
             SolitaireModal::None => None,
             SolitaireModal::Pause { sel } => Some(NativeMenuDesc {
@@ -787,7 +777,7 @@ impl SolitaireSuite {
             high_scores: [hs0, hs1, hs2],
             elapsed_sec,
             modal: SolitaireModal::None,
-            help_modal: PluginHelpModal::new(),
+            help_requested: false,
             result_popup: NativeConfirmPopup::new(),
             uk_locale: false,
             popup_kind: SolitairePopupKind::None,
@@ -832,7 +822,7 @@ pub fn run_solitaire(ctx: &mut HostContext<'_>, _file: Option<&Path>) -> i32 {
                 MenuDirOutcome::Activated { index, dir } => {
                     if matches!(suite.modal, SolitaireModal::Pause { .. }) && index == 3 && dir >= 0 {
                         suite.set_menu_sel(3);
-                        if run_help_modal(ctx, &SOLITAIRE_HELP) {
+                        if open_help_content(ctx, &SOLITAIRE_HELP) {
                             let _ = ctx.save_plugin_data(PLUGIN_ID, SAVE_KEY, &suite.serialize());
                             return 0;
                         }
@@ -881,11 +871,7 @@ pub fn run_solitaire(ctx: &mut HostContext<'_>, _file: Option<&Path>) -> i32 {
         audio.sync_from_host(ctx, now_ms);
         let uk = ctx.is_ukrainian();
         suite.set_uk(uk);
-        let hdr_title = if suite.help_modal.open {
-            SOLITAIRE_HELP.header_title(uk)
-        } else {
-            ctx.tr("Solitaire", "Пасьянс").to_string()
-        };
+        let hdr_title = ctx.tr("Solitaire", "Пасьянс").to_string();
         let t = begin_screen(ctx, &hdr_title);
         suite.render(ctx, t, &audio, &mut cache, now_ms, uk);
         ctx.present();

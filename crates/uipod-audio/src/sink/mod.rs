@@ -240,6 +240,13 @@ pub fn quantize_f32_to_s16_dithered(
         *rng_state
     };
     for i in 0..frames {
+        let in_l = src_interleaved[i * 2];
+        let in_r = src_interleaved[i * 2 + 1];
+        if (gain_l == 0.0 && gain_r == 0.0) || (in_l == 0.0 && in_r == 0.0) {
+            dst_interleaved[i * 2] = 0;
+            dst_interleaved[i * 2 + 1] = 0;
+            continue;
+        }
         rng ^= rng << 13;
         rng ^= rng >> 17;
         rng ^= rng << 5;
@@ -247,12 +254,20 @@ pub fn quantize_f32_to_s16_dithered(
         let r2 = ((rng >> 16) as f32) * (1.0 / 65_535.0);
         let tpdf = (r1 - r2) * 0.5; // [-0.5, +0.5] LSB triangular PDF dither
 
-        let sl = (src_interleaved[i * 2] * gain_l * 32_767.0 + tpdf)
-            .round()
-            .clamp(-32_768.0, 32_767.0) as i16;
-        let sr = (src_interleaved[i * 2 + 1] * gain_r * 32_767.0 - tpdf)
-            .round()
-            .clamp(-32_768.0, 32_767.0) as i16;
+        let sl = if gain_l == 0.0 || in_l == 0.0 {
+            0
+        } else {
+            (in_l * gain_l * 32_767.0 + tpdf)
+                .round()
+                .clamp(-32_768.0, 32_767.0) as i16
+        };
+        let sr = if gain_r == 0.0 || in_r == 0.0 {
+            0
+        } else {
+            (in_r * gain_r * 32_767.0 - tpdf)
+                .round()
+                .clamp(-32_768.0, 32_767.0) as i16
+        };
         dst_interleaved[i * 2] = sl;
         dst_interleaved[i * 2 + 1] = sr;
     }

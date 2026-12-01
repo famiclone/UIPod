@@ -29,50 +29,20 @@ const PULSAR_HELP: PluginHelpContent = PluginHelpContent {
     title_en: "Pulsar Vanguard — Help",
     title_uk: "Pulsar Vanguard — Довідка",
     controls: &[
-        HelpControl {
-            key_en: "Left / Right",
-            key_uk: "Вліво / Вправо",
-            action_en: "Pilot starfighter",
-            action_uk: "Керування зорельотом",
-        },
-        HelpControl {
-            key_en: "Hold A",
-            key_uk: "Утрим. A",
-            action_en: "1/8 Focus Vulcan stream",
-            action_uk: "1/8 Вулкан-фокус",
-        },
-        HelpControl {
-            key_en: "Y",
-            key_uk: "Y",
-            action_en: "Switch primary Auto-Weapon",
-            action_uk: "Змінити основну авто-зброю",
-        },
-        HelpControl {
-            key_en: "B / X",
-            key_uk: "B / X",
-            action_en: "Phase Roll dash dodge",
-            action_uk: "Фазовий ривок ухилення",
-        },
-        HelpControl {
-            key_en: "L2 / R2",
-            key_uk: "L2 / R2",
-            action_en: "Previous / Next track",
-            action_uk: "Попередній / Наступний трек",
-        },
-        HelpControl {
-            key_en: "Start / Menu",
-            key_uk: "Start / Menu",
-            action_en: "System menu & sync",
-            action_uk: "Системне меню та синхр.",
-        },
+        HelpControl::same_key("{LEFT} / {RIGHT}", "Pilot starfighter", "Керування зорельотом"),
+        HelpControl::new("Hold {A}", "Утрим. {A}", "1/8 Focus Vulcan stream", "1/8 Вулкан-фокус"),
+        HelpControl::same_key("{Y}", "Switch primary Auto-Weapon", "Змінити основну авто-зброю"),
+        HelpControl::same_key("{B} / {X}", "Phase Roll dash dodge", "Фазовий ривок ухилення"),
+        HelpControl::same_key("{L2} / {R2}", "Previous / Next track", "Попередній / Наступний трек"),
+        HelpControl::same_key("{START} / {MENU}", "System menu & sync", "Системне меню та синхр."),
     ],
     rules_en: &[
         "Weapons fire automatically in lockstep with the active track's musical bar.",
-        "Clear alien formations and Dreadnought bosses; dodge enemy fire with Phase Roll.",
+        "Clear alien formations and Dreadnought bosses; dodge enemy fire with {B} or {X}.",
     ],
     rules_uk: &[
         "Зброя стріляє автоматично синхронно з музичним тактом треку.",
-        "Знищуйте хвилі флоту й босів Дредноутів, ухиляючись фазовим ривком.",
+        "Знищуйте хвилі флоту й босів Дредноутів, ухиляючись ривком {B} або {X}.",
     ],
 };
 

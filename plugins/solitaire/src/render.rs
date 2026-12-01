@@ -1,6 +1,6 @@
-//! Declarative `SolitaireLayoutSpec` and centered 4-shade vector + custom pixel-pip card renderer
+//! Declarative `SolitaireLayoutSpec` and centered 4-shade vector + `cards_*.svg` card renderer
 //! for `Solitaire` (`Klondike Draw 1/3` & `TriPeaks`), using `sdk::ui` system header, status strip,
-//! `NativeToastPopup`, `NativeConfirmPopup`, and `PluginHelpModal`.
+//! `NativeToastPopup`, and `NativeConfirmPopup`.
 
 use uipod_plugin_sdk::puzzle_kit::{
     fmt_clock_sec, rgb_to_rgba, theme_hash, HudAudioState, PluginCanvas,
@@ -12,8 +12,13 @@ use uipod_plugin_sdk::{FontWeight, PluginTheme, TextAlign};
 
 use crate::cards::{Card, Suit};
 use crate::klondike::{GrabSource, KlondikeCursor, KlondikeGame};
+use crate::sprites::{
+    solitaire_sprite_bank, PipVariant, CENTER_PIP_KL_DIM, CENTER_PIP_KL_PIXELS, CENTER_PIP_TP_DIM,
+    CENTER_PIP_TP_PIXELS, CORNER_PIP_DIM, CORNER_PIP_PIXELS, FOUNDATION_PIP_DIM,
+    FOUNDATION_PIP_PIXELS,
+};
 use crate::tripeaks::{TriPeaksCursor, TriPeaksGame, PYRAMID_COUNT, PYRAMID_SLOTS};
-use crate::{SolitaireMode, SolitaireSuite, SOLITAIRE_HELP};
+use crate::{SolitaireMode, SolitaireSuite};
 
 pub struct SolitaireLayoutSpec {
     // Klondike geometry (`1024x768`, centered: 7 * 108 + 6 * 26 = 912 -> left = 56, right = 56)
@@ -36,10 +41,11 @@ pub struct SolitaireLayoutSpec {
     pub tp_top_y: f32,
     pub tp_row_step_y: f32,
     pub tp_bottom_y: f32,
-    // Typography & pips
+    // Typography & 1:1 native SVG pips
     pub rank_fsz_kl: f32,
     pub rank_fsz_tp: f32,
     pub small_pip_sz: f32,
+    pub foundation_pip_sz: f32,
     pub center_pip_kl: f32,
     pub center_pip_tp: f32,
 }
@@ -67,90 +73,52 @@ pub const LAYOUT: SolitaireLayoutSpec = SolitaireLayoutSpec {
 
     rank_fsz_kl: 24.0,
     rank_fsz_tp: 22.0,
-    small_pip_sz: 15.0,
-    center_pip_kl: 45.0,
-    center_pip_tp: 38.0,
+    small_pip_sz: CORNER_PIP_DIM as f32,          // 20x20 1:1 corner pip
+    foundation_pip_sz: FOUNDATION_PIP_DIM as f32, // 36x36 1:1 foundation watermark
+    center_pip_kl: CENTER_PIP_KL_DIM as f32,      // 48x48 1:1 Klondike center emblem
+    center_pip_tp: CENTER_PIP_TP_DIM as f32,      // 40x40 1:1 TriPeaks center emblem
 };
 
-const PIP_DIM: u32 = 15;
-
-// 15x15 pixel templates: `.` = transparent, `#` = border/solid `fg`, `o` = light interior `fg1`, `+` = highlight `bg`
-const SPADE_ART: [&str; 15] = [
-    ".......#.......",
-    "......###......",
-    ".....#####.....",
-    "....#######....",
-    "...#########...",
-    "..###########..",
-    ".#############.",
-    ".#############.",
-    ".#############.",
-    "..####.#.####..",
-    "...##..#..##...",
-    "......###......",
-    ".....#####.....",
-    "....#######....",
-    "...............",
-];
-
-const CLUB_ART: [&str; 15] = [
-    ".....#####.....",
-    "....#######....",
-    "....#######....",
-    ".....#####.....",
-    "..###.###.###..",
-    ".#############.",
-    ".#############.",
-    ".#############.",
-    "..###.###.###..",
-    "......###......",
-    "......###......",
-    ".....#####.....",
-    "....#######....",
-    "...............",
-    "...............",
-];
-
-// Red suits use crisp 2px dark outline + light interior (`o` = fg1, `+` = bg) for unmistakable 4-shade polarity!
-const HEART_ART: [&str; 15] = [
-    "..####...####..",
-    ".######.######.",
-    "##++oo###oooo##",
-    "##+oooooooooo##",
-    "##ooooooooooo##",
-    "##ooooooooooo##",
-    ".##ooooooooo##.",
-    "..##ooooooo##..",
-    "...##ooooo##...",
-    "....##ooo##....",
-    ".....##o##.....",
-    "......###......",
-    ".......#.......",
-    "...............",
-    "...............",
-];
-
-const DIAMOND_ART: [&str; 15] = [
-    ".......#.......",
-    "......###......",
-    ".....##+##.....",
-    "....##+oo##....",
-    "...##+oooo##...",
-    "..##ooooooo##..",
-    ".##ooooooooo##.",
-    "##ooooooooooo##",
-    ".##ooooooooo##.",
-    "..##ooooooo##..",
-    "...##ooooo##...",
-    "....##ooo##....",
-    ".....##o##.....",
-    "......###......",
-    ".......#.......",
-];
+#[allow(clippy::too_many_arguments)]
+fn draw_card_rank(
+    c: &mut dyn PluginCanvas,
+    t: PluginTheme,
+    x: f32,
+    y: f32,
+    text: &str,
+    fsz: f32,
+    weight: FontWeight,
+    align: TextAlign,
+    red: bool,
+) {
+    if red {
+        // Outward `PAL_FG` contour + `PAL_BG` interior fill matching Red SVG suit polarity
+        const D: f32 = 1.5;
+        const DG: f32 = 1.1;
+        for (dx, dy) in [
+            (-D, 0.0),
+            (D, 0.0),
+            (0.0, -D),
+            (0.0, D),
+            (-DG, -DG),
+            (DG, -DG),
+            (-DG, DG),
+            (DG, DG),
+        ] {
+            c.draw_text(x + dx, y + dy, text, fsz, weight, align, t.fg);
+        }
+        c.draw_text(x, y, text, fsz, weight, align, t.bg);
+    } else {
+        c.draw_text(x, y, text, fsz, weight, align, t.fg);
+    }
+}
 
 pub struct SolitaireRenderCache {
     theme_key: u64,
-    pip_rgba: [[u8; (PIP_DIM * PIP_DIM * 4) as usize]; 4],
+    corner_rgba: [[u8; CORNER_PIP_PIXELS * 4]; 4],
+    foundation_rgba: [Vec<u8>; 4],
+    center_tp_rgba: [Vec<u8>; 4],
+    center_kl_rgba: [Vec<u8>; 4],
     back_w: u32,
     back_h: u32,
     back_rgba: Vec<u8>,
@@ -161,7 +129,10 @@ impl Default for SolitaireRenderCache {
     fn default() -> Self {
         Self {
             theme_key: 0,
-            pip_rgba: [[0; (PIP_DIM * PIP_DIM * 4) as usize]; 4],
+            corner_rgba: [[0; CORNER_PIP_PIXELS * 4]; 4],
+            foundation_rgba: std::array::from_fn(|_| vec![0u8; FOUNDATION_PIP_PIXELS * 4]),
+            center_tp_rgba: std::array::from_fn(|_| vec![0u8; CENTER_PIP_TP_PIXELS * 4]),
+            center_kl_rgba: std::array::from_fn(|_| vec![0u8; CENTER_PIP_KL_PIXELS * 4]),
             back_w: 44,
             back_h: 64,
             back_rgba: Vec::new(),
@@ -180,24 +151,19 @@ impl SolitaireRenderCache {
         let c_fg = rgb_to_rgba(t.fg, 255);
         let c_fg1 = rgb_to_rgba(t.fg1, 255);
         let c_fg2 = rgb_to_rgba(t.fg2, 255);
-        let c_bg = rgb_to_rgba(t.bg, 255);
 
-        let arts = [&SPADE_ART, &HEART_ART, &CLUB_ART, &DIAMOND_ART];
-        for (s_idx, art) in arts.iter().enumerate() {
-            let dst = &mut self.pip_rgba[s_idx];
-            dst.fill(0);
-            for (y, row) in art.iter().enumerate() {
-                for (x, ch) in row.bytes().enumerate() {
-                    let px = match ch {
-                        b'#' => c_fg,
-                        b'o' => c_fg1,
-                        b'+' => c_bg,
-                        _ => [0, 0, 0, 0],
-                    };
-                    let off = (y * (PIP_DIM as usize) + x) * 4;
-                    dst[off..off + 4].copy_from_slice(&px);
-                }
-            }
+        let bank = solitaire_sprite_bank();
+        for suit in Suit::ALL {
+            let si = suit as usize;
+            bank.resolve_rgba(PipVariant::Corner, suit, t, &mut self.corner_rgba[si]);
+            bank.resolve_rgba(
+                PipVariant::Foundation,
+                suit,
+                t,
+                &mut self.foundation_rgba[si],
+            );
+            bank.resolve_rgba(PipVariant::CenterTp, suit, t, &mut self.center_tp_rgba[si]);
+            bank.resolve_rgba(PipVariant::CenterKl, suit, t, &mut self.center_kl_rgba[si]);
         }
 
         // Woven diamond lattice back texture (`44 x 64`)
@@ -222,19 +188,28 @@ impl SolitaireRenderCache {
         }
     }
 
-    fn draw_pip(&self, c: &mut dyn PluginCanvas, suit: Suit, x: f32, y: f32, sz: f32) {
-        let key = 0x534F_4C50_0000_0000 ^ self.theme_key ^ ((suit as u64) << 8);
-        c.draw_rgba_image(
-            key,
-            PIP_DIM,
-            PIP_DIM,
-            &self.pip_rgba[suit as usize],
-            x,
-            y,
-            sz,
-            sz,
-            0.0,
-        );
+    fn draw_pip(
+        &self,
+        c: &mut dyn PluginCanvas,
+        variant: PipVariant,
+        suit: Suit,
+        x: f32,
+        y: f32,
+    ) {
+        let si = suit as usize;
+        let dim = variant.dim();
+        let sz = dim as f32;
+        let rgba: &[u8] = match variant {
+            PipVariant::Corner => &self.corner_rgba[si],
+            PipVariant::Foundation => &self.foundation_rgba[si],
+            PipVariant::CenterTp => &self.center_tp_rgba[si],
+            PipVariant::CenterKl => &self.center_kl_rgba[si],
+        };
+        let key = 0x534F_4C50_0000_0000
+            ^ self.theme_key
+            ^ ((variant as u64) << 12)
+            ^ ((suit as u64) << 8);
+        c.draw_rgba_image(key, dim, dim, rgba, x, y, sz, sz, 0.0);
     }
 
     fn draw_card_back(
@@ -295,51 +270,43 @@ impl SolitaireRenderCache {
         let fsz = if compact { l.rank_fsz_tp } else { l.rank_fsz_kl };
         let r_str = card.rank_str();
 
-        // Top-left rank: red cards get a crisp light-interior outlined pill so Red vs Black is unmistakable even in cascades!
-        if red {
-            let pill_w = if card.rank() == 10 { 38.0 } else { 28.0 };
-            let pill_h = 27.0;
-            c.fill_rect(x + 5.0, y + 4.0, pill_w, pill_h, 4.0, t.fg1);
-            c.stroke_rect(x + 5.0, y + 4.0, pill_w, pill_h, 4.0, 1.5, t.fg);
-            c.draw_text(
-                x + 5.0 + pill_w * 0.5,
-                y + 4.0 + pill_h * 0.5,
-                r_str,
-                (fsz - 1.0).max(22.0),
-                FontWeight::Bold,
-                TextAlign::Center,
-                t.fg,
-            );
-        } else {
-            c.draw_text(
-                x + 8.0,
-                y + 16.0,
-                r_str,
-                fsz,
-                FontWeight::Bold,
-                TextAlign::Left,
-                t.fg,
-            );
-        }
+        // Top-left corner rank: solid `PAL_FG` for Black, outward `PAL_FG` contour + `PAL_BG` fill for Red
+        draw_card_rank(
+            c,
+            t,
+            x + 9.0,
+            y + 16.0,
+            r_str,
+            fsz,
+            FontWeight::Bold,
+            TextAlign::Left,
+            red,
+        );
 
-        // Top-right small suit pip
+        // Top-right 1:1 SVG corner suit pip (`20x20`)
         let sp = l.small_pip_sz;
-        self.draw_pip(c, card.suit(), x + w - sp - 7.0, y + 7.0, sp);
+        self.draw_pip(
+            c,
+            PipVariant::Corner,
+            card.suit(),
+            (x + w - sp - 5.0).round(),
+            (y + 5.0).round(),
+        );
 
-        // Center large suit pip (or Royal court frame for J/Q/K)
-        let cp = if compact {
-            l.center_pip_tp
+        // Center large 1:1 SVG suit emblem (`48x48` Klondike / `40x40` TriPeaks) + Royal court frame
+        let (center_var, cp) = if compact {
+            (PipVariant::CenterTp, l.center_pip_tp)
         } else {
-            l.center_pip_kl
+            (PipVariant::CenterKl, l.center_pip_kl)
         };
         if card.rank() >= 11 {
             let inset_x = 12.0;
-            let inset_y = 32.0;
+            let inset_y = 31.0;
             c.stroke_rect(
                 x + inset_x,
                 y + inset_y,
                 w - inset_x * 2.0,
-                h - inset_y - 14.0,
+                h - inset_y - 28.0,
                 4.0,
                 1.5,
                 if red { t.fg1 } else { t.fg2 },
@@ -347,21 +314,23 @@ impl SolitaireRenderCache {
         }
         self.draw_pip(
             c,
+            center_var,
             card.suit(),
             (x + (w - cp) * 0.5).round(),
-            (y + (h - cp) * 0.5 + 8.0).round(),
-            cp,
+            (y + (h - cp) * 0.5 + 2.0).round(),
         );
 
         // Bottom-right rank echo
-        c.draw_text(
-            x + w - 8.0,
-            y + h - 15.0,
+        draw_card_rank(
+            c,
+            t,
+            x + w - 9.0,
+            y + h - 16.0,
             r_str,
             (fsz - 2.0).max(22.0),
-            FontWeight::SemiBold,
+            FontWeight::Bold,
             TextAlign::Right,
-            if red { t.fg2 } else { t.fg },
+            red,
         );
 
         // Optional TriPeaks playable `±1` corner tick
@@ -503,14 +472,23 @@ fn render_klondike(
         if let Some(&top) = g.foundations[f].last() {
             cache.draw_card_face(c, t, top, fx, fy, cw, ch, cr, false, false);
         } else {
-            draw_empty_slot(c, t, fx, fy, cw, ch, cr, Some("A"));
-            let sp = 18.0;
+            draw_empty_slot(c, t, fx, fy, cw, ch, cr, None);
+            c.draw_text(
+                fx + 10.0,
+                fy + 18.0,
+                "A",
+                l.rank_fsz_kl,
+                FontWeight::Bold,
+                TextAlign::Left,
+                t.fg1,
+            );
+            let fp = l.foundation_pip_sz;
             cache.draw_pip(
                 c,
+                PipVariant::Foundation,
                 Suit::ALL[f],
-                fx + (cw - sp) * 0.5,
-                fy + ch - 30.0,
-                sp,
+                (fx + (cw - fp) * 0.5).round(),
+                (fy + (ch - fp) * 0.5 + 6.0).round(),
             );
         }
         if matches!(g.grabbed, Some(GrabSource::Foundation(gf)) if gf == f) {
@@ -726,11 +704,6 @@ pub fn render_solitaire_suite(
     _now_ms: u64,
     uk: bool,
 ) {
-    if suite.help_modal.open {
-        suite.help_modal.draw(c, t, &SOLITAIRE_HELP, uk, audio.status);
-        return;
-    }
-
     cache.ensure_theme(t);
 
     c.fill_rect(

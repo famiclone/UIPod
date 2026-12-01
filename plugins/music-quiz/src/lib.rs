@@ -20,38 +20,18 @@ const MUSIC_QUIZ_HELP: PluginHelpContent = PluginHelpContent {
     title_en: "Music Quiz — Help",
     title_uk: "Вгадай мелодію — Довідка",
     controls: &[
-        HelpControl {
-            key_en: "Up / Down",
-            key_uk: "Вгору / Вниз",
-            action_en: "Select answer card",
-            action_uk: "Обрати варіант відповіді",
-        },
-        HelpControl {
-            key_en: "A",
-            key_uk: "A",
-            action_en: "Confirm answer / Next round",
-            action_uk: "Підтвердити / Далі",
-        },
-        HelpControl {
-            key_en: "X",
-            key_uk: "X",
-            action_en: "Play another snippet",
-            action_uk: "Інший уривок треку",
-        },
-        HelpControl {
-            key_en: "Start / Menu",
-            key_uk: "Start / Menu",
-            action_en: "Quiz options & timer",
-            action_uk: "Меню вікторини і таймер",
-        },
+        HelpControl::same_key("{UP} / {DOWN}", "Select answer card", "Обрати варіант відповіді"),
+        HelpControl::same_key("{A}", "Confirm answer / Next round", "Підтвердити / Далі"),
+        HelpControl::same_key("{X}", "Play another snippet", "Інший уривок треку"),
+        HelpControl::same_key("{START} / {MENU}", "Quiz options & timer", "Меню вікторини і таймер"),
     ],
     rules_en: &[
         "Listen to a random mid-song snippet from your queue or music library.",
-        "Pick the matching Artist — Title card before the round timer expires.",
+        "Pick the matching Artist — Title card with {A} before the round timer expires.",
     ],
     rules_uk: &[
         "Прослухайте випадковий уривок треку з черги або медіатеки.",
-        "Оберіть правильного Виконавця й Назву до завершення таймера раунду.",
+        "Підтвердіть правильного Виконавця й Назву кнопкою {A} до кінця таймера.",
     ],
 };
 
@@ -1694,6 +1674,10 @@ mod tests {
             })
         }
 
+        unsafe extern "C" fn m_open_tv(_: *const c_char, _: *const c_char) -> bool {
+            false
+        }
+
         let api = UIPodPluginApi {
             api_version: UIPOD_PLUGIN_API_VERSION,
             get_ticks_ms: m_ticks,
@@ -1750,6 +1734,7 @@ mod tests {
             dj_source_track_at: m_dj_at,
             queue_music_count: m_q_cnt,
             queue_music_at: m_q_at,
+            open_text_viewer: m_open_tv,
         };
 
         let tmp = std::env::temp_dir().join(format!("uipod_mquiz_e2e_{}", std::process::id()));

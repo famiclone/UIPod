@@ -17,10 +17,10 @@ use std::sync::mpsc;
 use std::thread;
 
 use uipod_ebook::{
-    error_document, fnv1a_book_key, save_bidx_atomic, wrap_footnote_lines, BookBackgroundWorker,
-    BookSession, BookmarkHint, DitheredImageCache, EbookError, FontMetricsTable, InlineStyle,
-    ProgressDisplay, ReaderFont, ReaderPrefs, ReadingMode, VisualItemKind, READER_FONT_SIZES,
-    READER_LINE_SPACINGS, READER_SPEC,
+    draw_inline_key_badge, error_document, fnv1a_book_key, save_bidx_atomic, wrap_footnote_lines,
+    BookBackgroundWorker, BookSession, BookmarkHint, DitheredImageCache, EbookError,
+    FontMetricsTable, InlineStyle, KeyBadgeSurface, ProgressDisplay, ReaderFont, ReaderPrefs,
+    ReadingMode, VisualItemKind, READER_FONT_SIZES, READER_LINE_SPACINGS, READER_SPEC,
 };
 use uipod_plugin_sdk::ui::{
     draw_popup_card_frame, show_context_menu_step, HelpControl, MenuDirOutcome, PluginHelpContent,
@@ -34,48 +34,13 @@ const TEXT_VIEWER_HELP: PluginHelpContent = PluginHelpContent {
     title_en: "Reader — Help",
     title_uk: "Читалка — Довідка",
     controls: &[
-        HelpControl {
-            key_en: "Left / Right",
-            key_uk: "Вліво / Вправо",
-            action_en: "Previous / Next page",
-            action_uk: "Попередня / Наступна стор.",
-        },
-        HelpControl {
-            key_en: "Up / Down",
-            key_uk: "Вгору / Вниз",
-            action_en: "Scroll text or footnote",
-            action_uk: "Прокрутка тексту або виноски",
-        },
-        HelpControl {
-            key_en: "Select",
-            key_uk: "Select",
-            action_en: "Toggle Pages / Scroll mode",
-            action_uk: "Режим Сторінки / Прокрутка",
-        },
-        HelpControl {
-            key_en: "A / X",
-            key_uk: "A / X",
-            action_en: "Open Footnote · Font Size",
-            action_uk: "Відкрити виноску · Розмір",
-        },
-        HelpControl {
-            key_en: "Menu / Hold A",
-            key_uk: "Menu / Утрим. A",
-            action_en: "Reader Options & Chapters",
-            action_uk: "Опції читалки та Розділи",
-        },
-        HelpControl {
-            key_en: "Start · L2 / R2",
-            key_uk: "Start · L2 / R2",
-            action_en: "Music Play/Pause · Track",
-            action_uk: "Музика Грати/Пауза · Трек",
-        },
-        HelpControl {
-            key_en: "B",
-            key_uk: "B",
-            action_en: "Save bookmark & Exit",
-            action_uk: "Зберегти закладку і вийти",
-        },
+        HelpControl::same_key("{LEFT} / {RIGHT}", "Previous / Next page", "Попередня / Наступна стор."),
+        HelpControl::same_key("{UP} / {DOWN}", "Scroll text or footnote", "Прокрутка тексту або виноски"),
+        HelpControl::same_key("{SELECT}", "Toggle Pages / Scroll mode", "Режим Сторінки / Прокрутка"),
+        HelpControl::same_key("{A} / {X}", "Open Footnote · Font Size", "Відкрити виноску · Розмір"),
+        HelpControl::new("{MENU} / Hold {A}", "{MENU} / Утрим. {A}", "Reader Options & Chapters", "Опції читалки та Розділи"),
+        HelpControl::same_key("{START} · {L2} / {R2}", "Music Play/Pause · Track", "Музика Грати/Пауза · Трек"),
+        HelpControl::same_key("{B}", "Save bookmark & Exit", "Зберегти закладку і вийти"),
     ],
     rules_en: &[
         "Reads .epub, .fb2, .fb2.zip, DRM-free .mobi, .md, .txt, and .lrc documents.",
@@ -93,33 +58,35 @@ fn default_guide_markdown(uk: bool) -> &'static str {
     if uk {
         "# Читалка електронних книг UIPod\n\
          \n\
-         Відкривайте файли **.epub**, **.fb2**, **.fb2.zip**, **.mobi** (без DRM), а також **.md**, **.txt**, **.lrc** та **.log** прямо з меню «Огляд» (Browse), натиснувши **A**[^fn1].\n\
+         Відкривайте файли **.epub**, **.fb2**, **.fb2.zip**, **.mobi** (без DRM), а також **.md**, **.txt**, **.lrc** та **.log** прямо з меню «Огляд» (Browse), натиснувши {A}[^fn1].\n\
          \n\
          ## Керування під час читання\n\
-         - **Вліво / Вправо** — попередня / наступна сторінка (або стрибок на екран у режимі прокрутки)\n\
-         - **Вгору / Вниз** — плавна прокрутка тексту або вибір виноски\n\
-         - **SELECT** — миттєве перемикання **Сторінки (↔)** / **Прокрутка (↕)** зі збереженням абзацу\n\
-         - **A** — відкрити виноску на поточній сторінці (**B** — закрити картку виноски)\n\
-         - **MENU / Утримання A** — опції читалки (**Розділи / Зміст**, Режим, **Шрифт (Geologica / Noto Serif)**, Розмір, Ховати UI, Індикатор прогресу)\n\
-         - **START** — Play / Pause музики у фоні\n\
-         - **L2 / R2** — попередній / наступний музичний трек\n\
-         - **B** — зберегти прогрес і вийти (утримання **B** — на Головну)\n\
+         - {LEFT} / {RIGHT} — попередня / наступна сторінка (або стрибок на екран у режимі прокрутки)\n\
+         - {UP} / {DOWN} — плавна прокрутка тексту або вибір виноски\n\
+         - {SELECT} — миттєве перемикання **Сторінки (↔)** / **Прокрутка (↕)** зі збереженням абзацу\n\
+         - {A} — відкрити виноску на поточній сторінці ({B} — закрити картку виноски)\n\
+         - {X} — перемкнути розмір шрифту\n\
+         - {MENU} / Утримання {A} — опції читалки (**Розділи / Зміст**, Режим, **Шрифт (Geologica / Noto Serif)**, Розмір, Ховати UI, Індикатор прогресу)\n\
+         - {START} — Play / Pause музики у фоні\n\
+         - {L2} / {R2} — попередній / наступний музичний трек\n\
+         - {B} — зберегти прогрес і вийти (утримання {B} — на Головну)\n\
          \n\
          [^fn1]: Демонстраційна виноска UIPod! У книгах .epub, .fb2 та .mobi виноски відкриваються у такій спливаючій картці без втрати місця читання."
     } else {
         "# UIPod E-Book & Document Reader\n\
          \n\
-         Open **.epub**, **.fb2**, **.fb2.zip**, DRM-free **.mobi**, **.md**, **.txt**, **.lrc**, and **.log** files directly from **Main -> Browse** by pressing **A**[^fn1].\n\
+         Open **.epub**, **.fb2**, **.fb2.zip**, DRM-free **.mobi**, **.md**, **.txt**, **.lrc**, and **.log** files directly from **Main -> Browse** by pressing {A}[^fn1].\n\
          \n\
          ## Reader Controls\n\
-         - **Left / Right** — Previous / Next page (or screen jump in Scroll mode)\n\
-         - **Up / Down** — Smooth vertical scroll or footnote focus\n\
-         - **SELECT** — Toggle **Paginated (↔)** vs **Infinite Scroll (↕)** at the exact same spot\n\
-         - **A** — Open visible **Footnote** popup card (**B** closes the card)\n\
-         - **MENU / Hold A** — **Reader Options** (**Chapters / TOC**, Reading Mode, **Font (Geologica / Noto Serif)**, Font Size, Hide UI, Progress Label, Help)\n\
-         - **START** — Toggle background music Play / Pause\n\
-         - **L2 / R2** — Previous / Next background music track\n\
-         - **B** — Save reading progress & exit (**Hold B** -> Main Menu)\n\
+         - {LEFT} / {RIGHT} — Previous / Next page (or screen jump in Scroll mode)\n\
+         - {UP} / {DOWN} — Smooth vertical scroll or footnote focus\n\
+         - {SELECT} — Toggle **Paginated (↔)** vs **Infinite Scroll (↕)** at the exact same spot\n\
+         - {A} — Open visible **Footnote** popup card ({B} closes the card)\n\
+         - {X} — Cycle font size\n\
+         - {MENU} / Hold {A} — **Reader Options** (**Chapters / TOC**, Reading Mode, **Font (Geologica / Noto Serif)**, Font Size, Hide UI, Progress Label, Help)\n\
+         - {START} — Toggle background music Play / Pause\n\
+         - {L2} / {R2} — Previous / Next background music track\n\
+         - {B} — Save reading progress & exit (Hold {B} -> Main Menu)\n\
          \n\
          [^fn1]: Sample UIPod interactive footnote! Footnotes in .epub, .fb2, and .mobi books open right here in a scrollable card without losing your reading spot."
     }
@@ -354,6 +321,9 @@ fn open_reader_options_menu(
         let Some(outcome) =
             show_context_menu_step(ctx, title, &items, &mut sel, 9, &TEXT_VIEWER_HELP)
         else {
+            // Reload reader prefs in case user adjusted font/size/mode inside Help's Text Viewer!
+            *prefs = load_prefs(ctx);
+            session.view.invalidate_layout();
             continue;
         };
         match outcome {
@@ -449,6 +419,45 @@ fn open_reader_options_menu(
                 _ => return true,
             },
         }
+    }
+}
+
+struct ReaderCanvasBadgeSurface<'a, 'b> {
+    ctx: &'a HostContext<'b>,
+}
+
+impl KeyBadgeSurface for ReaderCanvasBadgeSurface<'_, '_> {
+    fn badge_fill_rect(&mut self, x: f32, y: f32, w: f32, h: f32, radius: f32, rgb: u32) {
+        self.ctx.fill_rect(x, y, w, h, radius, rgb);
+    }
+
+    fn badge_stroke_rect(
+        &mut self,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        radius: f32,
+        stroke_w: f32,
+        rgb: u32,
+    ) {
+        self.ctx.stroke_rect(x, y, w, h, radius, stroke_w, rgb);
+    }
+
+    fn badge_draw_line(&mut self, x0: f32, y0: f32, x1: f32, y1: f32, thickness: f32, rgb: u32) {
+        self.ctx.draw_line(x0, y0, x1, y1, thickness, rgb);
+    }
+
+    fn badge_draw_centered_bold_label(
+        &mut self,
+        cx: f32,
+        cy: f32,
+        label: &str,
+        font_size: f32,
+        rgb: u32,
+    ) {
+        self.ctx
+            .draw_text(cx, cy, label, font_size, FontWeight::Bold, TextAlign::Center, rgb);
     }
 }
 
@@ -548,6 +557,18 @@ fn draw_visual_item(
                             t.fg,
                         );
                     }
+                } else if let Some(badge) = seg.key_badge {
+                    let mut surf = ReaderCanvasBadgeSurface { ctx };
+                    draw_inline_key_badge(
+                        &mut surf,
+                        badge,
+                        sx,
+                        cy,
+                        seg.font_size,
+                        item_h,
+                        t.fg1,
+                        t.fg,
+                    );
                 } else {
                     if seg.style == InlineStyle::Code && !*is_code {
                         let bh = (seg.font_size + 6.0).min(item_h - 2.0);

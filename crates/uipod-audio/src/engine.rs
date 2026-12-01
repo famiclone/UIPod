@@ -171,10 +171,12 @@ pub struct SharedEngineBridge {
     audible_queue_index: AtomicUsize,
     decode_eof: AtomicBool,
     deck_b_prefilled_track_id: AtomicU64,
+    deck_emitted_frames: AtomicU64,
 
     cmd_sent_seq: AtomicU64,
     cmd_done_seq: AtomicU64,
     decode_thread: Mutex<Option<Thread>>,
+    sink_thread: Mutex<Option<Thread>>,
     test_sync_mtx: Mutex<()>,
     test_sync_cv: Condvar,
     nsf_mute_state: Arc<AtomicU32>,
@@ -211,15 +213,17 @@ impl SharedEngineBridge {
             playing: AtomicBool::new(false),
             paused: AtomicBool::new(false),
             pause_tail_active: AtomicBool::new(false),
-            tape_motor_rate_bits: AtomicU32::new(1.0f32.to_bits()),
+            tape_motor_rate_bits: AtomicU32::new(0.0f32.to_bits()),
             buffering: AtomicBool::new(false),
             scrubbing_dir: AtomicI32::new(0),
             audible_queue_index: AtomicUsize::new(0),
             decode_eof: AtomicBool::new(true),
             deck_b_prefilled_track_id: AtomicU64::new(0),
+            deck_emitted_frames: AtomicU64::new(0),
             cmd_sent_seq: AtomicU64::new(0),
             cmd_done_seq: AtomicU64::new(0),
             decode_thread: Mutex::new(None),
+            sink_thread: Mutex::new(None),
             test_sync_mtx: Mutex::new(()),
             test_sync_cv: Condvar::new(),
             nsf_mute_state: Arc::new(AtomicU32::new(0)),
@@ -333,13 +337,17 @@ impl SharedEngineBridge {
     }
 
     #[inline]
-    pub fn is_audio_active(&self) -> bool {
+    pub fn is_transport_or_dj_active(&self) -> bool {
         (self.playing.load(Ordering::Acquire)
             && (!self.paused.load(Ordering::Acquire)
                 || self.pause_tail_active.load(Ordering::Acquire)))
             || self.scrubbing_dir.load(Ordering::Acquire) != 0
             || self.manual_dj_active.load(Ordering::Acquire)
-            || self.click_synth.is_active()
+    }
+
+    #[inline]
+    pub fn is_audio_active(&self) -> bool {
+        self.is_transport_or_dj_active() || self.click_synth.is_active()
     }
 
     #[inline]
@@ -363,6 +371,21 @@ impl SharedEngineBridge {
     #[inline]
     pub fn wake_decode_worker(&self) {
         if let Ok(g) = self.decode_thread.try_lock() {
+            if let Some(ref th) = *g {
+                th.unpark();
+            }
+        }
+    }
+
+    pub fn register_sink_thread(&self, th: Thread) {
+        if let Ok(mut g) = self.sink_thread.lock() {
+            *g = Some(th);
+        }
+    }
+
+    #[inline]
+    pub fn wake_sink_worker(&self) {
+        if let Ok(g) = self.sink_thread.try_lock() {
             if let Some(ref th) = *g {
                 th.unpark();
             }
@@ -502,6 +525,11 @@ pub struct RenderCore {
     total_rendered_frames: u64,
     pause_cosine_phase: f32,
     pause_cosine_target: f32,
+    spindown_initiated_by_pause: bool,
+    tape_bypass_splice_pos: usize,
+    tape_bypass_splice_len: usize,
+    tape_bypass_prev_out: [f32; 2],
+    tape_bypass_delta: [f32; 2],
 
     // Pre-allocated fixed-size speaker-delay history ring (ZERO heap allocs on RT thread!)
     history: Box<[RenderedHistorySpan; RENDERED_HISTORY_CAP]>,
@@ -526,7 +554,8 @@ impl RenderCore {
         } else {
             None
         };
-        dsp.apply_config(&init_order.cfg, bands_ref, true);
+        dsp.apply_config_with_transport(&init_order.cfg, bands_ref, true, false, false);
+        dsp.tape.park_stopped();
         let epoch = bridge.ring.current_epoch();
         Self {
             bridge,
@@ -535,8 +564,13 @@ impl RenderCore {
             applied_transport_seq: init_transport.seq,
             last_epoch: epoch,
             total_rendered_frames: 0,
-            pause_cosine_phase: 1.0,
-            pause_cosine_target: 1.0,
+            pause_cosine_phase: 0.0,
+            pause_cosine_target: 0.0,
+            spindown_initiated_by_pause: false,
+            tape_bypass_splice_pos: 0,
+            tape_bypass_splice_len: 0,
+            tape_bypass_prev_out: [0.0; 2],
+            tape_bypass_delta: [0.0; 2],
             history: Box::new([RenderedHistorySpan::default(); RENDERED_HISTORY_CAP]),
             history_write: 0,
             history_count: 0,
@@ -544,6 +578,103 @@ impl RenderCore {
             varispeed_tag: None,
             varispeed_el_ms: 0.0,
             manual_dj_s16_scratch: Box::new([0i16; 4096 * 2]),
+        }
+    }
+
+    fn apply_transport_order(&mut self, t_ord: TransportOrder) {
+        match t_ord.action {
+            TransportAction::Stop => {
+                self.dsp.on_seek_or_stop();
+                self.dsp.tape.park_stopped();
+                self.spindown_initiated_by_pause = false;
+                self.tape_bypass_splice_len = 0;
+                self.tape_bypass_splice_pos = 0;
+                self.pause_cosine_phase = 0.0;
+                self.pause_cosine_target = 0.0;
+                self.bridge
+                    .pause_tail_active
+                    .store(false, Ordering::Release);
+            }
+            TransportAction::Play { spin_up_from_halt } => {
+                self.spindown_initiated_by_pause = false;
+                self.tape_bypass_splice_len = 0;
+                self.tape_bypass_splice_pos = 0;
+                self.pause_cosine_phase = 1.0;
+                self.pause_cosine_target = 1.0;
+                self.bridge
+                    .pause_tail_active
+                    .store(false, Ordering::Release);
+                if spin_up_from_halt && self.dsp.tape.is_pause_fx_active() {
+                    self.dsp.tape.begin_cold_start();
+                } else {
+                    self.dsp.tape.set_running_unity();
+                }
+            }
+            TransportAction::Pause { immediate_hard } => {
+                self.pause_cosine_target = 0.0;
+                if !immediate_hard && self.dsp.tape.begin_pause() {
+                    self.spindown_initiated_by_pause = true;
+                    self.pause_cosine_phase = 1.0;
+                } else {
+                    self.spindown_initiated_by_pause = false;
+                    self.dsp.tape.park_stopped();
+                    if immediate_hard {
+                        self.pause_cosine_phase = 0.0;
+                    }
+                }
+            }
+            TransportAction::Resume => {
+                self.spindown_initiated_by_pause = false;
+                self.tape_bypass_splice_len = 0;
+                self.tape_bypass_splice_pos = 0;
+                self.bridge
+                    .pause_tail_active
+                    .store(false, Ordering::Release);
+                self.pause_cosine_target = 1.0;
+                if self.dsp.tape.is_pause_fx_active() {
+                    self.pause_cosine_phase = 1.0;
+                    self.dsp.tape.begin_resume();
+                } else {
+                    self.dsp.tape.set_running_unity();
+                }
+            }
+        }
+        self.applied_transport_seq = t_ord.seq;
+    }
+
+    #[inline]
+    fn apply_tape_bypass_splice_in_place(&mut self, interleaved: &mut [f32]) {
+        if self.tape_bypass_splice_len == 0 {
+            return;
+        }
+        let frames = interleaved.len() / 2;
+        if frames == 0 {
+            return;
+        }
+        if self.tape_bypass_splice_pos == 0 {
+            self.tape_bypass_delta = [
+                self.tape_bypass_prev_out[0] - interleaved[0],
+                self.tape_bypass_prev_out[1] - interleaved[1],
+            ];
+        }
+        let total = self.tape_bypass_splice_len as f32;
+        for i in 0..frames {
+            if self.tape_bypass_splice_pos >= self.tape_bypass_splice_len {
+                self.tape_bypass_splice_len = 0;
+                self.tape_bypass_splice_pos = 0;
+                break;
+            }
+            let u = ((self.tape_bypass_splice_pos + 1) as f32) / total;
+            let keep = 0.5 * (1.0 + (std::f32::consts::PI * u).cos());
+            interleaved[i * 2] =
+                (interleaved[i * 2] + self.tape_bypass_delta[0] * keep).clamp(-1.0, 1.0);
+            interleaved[i * 2 + 1] =
+                (interleaved[i * 2 + 1] + self.tape_bypass_delta[1] * keep).clamp(-1.0, 1.0);
+            self.tape_bypass_splice_pos += 1;
+        }
+        if self.tape_bypass_splice_pos >= self.tape_bypass_splice_len {
+            self.tape_bypass_splice_len = 0;
+            self.tape_bypass_splice_pos = 0;
         }
     }
 
@@ -788,15 +919,56 @@ impl RenderCore {
         let sr = sink_sr.clamp(8_000, 192_000);
         self.dsp.set_sample_rate(sr);
 
-        // 1. Apply any live DSP / Scrubbing updates in < 1 callback (`sub-15 ms` response!)
+        let is_playing = self.bridge.playing.load(Ordering::Acquire);
+        let is_paused = self.bridge.paused.load(Ordering::Acquire);
+
+        // 1. Check atomic flush/seek epoch
+        let epoch = self.bridge.ring.current_epoch();
+        if epoch != self.last_epoch {
+            self.dsp.on_seek_or_stop();
+            self.varispeed_tag = None;
+            self.tape_bypass_splice_len = 0;
+            self.tape_bypass_splice_pos = 0;
+            if !is_playing || is_paused {
+                self.spindown_initiated_by_pause = false;
+                self.pause_cosine_phase = 0.0;
+                self.pause_cosine_target = 0.0;
+                self.dsp.tape.park_stopped();
+            }
+            self.last_epoch = epoch;
+        }
+
+        // 2. Coordinate TransportOrder and LiveDspOrder (`TransportState` is authoritative!)
+        let t_ord = self.bridge.transport_mailbox.read();
+        let has_new_transport = t_ord.seq != self.applied_transport_seq;
+        let pending_play_or_resume = has_new_transport
+            && matches!(
+                t_ord.action,
+                TransportAction::Play { .. } | TransportAction::Resume
+            );
+
+        if has_new_transport && !pending_play_or_resume {
+            self.apply_transport_order(t_ord);
+        }
+
         let ord = self.bridge.dsp_mailbox.read();
         if ord.seq != self.applied_dsp_seq {
+            let was_tape_active = self.dsp.tape.is_tape_active();
+            let prev_tape_out = self.dsp.tape.last_output_sample();
+            let prev_tape_seeded = !self.dsp.tape.needs_seed();
             let bands_ref = if ord.has_custom_bands {
                 Some(&ord.eq_bands)
             } else {
                 None
             };
-            self.dsp.apply_config(&ord.cfg, bands_ref, false);
+            let transport_playing_for_dsp = is_playing && !is_paused && !pending_play_or_resume;
+            self.dsp.apply_config_with_transport(
+                &ord.cfg,
+                bands_ref,
+                false,
+                transport_playing_for_dsp,
+                self.spindown_initiated_by_pause,
+            );
             self.dsp.tape.set_scrubbing_dir(ord.scrub_dir);
             self.dsp
                 .eq_spatial
@@ -804,61 +976,32 @@ impl RenderCore {
             self.dsp
                 .eq_spatial
                 .set_track_replaygain(ord.track_rg, ord.shuffle_active);
+
+            let now_tape_active = self.dsp.tape.is_tape_active();
+            let now_pause_fx = self.dsp.tape.is_pause_fx_active();
+
+            if was_tape_active && !now_tape_active && prev_tape_seeded {
+                // Click-free 5 ms continuity splice when clearing tape wow/flutter lookback delay
+                let splice_frames = ((0.005 * (sr as f32)).round() as usize).max(16);
+                self.tape_bypass_prev_out = [prev_tape_out.0, prev_tape_out.1];
+                self.tape_bypass_splice_pos = 0;
+                self.tape_bypass_splice_len = splice_frames;
+            }
+
+            if is_paused && self.spindown_initiated_by_pause && !now_pause_fx {
+                // Toggling Tape Mode / Pause FX OFF mid-SpinningDown finishes braking cleanly via
+                // the standard 5 ms raised-cosine fade to Stopped (0.0) without crawling!
+                self.spindown_initiated_by_pause = false;
+                self.dsp.tape.park_stopped();
+                self.pause_cosine_phase = 1.0;
+                self.pause_cosine_target = 0.0;
+            }
+
             self.applied_dsp_seq = ord.seq;
         }
 
-        // 2. Check atomic flush/seek epoch & transport motor orders
-        let epoch = self.bridge.ring.current_epoch();
-        if epoch != self.last_epoch {
-            self.dsp.on_seek_or_stop();
-            self.varispeed_tag = None;
-            self.last_epoch = epoch;
-        }
-
-        let t_ord = self.bridge.transport_mailbox.read();
-        if t_ord.seq != self.applied_transport_seq {
-            match t_ord.action {
-                TransportAction::Stop => {
-                    self.dsp.on_seek_or_stop();
-                    self.pause_cosine_phase = 0.0;
-                    self.pause_cosine_target = 0.0;
-                    self.bridge
-                        .pause_tail_active
-                        .store(false, Ordering::Release);
-                }
-                TransportAction::Play { spin_up_from_halt } => {
-                    self.pause_cosine_phase = 1.0;
-                    self.pause_cosine_target = 1.0;
-                    self.bridge
-                        .pause_tail_active
-                        .store(false, Ordering::Release);
-                    if spin_up_from_halt && self.dsp.tape.is_pause_fx_active() {
-                        self.dsp.tape.begin_cold_start();
-                    }
-                }
-                TransportAction::Pause { immediate_hard } => {
-                    if !immediate_hard && self.dsp.tape.begin_pause() {
-                        self.pause_cosine_phase = 1.0;
-                        self.pause_cosine_target = 1.0;
-                    } else {
-                        if self.dsp.tape.is_tape_active() {
-                            self.dsp.tape.park_stopped();
-                        }
-                        self.pause_cosine_target = 0.0;
-                    }
-                }
-                TransportAction::Resume => {
-                    self.bridge
-                        .pause_tail_active
-                        .store(false, Ordering::Release);
-                    self.pause_cosine_target = 1.0;
-                    if self.dsp.tape.is_pause_fx_active() {
-                        self.pause_cosine_phase = 1.0;
-                        self.dsp.tape.begin_resume();
-                    }
-                }
-            }
-            self.applied_transport_seq = t_ord.seq;
+        if pending_play_or_resume {
+            self.apply_transport_order(t_ord);
         }
 
         // 3. Direct lock-free Interactive Manual DJ attachment
@@ -891,17 +1034,20 @@ impl RenderCore {
             self.bridge
                 .viz_tap
                 .push_f32_pre_volume(out_interleaved, sr, out_delay_us, now_ms);
-            if self.dsp.config().menu_click {
+            if self.dsp.config().menu_click && self.bridge.click_synth.is_active() {
                 self.bridge.click_synth.mix_into_interleaved(out_interleaved);
             }
             self.total_rendered_frames += out_frames as u64;
             return;
         }
 
-        let is_playing = self.bridge.playing.load(Ordering::Acquire);
-        let is_paused = self.bridge.paused.load(Ordering::Acquire);
-
         if !is_playing {
+            self.spindown_initiated_by_pause = false;
+            self.tape_bypass_splice_len = 0;
+            self.tape_bypass_splice_pos = 0;
+            self.pause_cosine_phase = 0.0;
+            self.pause_cosine_target = 0.0;
+            self.dsp.tape.park_stopped();
             self.bridge
                 .pause_tail_active
                 .store(false, Ordering::Release);
@@ -910,7 +1056,7 @@ impl RenderCore {
             if self.dsp.tape.ff_sound_active() {
                 self.dsp.tape.apply_scrub_and_ff_motor_in_place(out_interleaved);
             }
-            if self.dsp.config().menu_click {
+            if self.dsp.config().menu_click && self.bridge.click_synth.is_active() {
                 self.bridge.click_synth.mix_into_interleaved(out_interleaved);
             }
             let mut cur_snap = self.bridge.audible_state.read();
@@ -920,24 +1066,31 @@ impl RenderCore {
             return;
         }
 
-        let tape_spindown_running =
-            is_paused && self.dsp.tape.is_pause_fx_active() && !self.dsp.tape.is_stopped_idle();
+        if is_paused {
+            self.pause_cosine_target = 0.0;
+        }
+
+        let tape_spindown_running = is_paused
+            && self.spindown_initiated_by_pause
+            && self.dsp.tape.is_pause_fx_active()
+            && !self.dsp.tape.is_stopped_idle();
         let cosine_fadeout_running =
             is_paused && !tape_spindown_running && self.pause_cosine_phase > 0.0;
 
         if is_paused && !tape_spindown_running && !cosine_fadeout_running {
+            self.spindown_initiated_by_pause = false;
+            self.tape_bypass_splice_len = 0;
+            self.tape_bypass_splice_pos = 0;
             self.bridge
                 .pause_tail_active
                 .store(false, Ordering::Release);
-            if self.dsp.tape.is_pause_fx_active() {
-                self.dsp.tape.park_stopped();
-            }
+            self.dsp.tape.park_stopped();
             self.bridge.store_tape_motor_rate(0.0);
             out_interleaved.fill(0.0);
             if self.dsp.tape.ff_sound_active() {
                 self.dsp.tape.apply_scrub_and_ff_motor_in_place(out_interleaved);
             }
-            if self.dsp.config().menu_click {
+            if self.dsp.config().menu_click && self.bridge.click_synth.is_active() {
                 self.bridge.click_synth.mix_into_interleaved(out_interleaved);
             }
             let mut cur_snap = self.bridge.audible_state.read();
@@ -1061,7 +1214,10 @@ impl RenderCore {
 
             if is_paused && self.dsp.tape.is_stopped_idle() {
                 let _ = self.dsp.tape.take_pause_completed();
+                self.spindown_initiated_by_pause = false;
+                self.dsp.tape.park_stopped();
                 self.pause_cosine_phase = 0.0;
+                self.pause_cosine_target = 0.0;
                 self.bridge
                     .pause_tail_active
                     .store(false, Ordering::Release);
@@ -1165,23 +1321,40 @@ impl RenderCore {
             // 5. Post-speed DSP (`EQ/Spatial` -> `TapeDeckFx` -> `StudioFxRack` -> `5 ms Scrub Mute / FF Motor`)
             self.dsp
                 .process_post_speed_in_place(&mut out_interleaved[..want_pull_frames * 2]);
-            if want_pull_frames < out_frames && self.dsp.tape.ff_sound_active() {
-                self.dsp
-                    .tape
-                    .apply_scrub_and_ff_motor_in_place(&mut out_interleaved[want_pull_frames * 2..]);
+            self.apply_tape_bypass_splice_in_place(&mut out_interleaved[..want_pull_frames * 2]);
+            if want_pull_frames < out_frames {
+                out_interleaved[want_pull_frames * 2..].fill(0.0);
+                if self.dsp.tape.ff_sound_active() {
+                    self.dsp
+                        .tape
+                        .apply_scrub_and_ff_motor_in_place(&mut out_interleaved[want_pull_frames * 2..]);
+                }
             }
 
             // Click-free `5 ms` raised-cosine pause/resume ramp when Tape Mode is OFF
-            if (self.pause_cosine_phase - self.pause_cosine_target).abs() > 1e-6 {
+            if self.pause_cosine_phase != self.pause_cosine_target {
                 for i in 0..want_pull_frames {
                     if self.pause_cosine_target < self.pause_cosine_phase {
-                        self.pause_cosine_phase = (self.pause_cosine_phase - cos_step).max(0.0);
+                        self.pause_cosine_phase =
+                            (self.pause_cosine_phase - cos_step).max(self.pause_cosine_target);
+                        if self.pause_cosine_phase <= self.pause_cosine_target + 1e-5 {
+                            self.pause_cosine_phase = self.pause_cosine_target;
+                        }
                     } else {
-                        self.pause_cosine_phase = (self.pause_cosine_phase + cos_step).min(1.0);
+                        self.pause_cosine_phase =
+                            (self.pause_cosine_phase + cos_step).min(self.pause_cosine_target);
+                        if self.pause_cosine_phase + 1e-5 >= self.pause_cosine_target {
+                            self.pause_cosine_phase = self.pause_cosine_target;
+                        }
                     }
                     let g = 0.5 * (1.0 - (std::f32::consts::PI * self.pause_cosine_phase).cos());
-                    out_interleaved[i * 2] *= g;
-                    out_interleaved[i * 2 + 1] *= g;
+                    if g <= 0.0 || self.pause_cosine_phase <= 0.0 {
+                        out_interleaved[i * 2] = 0.0;
+                        out_interleaved[i * 2 + 1] = 0.0;
+                    } else {
+                        out_interleaved[i * 2] *= g;
+                        out_interleaved[i * 2 + 1] *= g;
+                    }
                 }
                 if is_paused && self.pause_cosine_phase <= 0.0 {
                     self.pause_cosine_phase = 0.0;
@@ -1190,20 +1363,22 @@ impl RenderCore {
                         .store(false, Ordering::Release);
                 }
             } else if is_paused && self.pause_cosine_phase <= 0.0 {
+                self.pause_cosine_phase = 0.0;
                 self.bridge
                     .pause_tail_active
                     .store(false, Ordering::Release);
             }
         }
 
-        if self.bridge.ring.available_read_frames() < 2048
+        if (!is_paused || tape_spindown_running || cosine_fadeout_running)
+            && self.bridge.ring.available_read_frames() < 2048
             && !self.bridge.decode_eof.load(Ordering::Acquire)
         {
             self.bridge.wake_decode_worker();
         }
 
         let live_motor_rate = if is_paused
-            && (!self.dsp.tape.is_pause_fx_active() || self.dsp.tape.is_stopped_idle())
+            && (!tape_spindown_running || self.dsp.tape.is_stopped_idle())
         {
             0.0
         } else {
@@ -1252,7 +1427,7 @@ impl RenderCore {
             .viz_tap
             .push_f32_pre_volume(out_interleaved, sr, out_delay_us, now_ms);
 
-        if self.dsp.config().menu_click {
+        if self.dsp.config().menu_click && self.bridge.click_synth.is_active() {
             self.bridge.click_synth.mix_into_interleaved(out_interleaved);
         }
     }
@@ -1489,6 +1664,9 @@ impl DecodeWorker {
             deck.stream.seek_ms(start_ms);
             deck.emitted_frames = ((start_ms as u64) * (self.engine_sr as u64)) / 1000;
         }
+        self.bridge
+            .deck_emitted_frames
+            .store(deck.emitted_frames, Ordering::Release);
         let dur = deck.duration_ms;
         let sr = deck.sample_rate_hz;
         let br = deck.bitrate_kbps;
@@ -1792,6 +1970,9 @@ impl DecodeWorker {
         deck_a.prefill_f32.clear();
         deck_a.stream.seek_ms(clamped_ms);
         deck_a.emitted_frames = ((clamped_ms as u64) * (self.engine_sr as u64)) / 1000;
+        self.bridge
+            .deck_emitted_frames
+            .store(deck_a.emitted_frames, Ordering::Release);
         self.dj_mixer.on_seek(clamped_ms, deck_a.duration_ms);
 
         self.bridge.seek_anchor.write(SeekAnchorState {
@@ -2088,6 +2269,17 @@ impl DecodeWorker {
         if !self.bridge.playing.load(Ordering::Acquire) {
             return false;
         }
+        if self.bridge.paused.load(Ordering::Acquire) {
+            if !self.bridge.pause_tail_active.load(Ordering::Acquire) {
+                return false;
+            }
+            let tape_pause_fx =
+                self.dsp_cfg.fx_enabled && self.dsp_cfg.tape_enabled && self.dsp_cfg.tape_stop_start;
+            let needed_tail_frames = if tape_pause_fx { 4096 } else { 512 };
+            if self.bridge.ring.available_read_frames() >= needed_tail_frames {
+                return false;
+            }
+        }
         if self.bridge.ring.available_write_frames() < 128 {
             return false;
         }
@@ -2268,6 +2460,9 @@ impl DecodeWorker {
                 let start_ms =
                     ((a.emitted_frames as f64) * 1000.0) / (self.engine_sr as f64);
                 a.emitted_frames += got as u64;
+                self.bridge
+                    .deck_emitted_frames
+                    .store(a.emitted_frames, Ordering::Release);
                 FrameSpanTag {
                     epoch,
                     track_id: a.track.track_id,
@@ -2370,6 +2565,7 @@ impl DecodeWorker {
                 self.reset_dj_transition();
                 self.clear_deck_b();
                 self.deck_a = None;
+                self.bridge.deck_emitted_frames.store(0, Ordering::Release);
                 uipod_codecs::reset_nsf_runtime_session();
                 self.bridge.store_nsf_mute_mask(0);
                 if self.bridge.transport_seq.load(Ordering::Acquire) == transport_seq {
@@ -2533,8 +2729,19 @@ impl AudioEngine {
     }
 
     #[inline]
+    pub fn deck_emitted_frames(&self) -> u64 {
+        self.bridge.deck_emitted_frames.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub fn ring_read_frames(&self) -> u64 {
+        self.bridge.ring.total_read_frames()
+    }
+
+    #[inline]
     pub fn trigger_menu_click(&self) {
         self.bridge.click_synth.trigger();
+        self.bridge.wake_sink_worker();
     }
 
     pub fn set_queue(&self, tracks: Vec<QueueTrack>, shuffle_active: bool, repeat_mode: u8) {
@@ -2587,6 +2794,7 @@ impl AudioEngine {
         self.bridge.publish_transport_action(TransportAction::Play {
             spin_up_from_halt: was_halted,
         });
+        self.bridge.wake_sink_worker();
         self.send_cmd(AudioCmd::PlayIndex { index, start_ms });
     }
 
@@ -2608,6 +2816,7 @@ impl AudioEngine {
             self.bridge
                 .publish_transport_action(TransportAction::Resume);
         }
+        self.bridge.wake_sink_worker();
         self.send_cmd(AudioCmd::Resume);
     }
 
@@ -2687,6 +2896,9 @@ impl AudioEngine {
         self.bridge.mutate_dsp_order(|ord| {
             ord.scrub_dir = clamped;
         });
+        if clamped != 0 {
+            self.bridge.wake_sink_worker();
+        }
         self.send_cmd(AudioCmd::SetScrubbing { dir: clamped });
     }
 
@@ -2746,6 +2958,7 @@ impl AudioEngine {
             *slot = Some(Arc::clone(&core));
         }
         self.bridge.manual_dj_active.store(true, Ordering::Release);
+        self.bridge.wake_sink_worker();
         self.send_cmd(AudioCmd::AttachManualDj { core });
     }
 
@@ -2825,5 +3038,461 @@ impl Drop for AudioEngine {
             let _ = th.join();
         }
         self.sink.shutdown();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::sink::SinkGainController;
+    use std::f64::consts::PI;
+    use std::io::Write;
+    use std::path::PathBuf;
+
+    const TEST_SR: u32 = 48_000;
+    const QUANTUM_FRAMES: usize = 512;
+
+    struct TempWavFile(PathBuf);
+
+    impl Drop for TempWavFile {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+
+    fn write_440hz_stereo_wav(tag: &str, frames: usize, invert_right: bool) -> TempWavFile {
+        static SEQ: AtomicU64 = AtomicU64::new(1);
+        let id = SEQ.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!(
+            "uipod_tape_pause_spec_{tag}_{}_{id}.wav",
+            std::process::id()
+        ));
+        let channels = 2u16;
+        let bits_per_sample = 16u16;
+        let byte_rate = TEST_SR * (channels as u32) * (bits_per_sample as u32 / 8);
+        let block_align = channels * (bits_per_sample / 8);
+        let data_bytes = (frames * 4) as u32;
+        let mut buf = Vec::with_capacity(44 + data_bytes as usize);
+
+        buf.extend_from_slice(b"RIFF");
+        buf.extend_from_slice(&(36u32 + data_bytes).to_le_bytes());
+        buf.extend_from_slice(b"WAVEfmt ");
+        buf.extend_from_slice(&16u32.to_le_bytes());
+        buf.extend_from_slice(&1u16.to_le_bytes()); // PCM
+        buf.extend_from_slice(&channels.to_le_bytes());
+        buf.extend_from_slice(&TEST_SR.to_le_bytes());
+        buf.extend_from_slice(&byte_rate.to_le_bytes());
+        buf.extend_from_slice(&block_align.to_le_bytes());
+        buf.extend_from_slice(&bits_per_sample.to_le_bytes());
+        buf.extend_from_slice(b"data");
+        buf.extend_from_slice(&data_bytes.to_le_bytes());
+
+        let amp = 26_214.0f64; // ~0.80 FS
+        for i in 0..frames {
+            let s = (2.0 * PI * 440.0 * (i as f64) / (TEST_SR as f64)).sin() * amp;
+            let l = s.round().clamp(-32_768.0, 32_767.0) as i16;
+            let r = if invert_right { -l } else { l };
+            buf.extend_from_slice(&l.to_le_bytes());
+            buf.extend_from_slice(&r.to_le_bytes());
+        }
+
+        let mut f = std::fs::File::create(&path).expect("create temp wav");
+        f.write_all(&buf).expect("write temp wav");
+        TempWavFile(path)
+    }
+
+    fn clean_base_dsp() -> DspConfig {
+        let mut cfg = DspConfig::default();
+        cfg.fx_enabled = false;
+        cfg.tape_enabled = false;
+        cfg.eq_enabled = false;
+        cfg.hp35_low_shelf = 0;
+        cfg.menu_click = false;
+        cfg.rg_type = 0;
+        cfg.rg_noclip = false;
+        cfg
+    }
+
+    fn measure_zero_crossing_hz(interleaved: &[f32], ch: usize, sr: u32) -> f64 {
+        let frames = interleaved.len() / 2;
+        let mut crossings = Vec::new();
+        for i in 1..frames {
+            let y0 = interleaved[(i - 1) * 2 + ch] as f64;
+            let y1 = interleaved[i * 2 + ch] as f64;
+            if y0 <= 0.0 && y1 > 0.0 {
+                let frac = -y0 / (y1 - y0);
+                crossings.push((i - 1) as f64 + frac);
+            }
+        }
+        assert!(
+            crossings.len() >= 4,
+            "expected >= 4 upward zero crossings, got {}",
+            crossings.len()
+        );
+        let span_cycles = (crossings.len() - 1) as f64;
+        let span_frames = crossings.last().unwrap() - crossings.first().unwrap();
+        (span_cycles * (sr as f64)) / span_frames
+    }
+
+    fn measure_440hz_residual_db(interleaved: &[f32], ch: usize, sr: u32) -> f64 {
+        let n = interleaved.len() / 2;
+        assert!(n > 256);
+        // Project onto exact 440 Hz sin/cos basis via least-squares DFT bin to measure total
+        // harmonic + aliasing + buzzing residual (`THD+N`).
+        let mut sum_s = 0.0f64;
+        let mut sum_c = 0.0f64;
+        let mut ss = 0.0f64;
+        let mut cc = 0.0f64;
+        let mut sc = 0.0f64;
+        for i in 0..n {
+            let y = interleaved[i * 2 + ch] as f64;
+            let ph = 2.0 * PI * 440.0 * (i as f64) / (sr as f64);
+            let s = ph.sin();
+            let c = ph.cos();
+            sum_s += y * s;
+            sum_c += y * c;
+            ss += s * s;
+            cc += c * c;
+            sc += s * c;
+        }
+        let det = ss * cc - sc * sc;
+        let a_sin = (sum_s * cc - sum_c * sc) / det;
+        let a_cos = (sum_c * ss - sum_s * sc) / det;
+
+        let mut sig_pow = 0.0f64;
+        let mut err_pow = 0.0f64;
+        for i in 0..n {
+            let y = interleaved[i * 2 + ch] as f64;
+            let ph = 2.0 * PI * 440.0 * (i as f64) / (sr as f64);
+            let fit = a_sin * ph.sin() + a_cos * ph.cos();
+            let err = y - fit;
+            sig_pow += fit * fit;
+            err_pow += err * err;
+        }
+        assert!(sig_pow > 1e-6, "expected audible 440 Hz signal");
+        10.0 * (err_pow / sig_pow).max(1e-20).log10()
+    }
+
+    #[test]
+    fn test_1_pause_with_effects_off_and_tape_off_ramps_to_exact_bit_zero_and_halts_playhead() {
+        let wav = write_440hz_stereo_wav("t1", TEST_SR as usize * 6, false);
+        let (engine, sink) = AudioEngine::new_with_null_sink(TEST_SR, 0);
+
+        let cfg = clean_base_dsp();
+        engine.apply_dsp(cfg, None);
+        let mut trk = QueueTrack::from_path(1, wav.0.to_string_lossy().to_string());
+        trk.duration_ms = 6_000;
+        engine.set_queue(vec![trk], false, 0);
+        engine.play_index(0, 0);
+        engine.sync_commands();
+
+        let pre = sink.render_frames(QUANTUM_FRAMES * 8, QUANTUM_FRAMES);
+        let pre_peak = pre.iter().fold(0.0f32, |m, v| m.max(v.abs()));
+        assert!(pre_peak > 0.70, "expected active 440 Hz playback, got peak={pre_peak}");
+        assert!(engine.audible_state().is_playing);
+
+        // Call pause() with Effects = OFF & Tape Mode = OFF
+        engine.pause();
+        engine.sync_commands();
+
+        // Within <= 10 ms (`480` frames @ `48 kHz`), the 5 ms (`240`-frame) cosine fade must reach 0.0
+        let ramp_10ms = sink.render_frames(480, 240);
+        let ramp_peak = ramp_10ms.iter().fold(0.0f32, |m, v| m.max(v.abs()));
+        assert!(
+            ramp_peak <= pre_peak + 1e-3,
+            "pause ramp must never spike above steady peak: {ramp_peak} > {pre_peak}"
+        );
+        let tail_after_5ms = &ramp_10ms[240 * 2..];
+        let tail_max = tail_after_5ms.iter().fold(0.0f32, |m, v| m.max(v.abs()));
+        assert_eq!(
+            tail_max, 0.0,
+            "pause ramp must reach exact 0.0 within <= 10 ms (5 ms cosine fade)"
+        );
+
+        // Snapshot Deck & ring playheads once settled in Paused
+        let ring_pos_0 = engine.ring_read_frames();
+        let deck_pos_0 = engine.deck_emitted_frames();
+        let elapsed_0 = engine.audible_state().audible_elapsed_ms;
+
+        // Render 50 quanta (`50 * 512 = 25,600` frames) and also verify S16 TPDF quantizer output!
+        let mut gain_ctl = SinkGainController::new(TEST_SR);
+        gain_ctl.set_steady_gain_immediate(false, 0.95, 0.95);
+        let mut dither_rng = 0xA5A5_5A5Au32;
+        let mut q_f32 = vec![0.0f32; QUANTUM_FRAMES * 2];
+        let mut q_s16 = vec![0i16; QUANTUM_FRAMES * 2];
+
+        for q in 0..50 {
+            sink.render_callback_into(&mut q_f32);
+            let max_f32 = q_f32.iter().fold(0.0f32, |m, v| m.max(v.abs()));
+            assert_eq!(max_f32, 0.0, "quantum {q}: paused f32 output must be exact 0.0");
+
+            gain_ctl.quantize_f32_to_s16_with_envelope(&q_f32, &mut q_s16, &mut dither_rng);
+            let max_i16 = q_s16.iter().fold(0i32, |m, &v| m.max((v as i32).abs()));
+            assert_eq!(
+                max_i16, 0,
+                "quantum {q}: paused S16 output must bypass TPDF dither and be exact bit-zero"
+            );
+        }
+
+        assert!(!engine.audible_state().is_playing);
+        assert_eq!(engine.audible_state().status, PlaybackStatus::Paused);
+        assert_eq!(engine.tape_motor_rate(), 0.0);
+        assert_eq!(
+            engine.ring_read_frames() - ring_pos_0,
+            0,
+            "ring read cursor must advance by 0 frames while paused"
+        );
+        assert_eq!(
+            engine.deck_emitted_frames() - deck_pos_0,
+            0,
+            "Deck decode playhead must advance by 0 frames while paused"
+        );
+        assert_eq!(engine.audible_state().audible_elapsed_ms, elapsed_0);
+    }
+
+    #[test]
+    fn test_2_enable_tape_mode_while_paused_stays_paused_silent_then_resumes_spinning_up() {
+        let wav = write_440hz_stereo_wav("t2", TEST_SR as usize * 8, false);
+        let (engine, sink) = AudioEngine::new_with_null_sink(TEST_SR, 0);
+
+        let mut cfg = clean_base_dsp();
+        engine.apply_dsp(cfg, None);
+        let mut trk = QueueTrack::from_path(2, wav.0.to_string_lossy().to_string());
+        trk.duration_ms = 8_000;
+        engine.set_queue(vec![trk], false, 0);
+        engine.play_index(0, 0);
+        engine.sync_commands();
+
+        let _ = sink.render_frames(QUANTUM_FRAMES * 6, QUANTUM_FRAMES);
+        engine.pause();
+        engine.sync_commands();
+        let _ = sink.render_frames(QUANTUM_FRAMES * 2, QUANTUM_FRAMES);
+        assert!(!engine.audible_state().is_playing);
+
+        let ring_pos_before = engine.ring_read_frames();
+        let deck_pos_before = engine.deck_emitted_frames();
+        let elapsed_before = engine.audible_state().audible_elapsed_ms;
+
+        // Enable Effects = ON + Tape Mode = ON while Paused!
+        cfg.fx_enabled = true;
+        cfg.tape_enabled = true;
+        cfg.tape_stop_start = true;
+        cfg.tape_wow = 0;
+        cfg.tape_hiss = 0;
+        cfg.tape_crinkle = 0;
+        cfg.tape_sat = 0;
+        cfg.tape_hf_rolloff = 0;
+        engine.apply_dsp(cfg, None);
+        engine.sync_commands();
+
+        let mut q_f32 = vec![0.0f32; QUANTUM_FRAMES * 2];
+        for q in 0..20 {
+            sink.render_callback_into(&mut q_f32);
+            let max_abs = q_f32.iter().fold(0.0f32, |m, v| m.max(v.abs()));
+            assert_eq!(
+                max_abs, 0.0,
+                "quantum {q}: enabling Tape Mode while Paused MUST stay completely silent"
+            );
+            assert!(
+                !engine.audible_state().is_playing,
+                "quantum {q}: enabling Tape Mode while Paused MUST NOT unpause playback"
+            );
+            assert_eq!(engine.audible_state().status, PlaybackStatus::Paused);
+            assert_eq!(
+                engine.tape_motor_rate(),
+                0.0,
+                "quantum {q}: motor_rate must remain 0.0 while Paused"
+            );
+        }
+
+        assert_eq!(
+            engine.ring_read_frames() - ring_pos_before,
+            0,
+            "ring playhead must advance 0 frames when Tape Mode is toggled ON while Paused"
+        );
+        assert_eq!(
+            engine.deck_emitted_frames() - deck_pos_before,
+            0,
+            "Deck playhead must advance 0 frames when Tape Mode is toggled ON while Paused"
+        );
+        assert_eq!(engine.audible_state().audible_elapsed_ms, elapsed_before);
+
+        // Now call resume() -> SpinningUp must engage and ramp smoothly up to 440 Hz!
+        engine.resume();
+        engine.sync_commands();
+
+        let early_spinup = sink.render_frames(QUANTUM_FRAMES, QUANTUM_FRAMES);
+        let early_rate = engine.tape_motor_rate();
+        assert!(
+            early_rate > 0.10 && early_rate < 0.60,
+            "expected SpinningUp fractional motor_rate right after resume(), got {early_rate}"
+        );
+        assert!(early_spinup.iter().any(|v| v.abs() > 0.05));
+
+        // Render past the 280 ms SpinUp window (`~400 ms` = `19,200` frames) and measure 440 Hz
+        let _ = sink.render_frames(19_200, QUANTUM_FRAMES);
+        assert!(engine.audible_state().is_playing);
+        assert!(
+            (engine.tape_motor_rate() - 1.0).abs() < 1e-4,
+            "expected settled motor_rate == 1.0 after SpinUp, got {}",
+            engine.tape_motor_rate()
+        );
+
+        let steady = sink.render_frames(12_000, QUANTUM_FRAMES);
+        let hz = measure_zero_crossing_hz(&steady, 0, TEST_SR);
+        assert!(
+            (hz - 440.0).abs() <= 2.0,
+            "expected settled 440 Hz +/- 2 Hz after resume SpinUp, got {hz:.2} Hz"
+        );
+    }
+
+    #[test]
+    fn test_3_disable_tape_mode_and_effects_while_playing_preserves_exact_1x_440hz_low_thd() {
+        // Use inverted right channel (`R = -L`) to simultaneously verify stereo `(L, R)` framing!
+        let wav = write_440hz_stereo_wav("t3", TEST_SR as usize * 10, true);
+        let (engine, sink) = AudioEngine::new_with_null_sink(TEST_SR, 0);
+
+        let mut cfg = clean_base_dsp();
+        cfg.fx_enabled = true;
+        cfg.tape_enabled = true;
+        cfg.tape_stop_start = true;
+        engine.apply_dsp(cfg, None);
+
+        let mut trk = QueueTrack::from_path(3, wav.0.to_string_lossy().to_string());
+        trk.duration_ms = 10_000;
+        engine.set_queue(vec![trk], false, 0);
+        engine.play_index(0, 0);
+        engine.sync_commands();
+
+        // Render 450 ms so Tape Mode is in steady `Running` (`1.0x`) with active wow/flutter/sat/hiss
+        let _ = sink.render_frames(21_600, QUANTUM_FRAMES);
+        assert!(engine.audible_state().is_playing);
+        assert!((engine.tape_motor_rate() - 1.0).abs() < 1e-4);
+
+        // 1) Disable `Tape Mode = OFF` while Playing
+        cfg.tape_enabled = false;
+        engine.apply_dsp(cfg, None);
+        engine.sync_commands();
+
+        // Render 1 transition quantum (`512` frames = `10.7 ms`, containing the `5 ms` click-free splice)
+        let trans = sink.render_frames(QUANTUM_FRAMES, QUANTUM_FRAMES);
+        assert!(engine.audible_state().is_playing);
+        assert!((engine.tape_motor_rate() - 1.0).abs() < 1e-6);
+        assert!(trans.iter().all(|v| v.is_finite() && v.abs() <= 1.0));
+
+        // Measure 0.5 s (`24,000` frames) of post-toggle audio
+        let clean_after_tape_off = sink.render_frames(24_000, QUANTUM_FRAMES);
+        assert!(engine.audible_state().is_playing);
+        let hz_l = measure_zero_crossing_hz(&clean_after_tape_off, 0, TEST_SR);
+        let hz_r = measure_zero_crossing_hz(&clean_after_tape_off, 1, TEST_SR);
+        assert!(
+            (hz_l - 440.0).abs() <= 2.0 && (hz_r - 440.0).abs() <= 2.0,
+            "expected 440 Hz +/- 2 Hz on L & R after Tape Mode OFF, got L={hz_l:.2} Hz, R={hz_r:.2} Hz"
+        );
+
+        let thd_l_db = measure_440hz_residual_db(&clean_after_tape_off, 0, TEST_SR);
+        let thd_r_db = measure_440hz_residual_db(&clean_after_tape_off, 1, TEST_SR);
+        assert!(
+            thd_l_db < -60.0 && thd_r_db < -60.0,
+            "expected THD+N < -60 dB after Tape Mode OFF, got L={thd_l_db:.2} dB, R={thd_r_db:.2} dB"
+        );
+
+        // Verify intact stereo `(L, R)` framing (`R == -L`, zero channel stride slip!)
+        let max_lr_sum = (0..24_000)
+            .map(|i| (clean_after_tape_off[i * 2] + clean_after_tape_off[i * 2 + 1]).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            max_lr_sum < 1e-4,
+            "stereo L/R framing corrupted (expected R == -L, max |L+R| = {max_lr_sum})"
+        );
+
+        // 2) Re-enable `Tape Mode = ON` live (`OFF -> ON` while Playing must stay Running @ 1.0x),
+        //    set `speed_permille = 750`, then disable `Effects = OFF` (`fx_enabled = false`)!
+        cfg.tape_enabled = true;
+        cfg.set_speed_permille(750);
+        engine.apply_dsp(cfg, None);
+        engine.sync_commands();
+        let _ = sink.render_frames(4_800, QUANTUM_FRAMES);
+        assert!(engine.audible_state().is_playing);
+        assert!((engine.tape_motor_rate() - 1.0).abs() < 1e-4);
+
+        cfg.fx_enabled = false;
+        engine.apply_dsp(cfg, None);
+        engine.sync_commands();
+
+        // Allow 1 quantum (`10.7 ms`) for varispeed slew + 5 ms splice to settle, then measure 0.5 s
+        let _ = sink.render_frames(QUANTUM_FRAMES, QUANTUM_FRAMES);
+        let clean_after_fx_off = sink.render_frames(24_000, QUANTUM_FRAMES);
+        assert!(engine.audible_state().is_playing);
+        let fx_off_hz_l = measure_zero_crossing_hz(&clean_after_fx_off, 0, TEST_SR);
+        let fx_off_thd_l = measure_440hz_residual_db(&clean_after_fx_off, 0, TEST_SR);
+        assert!(
+            (fx_off_hz_l - 440.0).abs() <= 2.0,
+            "expected 440 Hz +/- 2 Hz after Effects OFF, got {fx_off_hz_l:.2} Hz"
+        );
+        assert!(
+            fx_off_thd_l < -60.0,
+            "expected THD+N < -60 dB after Effects OFF, got {fx_off_thd_l:.2} dB"
+        );
+    }
+
+    #[test]
+    fn test_4_disable_tape_mode_mid_spindown_after_pause_brakes_to_exact_zero_within_15ms() {
+        let wav = write_440hz_stereo_wav("t4", TEST_SR as usize * 8, false);
+        let (engine, sink) = AudioEngine::new_with_null_sink(TEST_SR, 0);
+
+        let mut cfg = clean_base_dsp();
+        cfg.fx_enabled = true;
+        cfg.tape_enabled = true;
+        cfg.tape_stop_start = true;
+        engine.apply_dsp(cfg, None);
+
+        let mut trk = QueueTrack::from_path(4, wav.0.to_string_lossy().to_string());
+        trk.duration_ms = 8_000;
+        engine.set_queue(vec![trk], false, 0);
+        engine.play_index(0, 0);
+        engine.sync_commands();
+
+        // Reach steady Running (`1.0x`)
+        let _ = sink.render_frames(21_600, QUANTUM_FRAMES);
+        assert!((engine.tape_motor_rate() - 1.0).abs() < 1e-4);
+
+        // Call pause() with Tape Mode = ON, render 80 ms (`3,840` frames @ `48 kHz`) -> mid-SpinDown!
+        engine.pause();
+        engine.sync_commands();
+        let mid_brake_pcm = sink.render_frames(3_840, 240);
+        let mid_rate = engine.tape_motor_rate();
+        assert!(
+            mid_rate > 0.15 && mid_rate < 0.85,
+            "expected mid-SpinDown fractional motor_rate at 80 ms, got {mid_rate}"
+        );
+        assert!(mid_brake_pcm.iter().any(|v| v.abs() > 0.05));
+
+        // Disable Tape Mode = OFF mid-SpinningDown!
+        cfg.tape_enabled = false;
+        engine.apply_dsp(cfg, None);
+        engine.sync_commands();
+
+        // Render 15 ms (`720` frames @ `48 kHz`): must finish braking via 5 ms cosine fade to 0.0!
+        let brake_15ms = sink.render_frames(720, 240);
+        // Samples after 10 ms (`480..720`, well within the 15 ms budget) must already be exact 0.0
+        let tail_max_in_15ms = brake_15ms[480 * 2..]
+            .iter()
+            .fold(0.0f32, |m, v| m.max(v.abs()));
+        assert_eq!(
+            tail_max_in_15ms, 0.0,
+            "mid-SpinDown Tape Mode disable must reach exact 0.0 within 15 ms"
+        );
+
+        // Verify it stays at exact 0.0 with 0 frames consumed across 30 more quanta (`15,360` frames)
+        let ring_after_brake = engine.ring_read_frames();
+        let deck_after_brake = engine.deck_emitted_frames();
+        let post_silence = sink.render_frames(QUANTUM_FRAMES * 30, QUANTUM_FRAMES);
+        let post_max = post_silence.iter().fold(0.0f32, |m, v| m.max(v.abs()));
+        assert_eq!(post_max, 0.0, "output must stay at exact 0.0 after braking");
+        assert_eq!(engine.tape_motor_rate(), 0.0);
+        assert!(!engine.audible_state().is_playing);
+        assert_eq!(engine.ring_read_frames() - ring_after_brake, 0);
+        assert_eq!(engine.deck_emitted_frames() - deck_after_brake, 0);
     }
 }

@@ -78,6 +78,27 @@ impl DspChain {
         custom_bands: Option<&[EqBandSetting; EQ_BANDS]>,
         snap_immediately: bool,
     ) {
+        let transport_playing =
+            self.tape.motor_mode() != TapeMotorMode::Stopped && !self.tape.is_pause_pending();
+        let spindown_braking =
+            self.tape.motor_mode() == TapeMotorMode::SpinDown && self.tape.is_pause_pending();
+        self.apply_config_with_transport(
+            cfg,
+            custom_bands,
+            snap_immediately,
+            transport_playing,
+            spindown_braking,
+        );
+    }
+
+    pub fn apply_config_with_transport(
+        &mut self,
+        cfg: &DspConfig,
+        custom_bands: Option<&[EqBandSetting; EQ_BANDS]>,
+        snap_immediately: bool,
+        transport_playing: bool,
+        spindown_braking: bool,
+    ) {
         let prev_speed = effective_speed_ratio(self.cfg.fx_enabled, self.cfg.speed_permille);
         let next_speed = effective_speed_ratio(cfg.fx_enabled, cfg.speed_permille);
         self.cfg = *cfg;
@@ -87,7 +108,8 @@ impl DspChain {
             self.varispeed.reset();
         }
         self.eq_spatial.apply_config(cfg, custom_bands, snap_immediately);
-        self.tape.apply_config(cfg);
+        self.tape
+            .apply_config_with_transport(cfg, transport_playing, spindown_braking);
         self.studio_fx.apply_config(cfg);
     }
 

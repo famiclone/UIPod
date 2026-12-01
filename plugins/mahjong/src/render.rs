@@ -2,7 +2,7 @@
 //! - Crisp 3D stacked bevels + drop shadows (`z = 0..=4`)
 //! - Bright free tiles (`t.bg` + `t.fg`) vs Bayer-dithered blocked tiles so playable edges pop
 //! - Distinct vector suit art + crisp top-left rank/suit badges
-//! - Shared `sdk::ui` system header, status strip, `NativeConfirmPopup`, and `PluginHelpModal`.
+//! - Shared `sdk::ui` system header, status strip, and `NativeConfirmPopup`.
 
 use uipod_plugin_sdk::puzzle_kit::{
     build_bayer_rgba, fmt_clock_sec, theme_hash, HudAudioState, PluginCanvas,
@@ -12,7 +12,7 @@ use uipod_plugin_sdk::{FontWeight, PluginTheme, TextAlign};
 
 use crate::layouts::{TileCoord, TILE_COUNT};
 use crate::solver::{compute_free_mask, SuitVisual, TileKind};
-use crate::{MahjongApp, MAHJONG_HELP};
+use crate::MahjongApp;
 
 pub struct MahjongLayoutSpec {
     pub half_w: f32,
@@ -114,11 +114,6 @@ pub fn render_mahjong_app(
     _now_ms: u64,
     uk: bool,
 ) {
-    if app.help_modal.open {
-        app.help_modal.draw(c, t, &MAHJONG_HELP, uk, audio.status);
-        return;
-    }
-
     cache.ensure_theme(t);
     let l = &LAYOUT;
 

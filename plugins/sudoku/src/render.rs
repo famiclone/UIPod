@@ -1,5 +1,5 @@
 //! Declarative `SudokuLayoutSpec` and crisp centered 4-shade `9x9` grid, `3x3` Pencil Marks,
-//! `Hold A` `3x3` Quick-Dial native popup, and `NativeConfirmPopup` / `PluginHelpModal` renderer
+//! `Hold A` `3x3` Quick-Dial native popup, and `NativeConfirmPopup` renderer
 //! (`1024x768`) for `Sudoku`.
 
 use uipod_plugin_sdk::puzzle_kit::{
@@ -11,7 +11,7 @@ use uipod_plugin_sdk::ui::{
 use uipod_plugin_sdk::{FontWeight, PluginTheme, TextAlign};
 
 use crate::solver::box_index;
-use crate::{SudokuApp, SUDOKU_HELP};
+use crate::SudokuApp;
 
 pub struct SudokuLayoutSpec {
     pub grid_x: f32,
@@ -79,11 +79,6 @@ pub fn render_sudoku_app(
     _now_ms: u64,
     uk: bool,
 ) {
-    if app.help_modal.open {
-        app.help_modal.draw(c, t, &SUDOKU_HELP, uk, audio.status);
-        return;
-    }
-
     cache.ensure_theme(t);
     let l = &LAYOUT;
 

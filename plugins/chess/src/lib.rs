@@ -5,6 +5,7 @@
 pub mod ai;
 pub mod board;
 pub mod render;
+pub mod sprites;
 
 use std::path::Path;
 
@@ -12,8 +13,8 @@ use uipod_plugin_sdk::puzzle_kit::{
     fmt_clock_sec, HudAudioState, KeyRepeat, NativeMenuDesc, NativeMenuRow, PluginCanvas,
 };
 use uipod_plugin_sdk::ui::{
-    begin_screen, label_continue, label_exit, label_help, label_new_game, run_help_modal,
-    HelpControl, NativeConfirmPopup, PluginHelpContent, PluginHelpModal, PopupAction,
+    begin_screen, label_continue, label_exit, label_help, label_new_game, open_help_content,
+    HelpControl, NativeConfirmPopup, PluginHelpContent, PopupAction,
 };
 use uipod_plugin_sdk::{btn, HostContext, MenuDirOutcome, MenuItem, PluginTheme};
 
@@ -29,11 +30,12 @@ pub const CHESS_HELP: PluginHelpContent = PluginHelpContent {
     title_en: "Chess",
     title_uk: "Шахи",
     controls: &[
-        HelpControl::new("D-Pad", "Хрестовина", "Move board cursor", "Перемістити курсор"),
-        HelpControl::same_key("A", "Select piece / Confirm move", "Обрати фігуру / Зробити хід"),
-        HelpControl::same_key("B", "Deselect piece / Menu", "Скасувати вибір / Меню"),
-        HelpControl::new("Y / L1", "Y / L1", "Undo last turn", "Скасувати останній хід"),
-        HelpControl::same_key("X", "Flip board orientation", "Повернути дошку"),
+        HelpControl::same_key("{DPAD}", "Move board cursor", "Перемістити курсор"),
+        HelpControl::same_key("{A}", "Select piece / Confirm move", "Обрати фігуру / Зробити хід"),
+        HelpControl::same_key("{B}", "Deselect piece / Menu", "Скасувати вибір / Меню"),
+        HelpControl::same_key("{Y} / {L1}", "Undo last turn", "Скасувати останній хід"),
+        HelpControl::same_key("{X}", "Flip board orientation", "Повернути дошку"),
+        HelpControl::same_key("{MENU} / {START}", "Game menu", "Ігрове меню"),
     ],
     rules_en: &[
         "Full FIDE ruleset including castling, en passant, and promotion.",
@@ -138,7 +140,7 @@ pub struct ChessApp {
     pub san_history: Vec<String>,
     pub elapsed_sec: u32,
     pub modal: ChessModal,
-    pub help_modal: PluginHelpModal,
+    pub help_requested: bool,
     pub result_popup: NativeConfirmPopup,
     pub uk_locale: bool,
     history: Vec<PlyHistoryEntry>,
@@ -170,7 +172,7 @@ impl ChessApp {
             san_history: Vec::new(),
             elapsed_sec: 0,
             modal: ChessModal::None,
-            help_modal: PluginHelpModal::new(),
+            help_requested: false,
             result_popup: NativeConfirmPopup::new(),
             uk_locale: false,
             history: Vec::new(),
@@ -267,7 +269,7 @@ impl ChessApp {
         self.elapsed_sec = 0;
         self.sec_accum_ms = 0;
         self.modal = ChessModal::None;
-        self.help_modal.close();
+        self.help_requested = false;
         self.result_popup.close();
     }
 
@@ -414,14 +416,18 @@ impl ChessApp {
 
     pub fn suspend_to_menu(&mut self) -> StepOutcome {
         self.ai_job = None;
-        if !self.help_modal.open
-            && !self.result_popup.open
+        if !self.result_popup.open
             && self.pending_promo.is_none()
             && self.modal == ChessModal::None
         {
             self.modal = ChessModal::Pause { sel: 0 };
         }
         StepOutcome::StateMutated
+    }
+
+    #[inline]
+    pub fn take_help_request(&mut self) -> bool {
+        core::mem::take(&mut self.help_requested)
     }
 
     #[inline]
@@ -437,16 +443,6 @@ impl ChessApp {
     pub fn step(&mut self, dt_ms: u32, pressed: u32, menu_requested: bool, salt: u64) -> StepOutcome {
         if (pressed & btn::SUSPEND_MENU) != 0 {
             return self.suspend_to_menu();
-        }
-
-        if self.help_modal.open {
-            if menu_requested {
-                self.help_modal.close();
-            } else {
-                self.help_modal
-                    .handle_input(pressed, &CHESS_HELP, self.uk_locale);
-            }
-            return StepOutcome::Continue;
         }
 
         if self.modal != ChessModal::None {
@@ -736,8 +732,7 @@ impl ChessApp {
                     }
                 }
                 3 => {
-                    self.modal = ChessModal::None;
-                    self.help_modal.open();
+                    self.help_requested = true;
                     StepOutcome::Continue
                 }
                 _ => StepOutcome::Exit,
@@ -772,7 +767,7 @@ impl ChessApp {
 
     #[inline]
     pub fn is_menu_open(&self) -> bool {
-        self.modal != ChessModal::None && !self.help_modal.open
+        self.modal != ChessModal::None
     }
 
     pub fn set_menu_sel(&mut self, sel: usize) {
@@ -784,9 +779,6 @@ impl ChessApp {
     }
 
     pub fn native_menu(&self, uk: bool) -> Option<NativeMenuDesc> {
-        if self.help_modal.open {
-            return None;
-        }
         match self.modal {
             ChessModal::None => None,
             ChessModal::Pause { sel } => Some(NativeMenuDesc {
@@ -1002,7 +994,7 @@ impl ChessApp {
             san_history,
             elapsed_sec,
             modal: ChessModal::None,
-            help_modal: PluginHelpModal::new(),
+            help_requested: false,
             result_popup: NativeConfirmPopup::new(),
             uk_locale: false,
             history,
@@ -1088,7 +1080,7 @@ pub fn run_chess(ctx: &mut HostContext<'_>, _file: Option<&Path>) -> i32 {
                 MenuDirOutcome::Activated { index, dir } => {
                     if matches!(app.modal, ChessModal::Pause { .. }) && index == 3 && dir >= 0 {
                         app.set_menu_sel(3);
-                        if run_help_modal(ctx, &CHESS_HELP) {
+                        if open_help_content(ctx, &CHESS_HELP) {
                             let _ = ctx.save_plugin_data(PLUGIN_ID, SAVE_KEY, &app.serialize());
                             return 0;
                         }
@@ -1137,11 +1129,7 @@ pub fn run_chess(ctx: &mut HostContext<'_>, _file: Option<&Path>) -> i32 {
         audio.sync_from_host(ctx, now_ms);
         let uk = ctx.is_ukrainian();
         app.set_uk(uk);
-        let hdr_title = if app.help_modal.open {
-            CHESS_HELP.header_title(uk)
-        } else {
-            ctx.tr("Chess", "Шахи").to_string()
-        };
+        let hdr_title = ctx.tr("Chess", "Шахи").to_string();
         let t = begin_screen(ctx, &hdr_title);
         app.render(ctx, t, &audio, &mut cache, now_ms, uk);
         ctx.present();

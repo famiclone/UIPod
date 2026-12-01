@@ -33,32 +33,17 @@ const SOUND_RACER_HELP: PluginHelpContent = PluginHelpContent {
     title_en: "Sound Racer — Help",
     title_uk: "Sound Racer — Довідка",
     controls: &[
-        HelpControl {
-            key_en: "Left / Right",
-            key_uk: "Вліво / Вправо",
-            action_en: "Switch highway lane",
-            action_uk: "Змінити смугу траси",
-        },
-        HelpControl {
-            key_en: "A",
-            key_uk: "A",
-            action_en: "Jump / Start paused track",
-            action_uk: "Стрибок / Увімкнути трек",
-        },
-        HelpControl {
-            key_en: "Start / Menu",
-            key_uk: "Start / Menu",
-            action_en: "Pause, tracks & options",
-            action_uk: "Пауза, треки та опції",
-        },
+        HelpControl::same_key("{LEFT} / {RIGHT}", "Switch highway lane", "Змінити смугу траси"),
+        HelpControl::same_key("{A}", "Jump / Start paused track", "Стрибок / Увімкнути трек"),
+        HelpControl::same_key("{START} / {MENU}", "Pause, tracks & options", "Пауза, треки та опції"),
     ],
     rules_en: &[
         "Catch rhythm blocks on the 3-lane highway synced to your active track.",
-        "Match 3+ blocks in the Collector matrix for cluster bonuses; jump over X-spikes.",
+        "Match 3+ blocks in the Collector matrix for cluster bonuses; press {A} to jump X-spikes.",
     ],
     rules_uk: &[
         "Ловіть ритм-блоки на 3-смуговій трасі під поточний музичний трек.",
-        "Збирайте 3+ блоки в Колекторі для бонусів і перестрибуйте шипи з хрестиком.",
+        "Збирайте 3+ блоки в Колекторі для бонусів і перестрибуйте шипи кнопкою {A}.",
     ],
 };
 

@@ -234,6 +234,24 @@ impl SinkGainController {
         self.phase = HandoffPhase::Steady;
     }
 
+    /// Arm a click-free raised-cosine micro-ramp (`0.0 -> target_gain` over `ramp_ms`, e.g. `4 ms`)
+    /// when waking an internal ALSA PCM stream from idle park without closing its handle.
+    pub fn begin_wake_micro_ramp_ms(&mut self, ramp_ms: u32) {
+        if self.is_handoff_in_progress() {
+            return;
+        }
+        let frames = ms_to_frames(self.sample_rate, ramp_ms.max(1), 32);
+        self.current_gain_l = 0.0;
+        self.current_gain_r = 0.0;
+        self.slew_start_l = 0.0;
+        self.slew_start_r = 0.0;
+        self.slew_pos_frames = self.slew_total_frames;
+        self.phase = HandoffPhase::FadeIn {
+            pos_frames: 0,
+            total_frames: frames,
+        };
+    }
+
     /// Smoothly slew `current_gain` from its instantaneous value toward `(target_l, target_r)`
     /// without ever snapping to `1.0` or resetting `current_gain` above `max(current_gain, target)`.
     pub fn update_target_gain_smooth(&mut self, target_l: f32, target_r: f32) {
@@ -529,7 +547,9 @@ impl SinkGainController {
         };
         for i in 0..frames {
             let (gl, gr) = self.step_frame_gains();
-            if gl == 0.0 && gr == 0.0 {
+            let in_l = src_interleaved[i * 2];
+            let in_r = src_interleaved[i * 2 + 1];
+            if (gl == 0.0 && gr == 0.0) || (in_l == 0.0 && in_r == 0.0) {
                 dst_interleaved[i * 2] = 0;
                 dst_interleaved[i * 2 + 1] = 0;
                 continue;
@@ -541,17 +561,17 @@ impl SinkGainController {
             let r2 = ((rng >> 16) as f32) * (1.0 / 65_535.0);
             let tpdf = (r1 - r2) * 0.5;
 
-            let sl = if gl == 0.0 {
+            let sl = if gl == 0.0 || in_l == 0.0 {
                 0
             } else {
-                (src_interleaved[i * 2] * gl * 32_767.0 + tpdf)
+                (in_l * gl * 32_767.0 + tpdf)
                     .round()
                     .clamp(-32_768.0, 32_767.0) as i16
             };
-            let sr = if gr == 0.0 {
+            let sr = if gr == 0.0 || in_r == 0.0 {
                 0
             } else {
-                (src_interleaved[i * 2 + 1] * gr * 32_767.0 - tpdf)
+                (in_r * gr * 32_767.0 - tpdf)
                     .round()
                     .clamp(-32_768.0, 32_767.0) as i16
             };

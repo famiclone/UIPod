@@ -10,13 +10,14 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 pub mod puzzle_kit;
+pub mod svg_sprite;
 pub mod ui;
 
 /// Magic identifier `"UIPP"` (`0x5549_5050`) stored in [`UIPodPluginDescriptor::magic`].
 pub const UIPOD_PLUGIN_MAGIC: u32 = 0x5549_5050;
 
 /// Host/Plugin ABI version checked by the loader before invoking `run`.
-pub const UIPOD_PLUGIN_API_VERSION: u32 = 12;
+pub const UIPOD_PLUGIN_API_VERSION: u32 = 13;
 
 /// Exact byte size of [`PluginTrackAnalysis`] (`512` bytes).
 pub const TRACK_ANALYSIS_RECORD_BYTES: usize = 512;
@@ -943,6 +944,12 @@ pub struct UIPodPluginApi {
         title_cap: usize,
         out_duration_ms: *mut u32,
     ) -> bool,
+    // ---- Universal In-Memory `Text Viewer` Help (`ABI v13+`) ----
+    /// Opens an in-memory document inside UIPod's `Text Viewer` (with inline `{KEY}` button badges).
+    /// Returns `true` ONLY if a system `should_exit` interrupt occurred while inside `Text Viewer`;
+    /// returns `false` when the user presses `B` or `Exit` to return cleanly to the paused plugin.
+    pub open_text_viewer:
+        unsafe extern "C" fn(title_utf8: *const c_char, body_utf8: *const c_char) -> bool,
 }
 
 /// Static plugin metadata & entry-point descriptor exported by every `.uipod` library.
@@ -996,6 +1003,22 @@ impl<'a> HostContext<'a> {
     /// `api` must point to a valid `UIPodPluginApi` matching `UIPOD_PLUGIN_API_VERSION`.
     pub unsafe fn from_raw(api: &'a UIPodPluginApi) -> Self {
         Self { api }
+    }
+
+    #[inline]
+    pub fn raw_api(&self) -> &'a UIPodPluginApi {
+        self.api
+    }
+
+    /// Opens an in-memory document or `Help` view inside `Text Viewer` (supporting `{KEY}` badges).
+    /// Returns `true` ONLY if a system `should_exit` interrupt occurred while inside `Text Viewer`.
+    pub fn open_text_viewer(&self, title: &str, body: &str) -> bool {
+        if self.api.api_version < 13 {
+            return false;
+        }
+        let c_title = sanitize_cstring(title);
+        let c_body = sanitize_cstring(body);
+        unsafe { (self.api.open_text_viewer)(c_title.as_ptr(), c_body.as_ptr()) }
     }
 
     #[inline]
@@ -1884,7 +1907,7 @@ mod tests {
 
     #[test]
     fn verify_plugin_apu_telemetry_c_abi_and_triggers() {
-        assert_eq!(UIPOD_PLUGIN_API_VERSION, 12);
+        assert_eq!(UIPOD_PLUGIN_API_VERSION, 13);
         assert_eq!(size_of::<PluginChannelState>(), 12);
         assert_eq!(align_of::<PluginChannelState>(), 4);
         assert_eq!(size_of::<PluginApuTelemetry>(), 8 + 8 * 12);

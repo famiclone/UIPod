@@ -1,7 +1,7 @@
 //! Declarative `NonogramLayoutSpec` and crisp centered 4-shade `1024x768` renderer for `Nonograms`:
 //! bold `5x5` guide lines, active row/col crosshairs, auto-dimmed clue runs, 50% Bayer-dithered
 //! tentative marks, corner mini pixel-art preview / live `[N]` drag span, and shared `sdk::ui`
-//! system header, status strip, `NativeConfirmPopup`, and `PluginHelpModal`.
+//! system header, status strip, and `NativeConfirmPopup`.
 
 use uipod_plugin_sdk::puzzle_kit::{
     build_bayer_rgba, fmt_clock_sec, theme_hash, HudAudioState, PluginCanvas,
@@ -10,7 +10,7 @@ use uipod_plugin_sdk::ui::{draw_header, draw_status_strip, UI_SPEC};
 use uipod_plugin_sdk::{FontWeight, PluginTheme, TextAlign};
 
 use crate::solver::{compute_dimmed_clues, CellMark, GridSize, HintLine, MAX_DIM};
-use crate::{NonogramApp, NONOGRAM_HELP};
+use crate::NonogramApp;
 
 pub struct NonogramLayoutSpec {
     pub left_gutter_w: f32,
@@ -108,11 +108,6 @@ pub fn render_nonogram_app(
     _now_ms: u64,
     uk: bool,
 ) {
-    if app.help_modal.open {
-        app.help_modal.draw(c, t, &NONOGRAM_HELP, uk, audio.status);
-        return;
-    }
-
     cache.ensure_theme(t);
     let l = &LAYOUT;
 

@@ -2050,4 +2050,56 @@ FILE \"SideA.flac\" WAVE\r\n\
         let cached_ctx = app.top_context_menu_items_summary(&mut host);
         assert!(cached_ctx.iter().any(|(l, _)| l == "Remove Offline Copy"));
     }
+
+    #[test]
+    fn now_playing_bounce_preset_registration_and_hold_a_context_controls() {
+        let bounce_idx = uipod_ui::VIZ_PRESETS
+            .iter()
+            .position(|p| p.id == "dvd_bounce")
+            .expect("dvd_bounce preset must be registered in VIZ_PRESETS");
+        assert_eq!(bounce_idx, uipod_ui::VIZ_PRESET_DVD_BOUNCE_IDX);
+        assert_eq!(uipod_ui::VIZ_PRESETS[bounce_idx].name_en, "DVD Bounce");
+        assert_eq!(uipod_ui::VIZ_PRESETS[bounce_idx].name_uk, "Заставка");
+
+        let mut host = MockNativeHost {
+            brick: true,
+            tel: AudioTelemetry {
+                playing: true,
+                pos_ms: 4_000,
+                dur_ms: 210_000,
+                queue_len: 3,
+                queue_index: 0,
+                title: "Bounce Track".to_string(),
+                current_uri: "/Music/Bounce.flac".to_string(),
+                codec: "FLAC".to_string(),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut app = UIPodApp::from_host(&mut host);
+        app.viz_preset = bounce_idx;
+        app.jump_to_screen("visualizer", &mut host, None, None);
+        assert!(matches!(app.stack.last(), Some(Screen::VisualizerActive)));
+
+        // Hold A on VisualizerActive (including Bounce) opens the 6-item Now Playing context menu
+        app.button_long_press(btn::A, &mut host, None);
+        assert!(matches!(
+            app.stack.last(),
+            Some(Screen::NowPlayingContext { .. })
+        ));
+        let np_items = app.now_playing_context_items_summary(&mut host);
+        assert_eq!(np_items.len(), 6, "expected 6-item NowPlayingContext: {np_items:?}");
+        tap(&mut app, &mut host, btn::B);
+        assert!(matches!(app.stack.last(), Some(Screen::VisualizerActive)));
+
+        // MENU opens VisualizerContextMenu while Bounce stays selected
+        tap(&mut app, &mut host, btn::MENU);
+        assert!(matches!(
+            app.stack.last(),
+            Some(Screen::VisualizerContextMenu { .. })
+        ));
+        tap(&mut app, &mut host, btn::B);
+        assert!(matches!(app.stack.last(), Some(Screen::VisualizerActive)));
+        assert_eq!(app.viz_preset, bounce_idx);
+    }
 }

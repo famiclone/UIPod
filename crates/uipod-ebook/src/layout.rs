@@ -7,6 +7,7 @@ use crate::image_dither::{
     decode_illustration_gray_capped, fit_illustration_box, rasterize_gray_4shade_rgba,
     DecodedGrayImage,
 };
+use crate::key_badges::{badge_px_width, for_each_inline_key_span, InlineSpan, KeyBadgeKind};
 use crate::{BlockKind, DocBlock, DocFormat, EbookDoc, InlineRun, InlineStyle};
 
 /// Declarative layout & style constants for the E-Book Reader (`AGENTS.md` `LayoutSpec` contract).
@@ -278,6 +279,7 @@ pub struct PositionedSegment {
     pub weight: u8,
     pub style: InlineStyle,
     pub footnote_idx: Option<usize>,
+    pub key_badge: Option<KeyBadgeKind>,
 }
 
 #[derive(Debug, Clone)]
@@ -907,12 +909,14 @@ fn wrap_paragraph_runs<F>(
     let mut push_atom = |atom_text: &str,
                          atom_style: InlineStyle,
                          atom_fn: Option<usize>,
+                         atom_badge: Option<KeyBadgeKind>,
                          char_len: usize,
                          atom_w: f32,
                          r_fsz: f32,
                          weight: u8,
                          pad_x: f32| {
-        let is_pure_space = atom_fn.is_none() && atom_text.bytes().all(|b| b == b' ');
+        let is_pure_space =
+            atom_fn.is_none() && atom_badge.is_none() && atom_text.bytes().all(|b| b == b' ');
         if cur_segs.is_empty() && is_pure_space && !is_code {
             cur_offset += char_len;
             cur_line_start = cur_offset;
@@ -939,9 +943,10 @@ fn wrap_paragraph_runs<F>(
         }
 
         // Merge adjacent compatible plain segments in O(1) without re-shaping the line prefix!
-        if atom_fn.is_none() && pad_x == 0.0 {
+        if atom_fn.is_none() && atom_badge.is_none() && pad_x == 0.0 {
             if let Some(prev) = cur_segs.last_mut() {
                 if prev.footnote_idx.is_none()
+                    && prev.key_badge.is_none()
                     && prev.style == atom_style
                     && (prev.font_size - r_fsz).abs() < 0.1
                     && prev.weight == weight
@@ -963,6 +968,7 @@ fn wrap_paragraph_runs<F>(
             weight,
             style: atom_style,
             footnote_idx: atom_fn,
+            key_badge: atom_badge,
         });
         cur_x += atom_w;
         cur_offset += char_len;
@@ -973,28 +979,131 @@ fn wrap_paragraph_runs<F>(
         if run.footnote_idx.is_some() {
             let w = measure_text(&run.text, r_fsz, weight) + pad_x * 2.0 + 4.0;
             let clen = run.text.chars().count().max(1);
-            push_atom(&run.text, run.style, run.footnote_idx, clen, w, r_fsz, weight, pad_x);
+            push_atom(
+                &run.text,
+                run.style,
+                run.footnote_idx,
+                None,
+                clen,
+                w,
+                r_fsz,
+                weight,
+                pad_x,
+            );
             continue;
         }
 
-        for_each_wrap_token(&run.text, is_code, |token| {
-            let tok_w = measure_text(token, r_fsz, weight);
-            let tok_chars = token.chars().count();
-            if tok_w <= max_line_w || tok_chars <= 1 {
-                push_atom(token, run.style, None, tok_chars, tok_w, r_fsz, weight, pad_x);
-            } else {
-                // Break extra-long unspaced token cleanly in O(chars) by accumulating single-char widths
-                let mut chunk_start = 0usize;
-                let mut chunk_chars = 0usize;
-                let mut chunk_w = 0.0f32;
-                let mut ch_buf = [0u8; 4];
-                for (bi, ch) in token.char_indices() {
-                    let s = ch.encode_utf8(&mut ch_buf);
-                    let cw = measure_text(s, r_fsz, weight);
-                    if chunk_chars > 0 && chunk_w + cw > max_line_w {
+        if !is_code && run.style != InlineStyle::Code {
+            for_each_inline_key_span(&run.text, |span, src_chars| match span {
+                InlineSpan::Text(slice) => {
+                    for_each_wrap_token(slice, false, |token| {
+                        let tok_w = measure_text(token, r_fsz, weight);
+                        let tok_chars = token.chars().count();
+                        if tok_w <= max_line_w || tok_chars <= 1 {
+                            push_atom(
+                                token, run.style, None, None, tok_chars, tok_w, r_fsz, weight,
+                                pad_x,
+                            );
+                        } else {
+                            let mut chunk_start = 0usize;
+                            let mut chunk_chars = 0usize;
+                            let mut chunk_w = 0.0f32;
+                            let mut ch_buf = [0u8; 4];
+                            for (bi, ch) in token.char_indices() {
+                                let s = ch.encode_utf8(&mut ch_buf);
+                                let cw = measure_text(s, r_fsz, weight);
+                                if chunk_chars > 0 && chunk_w + cw > max_line_w {
+                                    push_atom(
+                                        &token[chunk_start..bi],
+                                        run.style,
+                                        None,
+                                        None,
+                                        chunk_chars,
+                                        chunk_w,
+                                        r_fsz,
+                                        weight,
+                                        pad_x,
+                                    );
+                                    chunk_start = bi;
+                                    chunk_chars = 1;
+                                    chunk_w = cw;
+                                } else {
+                                    chunk_chars += 1;
+                                    chunk_w += cw;
+                                }
+                            }
+                            if chunk_chars > 0 {
+                                push_atom(
+                                    &token[chunk_start..],
+                                    run.style,
+                                    None,
+                                    None,
+                                    chunk_chars,
+                                    chunk_w,
+                                    r_fsz,
+                                    weight,
+                                    pad_x,
+                                );
+                            }
+                        }
+                    });
+                }
+                InlineSpan::KeyBadge(kind) => {
+                    let bw = badge_px_width(kind, r_fsz);
+                    push_atom(
+                        kind.canonical_label(),
+                        run.style,
+                        None,
+                        Some(kind),
+                        src_chars.max(1),
+                        bw,
+                        r_fsz,
+                        3,
+                        pad_x,
+                    );
+                }
+            });
+        } else {
+            for_each_wrap_token(&run.text, is_code, |token| {
+                let tok_w = measure_text(token, r_fsz, weight);
+                let tok_chars = token.chars().count();
+                if tok_w <= max_line_w || tok_chars <= 1 {
+                    push_atom(
+                        token, run.style, None, None, tok_chars, tok_w, r_fsz, weight, pad_x,
+                    );
+                } else {
+                    let mut chunk_start = 0usize;
+                    let mut chunk_chars = 0usize;
+                    let mut chunk_w = 0.0f32;
+                    let mut ch_buf = [0u8; 4];
+                    for (bi, ch) in token.char_indices() {
+                        let s = ch.encode_utf8(&mut ch_buf);
+                        let cw = measure_text(s, r_fsz, weight);
+                        if chunk_chars > 0 && chunk_w + cw > max_line_w {
+                            push_atom(
+                                &token[chunk_start..bi],
+                                run.style,
+                                None,
+                                None,
+                                chunk_chars,
+                                chunk_w,
+                                r_fsz,
+                                weight,
+                                pad_x,
+                            );
+                            chunk_start = bi;
+                            chunk_chars = 1;
+                            chunk_w = cw;
+                        } else {
+                            chunk_chars += 1;
+                            chunk_w += cw;
+                        }
+                    }
+                    if chunk_chars > 0 {
                         push_atom(
-                            &token[chunk_start..bi],
+                            &token[chunk_start..],
                             run.style,
+                            None,
                             None,
                             chunk_chars,
                             chunk_w,
@@ -1002,28 +1111,10 @@ fn wrap_paragraph_runs<F>(
                             weight,
                             pad_x,
                         );
-                        chunk_start = bi;
-                        chunk_chars = 1;
-                        chunk_w = cw;
-                    } else {
-                        chunk_chars += 1;
-                        chunk_w += cw;
                     }
                 }
-                if chunk_chars > 0 {
-                    push_atom(
-                        &token[chunk_start..],
-                        run.style,
-                        None,
-                        chunk_chars,
-                        chunk_w,
-                        r_fsz,
-                        weight,
-                        pad_x,
-                    );
-                }
-            }
-        });
+            });
+        }
     }
 
     if !cur_segs.is_empty() {
@@ -1197,30 +1288,64 @@ pub fn count_blocks_pages_fast(
                         step_tok(w, false);
                         continue;
                     }
-                    for_each_wrap_token(&run.text, *is_code, |tok| {
-                        let is_sp = tok.bytes().all(|b| b == b' ');
-                        let tw = metrics.measure_text(tok, r_fsz, weight);
-                        if tw <= max_line_w || tok.chars().count() <= 1 {
-                            step_tok(tw, is_sp);
-                        } else {
-                            let mut cw_acc = 0.0f32;
-                            let mut cnt = 0usize;
-                            for ch in tok.chars() {
-                                let cw = metrics.char_width(ch, r_fsz, weight);
-                                if cnt > 0 && cw_acc + cw > max_line_w {
+                    if !*is_code && run.style != InlineStyle::Code {
+                        for_each_inline_key_span(&run.text, |span, _| match span {
+                            InlineSpan::Text(slice) => {
+                                for_each_wrap_token(slice, false, |tok| {
+                                    let is_sp = tok.bytes().all(|b| b == b' ');
+                                    let tw = metrics.measure_text(tok, r_fsz, weight);
+                                    if tw <= max_line_w || tok.chars().count() <= 1 {
+                                        step_tok(tw, is_sp);
+                                    } else {
+                                        let mut cw_acc = 0.0f32;
+                                        let mut cnt = 0usize;
+                                        for ch in tok.chars() {
+                                            let cw = metrics.char_width(ch, r_fsz, weight);
+                                            if cnt > 0 && cw_acc + cw > max_line_w {
+                                                step_tok(cw_acc, false);
+                                                cw_acc = cw;
+                                                cnt = 1;
+                                            } else {
+                                                cw_acc += cw;
+                                                cnt += 1;
+                                            }
+                                        }
+                                        if cnt > 0 {
+                                            step_tok(cw_acc, false);
+                                        }
+                                    }
+                                });
+                            }
+                            InlineSpan::KeyBadge(kind) => {
+                                step_tok(badge_px_width(kind, r_fsz), false);
+                            }
+                        });
+                    } else {
+                        for_each_wrap_token(&run.text, *is_code, |tok| {
+                            let is_sp = tok.bytes().all(|b| b == b' ');
+                            let tw = metrics.measure_text(tok, r_fsz, weight);
+                            if tw <= max_line_w || tok.chars().count() <= 1 {
+                                step_tok(tw, is_sp);
+                            } else {
+                                let mut cw_acc = 0.0f32;
+                                let mut cnt = 0usize;
+                                for ch in tok.chars() {
+                                    let cw = metrics.char_width(ch, r_fsz, weight);
+                                    if cnt > 0 && cw_acc + cw > max_line_w {
+                                        step_tok(cw_acc, false);
+                                        cw_acc = cw;
+                                        cnt = 1;
+                                    } else {
+                                        cw_acc += cw;
+                                        cnt += 1;
+                                    }
+                                }
+                                if cnt > 0 {
                                     step_tok(cw_acc, false);
-                                    cw_acc = cw;
-                                    cnt = 1;
-                                } else {
-                                    cw_acc += cw;
-                                    cnt += 1;
                                 }
                             }
-                            if cnt > 0 {
-                                step_tok(cw_acc, false);
-                            }
-                        }
-                    });
+                        });
+                    }
                 }
 
                 if line_nonempty {

@@ -31,8 +31,9 @@ const SNAKE_HELP: PluginHelpContent = PluginHelpContent {
     title_en: "Snake",
     title_uk: "Змійка",
     controls: &[
-        HelpControl::new("D-Pad", "Хрестовина", "Steer snake (2-step turn queue)", "Керування змійкою"),
-        HelpControl::new("Hold A", "Утримувати A", "Speed boost", "Прискорення руху"),
+        HelpControl::same_key("{DPAD}", "Steer snake (2-step turn queue)", "Керування змійкою"),
+        HelpControl::new("Hold {A}", "Утрим. {A}", "Speed boost", "Прискорення руху"),
+        HelpControl::same_key("{MENU} / {START}", "Game menu", "Ігрове меню"),
     ],
     rules_en: &[
         "Eat apples to grow longer and increase your speed level.",

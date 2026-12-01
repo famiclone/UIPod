@@ -13,6 +13,7 @@ pub mod fb2;
 pub mod font_metrics;
 pub mod font_metrics_data;
 pub mod image_dither;
+pub mod key_badges;
 pub mod layout;
 pub mod mobi;
 pub mod plain_md;
@@ -26,6 +27,11 @@ pub use bidx::{
     IndexTocEntry, SavedReadingAnchor, SpineChapterMeta, BIDX_MAGIC, BIDX_SCHEMA_VERSION,
 };
 pub use font_metrics::{FontMetricsTable, TtfAdvanceTable};
+pub use key_badges::{
+    badge_px_width, draw_inline_key_badge, for_each_inline_key_span, key_badge_box_metrics,
+    parse_inline_key_spans, InlineSpan, KeyBadgeBoxMetrics, KeyBadgeKind, KeyBadgeLayoutSpec,
+    KeyBadgeSurface, KEY_BADGE_SPEC,
+};
 pub use layout::{
     count_blocks_pages_fast, wrap_footnote_lines, CachedDitherEntry, DitheredImageCache, PageSlice,
     PositionedSegment, ProgressDisplay, ReaderFont, ReaderLayoutSpec, ReaderPrefs, ReaderViewState,

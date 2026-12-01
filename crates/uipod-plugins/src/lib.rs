@@ -1122,6 +1122,10 @@ mod tests {
             false
         }
 
+        unsafe extern "C" fn m_open_tv(_: *const c_char, _: *const c_char) -> bool {
+            false
+        }
+
         let mock_api = UIPodPluginApi {
             api_version: UIPOD_PLUGIN_API_VERSION,
             get_ticks_ms: m_ticks,
@@ -1178,6 +1182,7 @@ mod tests {
             dj_source_track_at: m_dj_src_at,
             queue_music_count: m_q_cnt,
             queue_music_at: m_q_at,
+            open_text_viewer: m_open_tv,
         };
 
         let sample_txt = tmp_dir.join("hello.txt");

@@ -506,6 +506,7 @@ pub fn build_plugin_api_table() -> UIPodPluginApi {
         dj_source_track_at: api_dj_source_track_at,
         queue_music_count: api_queue_music_count,
         queue_music_at: api_queue_music_at,
+        open_text_viewer: api_open_text_viewer,
     }
 }
 
@@ -2023,19 +2024,599 @@ unsafe extern "C" fn api_queue_music_at(
     true
 }
 
+struct HostBadgePainter<'a, 'b> {
+    ctx: &'a uipod_plugin_sdk::HostContext<'b>,
+}
+
+impl uipod_ebook::KeyBadgeSurface for HostBadgePainter<'_, '_> {
+    fn badge_fill_rect(&mut self, x: f32, y: f32, w: f32, h: f32, radius: f32, rgb: u32) {
+        self.ctx.fill_rect(x, y, w, h, radius, rgb);
+    }
+
+    fn badge_stroke_rect(
+        &mut self,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        radius: f32,
+        stroke_w: f32,
+        rgb: u32,
+    ) {
+        self.ctx.stroke_rect(x, y, w, h, radius, stroke_w, rgb);
+    }
+
+    fn badge_draw_line(&mut self, x0: f32, y0: f32, x1: f32, y1: f32, thickness: f32, rgb: u32) {
+        self.ctx.draw_line(x0, y0, x1, y1, thickness, rgb);
+    }
+
+    fn badge_draw_centered_bold_label(
+        &mut self,
+        cx: f32,
+        cy: f32,
+        label: &str,
+        font_size: f32,
+        rgb: u32,
+    ) {
+        self.ctx.draw_text(
+            cx,
+            cy,
+            label,
+            font_size,
+            uipod_plugin_sdk::FontWeight::Bold,
+            uipod_plugin_sdk::TextAlign::Center,
+            rgb,
+        );
+    }
+}
+
+fn draw_host_help_line(
+    ctx: &uipod_plugin_sdk::HostContext<'_>,
+    t: PluginTheme,
+    col_x: f32,
+    col_w: f32,
+    top_y: f32,
+    item_h: f32,
+    kind: &uipod_ebook::VisualItemKind,
+) {
+    use uipod_ebook::{draw_inline_key_badge, InlineStyle, VisualItemKind, READER_SPEC};
+    use uipod_plugin_sdk::TextAlign;
+
+    if let VisualItemKind::TextLine {
+        segments,
+        is_quote,
+        is_code,
+        ..
+    } = kind
+    {
+        if *is_code {
+            ctx.fill_rect(
+                col_x - READER_SPEC.code_pad_x,
+                top_y + 1.0,
+                col_w + READER_SPEC.code_pad_x * 2.0,
+                (item_h - 2.0).max(4.0),
+                4.0,
+                t.fg1,
+            );
+        }
+        if *is_quote {
+            ctx.fill_rect(
+                col_x + 4.0,
+                top_y,
+                READER_SPEC.quote_bar_w,
+                item_h,
+                2.0,
+                t.fg2,
+            );
+        }
+        let cy = top_y + item_h * 0.5;
+        for seg in segments {
+            let sx = col_x + seg.x_rel;
+            if let Some(badge) = seg.key_badge {
+                let mut painter = HostBadgePainter { ctx };
+                draw_inline_key_badge(
+                    &mut painter,
+                    badge,
+                    sx,
+                    cy,
+                    seg.font_size,
+                    item_h,
+                    t.fg1,
+                    t.fg,
+                );
+            } else {
+                if seg.style == InlineStyle::Code && !*is_code {
+                    let bh = (seg.font_size + 6.0).min(item_h - 2.0);
+                    ctx.fill_rect(sx - 2.0, cy - bh * 0.5, seg.width + 4.0, bh, 4.0, t.fg1);
+                }
+                let color = match seg.style {
+                    InlineStyle::Italic if !*is_code => t.fg2,
+                    _ if *is_quote => t.fg2,
+                    _ => t.fg,
+                };
+                ctx.draw_text_styled(
+                    sx,
+                    cy,
+                    &seg.text,
+                    seg.font_size,
+                    seg.weight,
+                    TextAlign::Left,
+                    color,
+                );
+            }
+        }
+    }
+}
+
+fn draw_host_help_progress_strip(
+    ctx: &uipod_plugin_sdk::HostContext<'_>,
+    metrics: &mut uipod_ebook::FontMetricsTable,
+    t: PluginTheme,
+    sw: f32,
+    sh: f32,
+    progress: f32,
+    readout: &str,
+) {
+    use uipod_ebook::READER_SPEC;
+    use uipod_plugin_sdk::{FontWeight, TextAlign};
+
+    let strip_y = sh - READER_SPEC.bottom_strip_h;
+    ctx.fill_rect(0.0, strip_y, sw, READER_SPEC.bottom_strip_h, 0.0, t.bg);
+
+    let fsz = READER_SPEC.progress_label_font;
+    let lbl_w = metrics.measure_text(readout, fsz, 2);
+    let right_x = sw - READER_SPEC.screen_margin_x;
+    let bar_x = READER_SPEC.screen_margin_x;
+    let bar_w = (right_x - lbl_w - READER_SPEC.progress_label_gap - bar_x).max(80.0);
+    let bar_h = READER_SPEC.progress_bar_h;
+    let center_y = strip_y + READER_SPEC.bottom_strip_h * 0.5;
+    let bar_y = (center_y - bar_h * 0.5).round();
+    let r = READER_SPEC.progress_bar_radius;
+
+    ctx.fill_rect(bar_x, bar_y, bar_w, bar_h, r, t.bg);
+    ctx.stroke_rect(
+        bar_x,
+        bar_y,
+        bar_w,
+        bar_h,
+        r,
+        READER_SPEC.progress_bar_stroke,
+        t.fg2,
+    );
+
+    let inset = READER_SPEC.progress_bar_inset;
+    let inner_max_w = (bar_w - inset * 2.0).max(0.0);
+    let fill_w = (inner_max_w * progress.clamp(0.0, 1.0)).round();
+    if fill_w >= 2.0 {
+        let inner_h = (bar_h - inset * 2.0).max(2.0);
+        let inner_r = (inner_h * 0.5).min(fill_w * 0.5);
+        ctx.fill_rect(bar_x + inset, bar_y + inset, fill_w, inner_h, inner_r, t.fg);
+    }
+
+    ctx.draw_text(
+        right_x,
+        center_y,
+        readout,
+        fsz,
+        FontWeight::SemiBold,
+        TextAlign::Right,
+        t.fg2,
+    );
+}
+
+fn open_in_memory_reader_options(
+    ctx: &uipod_plugin_sdk::HostContext<'_>,
+    session: &mut uipod_ebook::BookSession,
+    prefs: &mut uipod_ebook::ReaderPrefs,
+    sw: f32,
+    sh: f32,
+) -> bool {
+    use uipod_ebook::{
+        ProgressDisplay, ReaderFont, ReadingMode, READER_FONT_SIZES, READER_LINE_SPACINGS,
+    };
+    use uipod_plugin_sdk::{MenuDirOutcome, MenuItem};
+
+    let mut sel = 0usize;
+    loop {
+        let mode_lbl = match prefs.mode {
+            ReadingMode::Paginated => ctx.tr("Pages (↔)", "Сторінки (↔)"),
+            ReadingMode::Scroll => ctx.tr("Scroll (↕)", "Прокрутка (↕)"),
+        };
+        let font_lbl = match prefs.font {
+            ReaderFont::Sans => ctx.tr("Geologica (Sans)", "Geologica (Без засічок)"),
+            ReaderFont::Serif => ctx.tr("Noto Serif", "Noto Serif (Із засічками)"),
+        };
+        let sz_lbl = match prefs.size_idx {
+            0 => ctx.tr("Small", "Малий"),
+            1 => ctx.tr("Medium", "Середній"),
+            2 => ctx.tr("Large", "Великий"),
+            _ => ctx.tr("Extra Large", "Дуже великий"),
+        };
+        let sp_lbl = match prefs.spacing_idx {
+            0 => ctx.tr("Compact", "Щільний"),
+            1 => ctx.tr("Normal", "Звичайний"),
+            _ => ctx.tr("Relaxed", "Широкий"),
+        };
+        let prog_lbl = match prefs.progress_display {
+            ProgressDisplay::Percent => ctx.tr("Percent", "Відсотки"),
+            ProgressDisplay::Pages => ctx.tr("Pages", "Сторінки"),
+        };
+        let items = [
+            MenuItem::option(ctx.tr("Reading Mode", "Режим читання"), mode_lbl),
+            MenuItem::option(ctx.tr("Font", "Шрифт"), font_lbl),
+            MenuItem::option(ctx.tr("Font Size", "Розмір шрифту"), sz_lbl),
+            MenuItem::option(ctx.tr("Line Spacing", "Міжрядковий інтервал"), sp_lbl),
+            MenuItem::option(ctx.tr("Progress Label", "Індикатор прогресу"), prog_lbl),
+            MenuItem::action(ctx.tr("Go to Beginning", "На початок")),
+            MenuItem::action(ctx.tr("Go to End", "У кінець")),
+            MenuItem::action(ctx.tr("Close Help", "Закрити довідку")),
+        ];
+        match ctx.show_menu_dir(ctx.tr("Reader Options", "Опції читалки"), &items, sel) {
+            MenuDirOutcome::Cancelled => return false,
+            MenuDirOutcome::ForceExit => return true,
+            MenuDirOutcome::Activated { index, dir } => {
+                sel = index;
+                match index {
+                    0 => {
+                        session.view.refresh_anchor_from_mode(prefs.mode);
+                        let spot = session.view.anchor_offset;
+                        prefs.mode = prefs.mode.toggle();
+                        let _ = ctx.save_plugin_data(
+                            "text_viewer",
+                            "settings.txt",
+                            prefs.serialize().as_bytes(),
+                        );
+                        session.view.sync_to_anchor(spot);
+                    }
+                    1 => {
+                        session.view.refresh_anchor_from_mode(prefs.mode);
+                        prefs.font = prefs.font.toggle();
+                        let _ = ctx.save_plugin_data(
+                            "text_viewer",
+                            "settings.txt",
+                            prefs.serialize().as_bytes(),
+                        );
+                        session.view.invalidate_layout();
+                    }
+                    2 => {
+                        session.view.refresh_anchor_from_mode(prefs.mode);
+                        let n = READER_FONT_SIZES.len();
+                        prefs.size_idx = if dir < 0 {
+                            (prefs.size_idx + n - 1) % n
+                        } else {
+                            (prefs.size_idx + 1) % n
+                        };
+                        let _ = ctx.save_plugin_data(
+                            "text_viewer",
+                            "settings.txt",
+                            prefs.serialize().as_bytes(),
+                        );
+                        session.view.invalidate_layout();
+                    }
+                    3 => {
+                        session.view.refresh_anchor_from_mode(prefs.mode);
+                        let n = READER_LINE_SPACINGS.len();
+                        prefs.spacing_idx = if dir < 0 {
+                            (prefs.spacing_idx + n - 1) % n
+                        } else {
+                            (prefs.spacing_idx + 1) % n
+                        };
+                        let _ = ctx.save_plugin_data(
+                            "text_viewer",
+                            "settings.txt",
+                            prefs.serialize().as_bytes(),
+                        );
+                        session.view.invalidate_layout();
+                    }
+                    4 => {
+                        prefs.progress_display = prefs.progress_display.toggle();
+                        let _ = ctx.save_plugin_data(
+                            "text_viewer",
+                            "settings.txt",
+                            prefs.serialize().as_bytes(),
+                        );
+                    }
+                    5 if dir >= 0 => {
+                        session.jump_to_beginning(prefs, sw, sh);
+                        return false;
+                    }
+                    6 if dir >= 0 => {
+                        session.jump_to_end(prefs, sw, sh);
+                        return false;
+                    }
+                    5 | 6 => {}
+                    _ => return false,
+                }
+            }
+        }
+    }
+}
+
+unsafe extern "C" fn api_open_text_viewer(
+    title_utf8: *const c_char,
+    body_utf8: *const c_char,
+) -> bool {
+    use uipod_ebook::{
+        BookSession, BookmarkHint, ReaderPrefs, ReadingMode, VisualItemKind, READER_FONT_SIZES,
+        READER_LINE_SPACINGS, READER_SPEC,
+    };
+
+    let title = unsafe { cstr_to_string(title_utf8) };
+    let body = unsafe { cstr_to_string(body_utf8) };
+    if body.is_empty() {
+        return false;
+    }
+
+    // Temporarily run in utility (`is_menu_driven = false`) mode so short `B` exits `Text Viewer`
+    // cleanly back to the caller plugin while `Hold B` (>= 650 ms) still triggers system Home exit!
+    let prev_state = unsafe {
+        with_active_ctx(|ctx| {
+            let prev_md = ctx.is_menu_driven;
+            ctx.is_menu_driven = false;
+            ctx.b_hold_start_ms = None;
+            ctx.repeat_btn = 0;
+            let sdl = &mut *ctx.sdl;
+            sdl.drain_and_suppress_held_inputs(sdl_ticks_ms(), 60);
+            prev_md
+        })
+    };
+    let Some(saved_menu_driven) = prev_state else {
+        return false;
+    };
+
+    let api = build_plugin_api_table();
+    let hctx = unsafe { uipod_plugin_sdk::HostContext::from_raw(&api) };
+
+    let mut prefs = hctx
+        .load_plugin_data("text_viewer", "settings.txt")
+        .and_then(|b| String::from_utf8(b).ok())
+        .map(|s| ReaderPrefs::deserialize(&s))
+        .unwrap_or_default();
+    // Always show header inside Help so the plugin's Help title is clearly visible!
+    prefs.hide_ui = false;
+
+    let mut session = match BookSession::open_bytes(
+        "help.md",
+        body.into_bytes(),
+        None,
+        BookmarkHint::None,
+    ) {
+        Ok(mut s) => {
+            if !title.trim().is_empty() {
+                s.index.title = title.clone();
+            }
+            s
+        }
+        Err(_) => {
+            unsafe {
+                with_active_ctx(|ctx| {
+                    ctx.is_menu_driven = saved_menu_driven;
+                });
+            }
+            return false;
+        }
+    };
+
+    let header_title = if title.trim().is_empty() {
+        hctx.tr("Help", "Довідка").to_string()
+    } else {
+        title
+    };
+    let mut scroll_vel = 0.0f32;
+    let mut last_frame_ms = hctx.ticks_ms();
+    let mut force_exit_out = false;
+
+    loop {
+        let now_ms = hctx.ticks_ms();
+        let dt_sec = ((now_ms.saturating_sub(last_frame_ms) as f32) / 1000.0).clamp(0.0, 0.05);
+        last_frame_ms = now_ms;
+
+        let t = hctx.theme();
+        let (sw, sh) = hctx.begin_responsive_frame(t.bg, true, &header_title);
+        session.ensure_layout(&prefs, sw, sh);
+
+        let col_x = session.view.col_x;
+        let col_w = session.view.col_w;
+
+        match prefs.mode {
+            ReadingMode::Paginated => {
+                if let Some(ps) = session.view.pages.get(session.view.current_page).copied() {
+                    let page_top = session
+                        .view
+                        .items
+                        .get(ps.start_item)
+                        .map_or(0.0, |it| it.y_scroll);
+                    let vis_draw: Vec<(f32, f32, VisualItemKind)> = session.view.items
+                        [ps.start_item..ps.end_item]
+                        .iter()
+                        .map(|it| {
+                            (
+                                session.view.viewport_top_y + (it.y_scroll - page_top),
+                                it.height,
+                                it.kind.clone(),
+                            )
+                        })
+                        .collect();
+                    for (sy, ih, kind) in &vis_draw {
+                        draw_host_help_line(&hctx, t, col_x, col_w, *sy, *ih, kind);
+                    }
+                }
+            }
+            ReadingMode::Scroll => {
+                let clip_top = session.view.viewport_top_y;
+                let clip_bot = session.view.viewport_top_y + session.view.viewport_h;
+                let scroll_px = session.view.scroll_px;
+                let base_y = session.view.viewport_top_y;
+                for it in &session.view.items {
+                    let sy = base_y + it.y_scroll - scroll_px;
+                    if sy > clip_bot {
+                        break;
+                    }
+                    if sy + it.height < clip_top || sy < READER_SPEC.header_content_top_y - 8.0 {
+                        continue;
+                    }
+                    draw_host_help_line(&hctx, t, col_x, col_w, sy, it.height, &it.kind);
+                }
+            }
+        }
+
+        let (prog, readout) = session.progress_metrics(&prefs);
+        draw_host_help_progress_strip(&hctx, &mut session.metrics, t, sw, sh, prog, &readout);
+        hctx.present();
+
+        let inp = hctx.poll_input(if scroll_vel.abs() > 1.0 { 16 } else { 120 });
+        if inp.should_exit {
+            force_exit_out = true;
+            break;
+        }
+        if inp.pressed(sdk_btn::B) {
+            break;
+        }
+        if inp.pressed(sdk_btn::START) {
+            hctx.audio_toggle_play_pause();
+        }
+        if inp.pressed(sdk_btn::L2) {
+            hctx.audio_prev();
+        } else if inp.pressed(sdk_btn::R2) {
+            hctx.audio_next();
+        }
+        if inp.pressed(sdk_btn::SELECT) {
+            session.view.refresh_anchor_from_mode(prefs.mode);
+            let spot = session.view.anchor_offset;
+            prefs.mode = prefs.mode.toggle();
+            let _ = hctx.save_plugin_data(
+                "text_viewer",
+                "settings.txt",
+                prefs.serialize().as_bytes(),
+            );
+            session.view.sync_to_anchor(spot);
+            scroll_vel = 0.0;
+            continue;
+        }
+        if inp.pressed(sdk_btn::X) {
+            session.view.refresh_anchor_from_mode(prefs.mode);
+            prefs.size_idx = (prefs.size_idx + 1) % READER_FONT_SIZES.len();
+            let _ = hctx.save_plugin_data(
+                "text_viewer",
+                "settings.txt",
+                prefs.serialize().as_bytes(),
+            );
+            session.view.invalidate_layout();
+            continue;
+        }
+        if inp.suspend_to_menu() {
+            scroll_vel = 0.0;
+            continue;
+        }
+        if inp.menu_requested || inp.pressed(sdk_btn::MENU) {
+            scroll_vel = 0.0;
+            if open_in_memory_reader_options(&hctx, &mut session, &mut prefs, sw, sh) {
+                force_exit_out = true;
+                break;
+            }
+            last_frame_ms = hctx.ticks_ms();
+            continue;
+        }
+
+        let click_t = hctx.ticks_ms();
+        match prefs.mode {
+            ReadingMode::Paginated => {
+                if inp.pressed(sdk_btn::LEFT | sdk_btn::L | sdk_btn::UP) {
+                    let _ = session.step_page(-1, &prefs, click_t, sw, sh);
+                } else if inp.pressed(sdk_btn::RIGHT | sdk_btn::R | sdk_btn::DOWN) {
+                    let _ = session.step_page(1, &prefs, click_t, sw, sh);
+                }
+            }
+            ReadingMode::Scroll => {
+                let line_step =
+                    (READER_FONT_SIZES[prefs.size_idx] * READER_LINE_SPACINGS[prefs.spacing_idx])
+                        .round();
+                if inp.pressed(sdk_btn::LEFT | sdk_btn::L) {
+                    scroll_vel = 0.0;
+                    let step = -(session.view.viewport_h - line_step).max(line_step);
+                    let _ = session.scroll_by_px(step, &prefs, click_t, sw, sh, true);
+                } else if inp.pressed(sdk_btn::RIGHT | sdk_btn::R) {
+                    scroll_vel = 0.0;
+                    let step = (session.view.viewport_h - line_step).max(line_step);
+                    let _ = session.scroll_by_px(step, &prefs, click_t, sw, sh, true);
+                } else if inp.held(sdk_btn::UP) {
+                    let target_v = -560.0;
+                    scroll_vel =
+                        (scroll_vel + (target_v - scroll_vel) * (dt_sec * 9.0).min(1.0)).min(-220.0);
+                    let delta = if inp.pressed(sdk_btn::UP) && scroll_vel.abs() < 260.0 {
+                        -line_step
+                    } else {
+                        scroll_vel * dt_sec
+                    };
+                    let _ = session.scroll_by_px(
+                        delta,
+                        &prefs,
+                        click_t,
+                        sw,
+                        sh,
+                        inp.pressed(sdk_btn::UP),
+                    );
+                } else if inp.held(sdk_btn::DOWN) {
+                    let target_v = 560.0;
+                    scroll_vel =
+                        (scroll_vel + (target_v - scroll_vel) * (dt_sec * 9.0).min(1.0)).max(220.0);
+                    let delta = if inp.pressed(sdk_btn::DOWN) && scroll_vel.abs() < 260.0 {
+                        line_step
+                    } else {
+                        scroll_vel * dt_sec
+                    };
+                    let _ = session.scroll_by_px(
+                        delta,
+                        &prefs,
+                        click_t,
+                        sw,
+                        sh,
+                        inp.pressed(sdk_btn::DOWN),
+                    );
+                } else if scroll_vel.abs() > 1.0 {
+                    scroll_vel *= (1.0 - dt_sec * 14.0).max(0.0);
+                    if scroll_vel.abs() < 12.0 {
+                        scroll_vel = 0.0;
+                    } else {
+                        let _ = session.scroll_by_px(
+                            scroll_vel * dt_sec,
+                            &prefs,
+                            click_t,
+                            sw,
+                            sh,
+                            false,
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    unsafe {
+        with_active_ctx(|ctx| {
+            ctx.is_menu_driven = saved_menu_driven;
+            ctx.b_hold_start_ms = None;
+            ctx.repeat_btn = 0;
+            let sdl = &mut *ctx.sdl;
+            sdl.drain_and_suppress_held_inputs(sdl_ticks_ms(), 60);
+        });
+    }
+    force_exit_out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn plugin_api_v12_table_populates_all_55_fields() {
+    fn plugin_api_v13_table_populates_all_56_fields() {
         let api = build_plugin_api_table();
         assert_eq!(api.api_version, UIPOD_PLUGIN_API_VERSION);
-        assert_eq!(api.api_version, 12);
+        assert_eq!(api.api_version, 13);
         assert_eq!((api.get_language)(), 0);
         assert_eq!(
             core::mem::size_of::<UIPodPluginApi>(),
-            55 * core::mem::size_of::<usize>()
+            56 * core::mem::size_of::<usize>()
         );
     }
 
@@ -2346,6 +2927,85 @@ mod tests {
             fs::read(&state_file).unwrap(),
             b"BOARD_MOVES_TIMER_80",
             "saved state file must remain intact across multiple sleep/wake cycles"
+        );
+
+        // 4b. Open universal `Text Viewer` `Help` with `{KEY}` inline badges via `open_help_text`,
+        //     sleep/wake via `POWER` while `Text Viewer` is open (0 dark swaps), then press `B`
+        //     to return cleanly to the paused plugin with `state_file` untouched!
+        let help_phase = std::sync::Arc::new(std::sync::atomic::AtomicU8::new(0));
+        let help_phase_ref = help_phase.clone();
+        let help_dark_swaps = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let help_dark_swaps_ref = help_dark_swaps.clone();
+        let help_blank_base = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(u64::MAX));
+        let help_blank_base_ref = help_blank_base.clone();
+        set_test_sleep_hook(Some(Box::new(move |_ms| {
+            let s = unsafe { &mut *(sdl_ptr as *mut SdlDisplayContext) };
+            let ph = help_phase_ref.load(std::sync::atomic::Ordering::SeqCst);
+            if s.screen_blanked {
+                let cur_swaps = s.swap_count();
+                let base = help_blank_base_ref.load(std::sync::atomic::Ordering::SeqCst);
+                if base == u64::MAX {
+                    help_blank_base_ref.store(cur_swaps, std::sync::atomic::Ordering::SeqCst);
+                } else {
+                    help_dark_swaps_ref.store(
+                        cur_swaps.saturating_sub(base),
+                        std::sync::atomic::Ordering::SeqCst,
+                    );
+                }
+            }
+            match ph {
+                0 => {
+                    // Frame 1 inside `Text Viewer`: press `POWER` to sleep!
+                    help_phase_ref.store(1, std::sync::atomic::Ordering::SeqCst);
+                    s.queue_test_power_short_press();
+                }
+                1 if s.screen_blanked => {
+                    // Wait one dark poll tick, then press `POWER` again to wake!
+                    help_phase_ref.store(2, std::sync::atomic::Ordering::SeqCst);
+                    advance_test_virtual_clock_ms(1_000);
+                }
+                2 if s.screen_blanked => {
+                    help_phase_ref.store(3, std::sync::atomic::Ordering::SeqCst);
+                    advance_test_virtual_clock_ms(1_000);
+                    s.queue_test_power_short_press();
+                }
+                3 if !s.screen_blanked => {
+                    // Post-wake: advance past debounce guard and press `B` to close `Text Viewer` Help!
+                    help_phase_ref.store(4, std::sync::atomic::Ordering::SeqCst);
+                    advance_test_virtual_clock_ms(120);
+                    s.set_test_joy_mask(core_btn::B);
+                }
+                4 => {
+                    help_phase_ref.store(5, std::sync::atomic::Ordering::SeqCst);
+                    s.set_test_joy_mask(0);
+                }
+                _ => {}
+            }
+        })));
+        let should_exit_after_help = uipod_plugin_sdk::ui::open_help_text(
+            &api,
+            "Sudoku — Help",
+            "## Controls\n\n- {A}  Place digit\n- {DPAD}  Move cursor\n- {B}  Back",
+        );
+        set_test_sleep_hook(None);
+        assert!(
+            !should_exit_after_help,
+            "closing Text Viewer Help with B must return cleanly to paused plugin (should_exit=false)"
+        );
+        assert!(
+            help_blank_base.load(std::sync::atomic::Ordering::SeqCst) != u64::MAX,
+            "Text Viewer Help must enter panel_dark on short POWER press"
+        );
+        assert_eq!(
+            help_dark_swaps.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "zero EGL swaps permitted while panel_dark during Text Viewer Help sleep"
+        );
+        assert!(!hw_is_panel_dark());
+        assert_eq!(
+            fs::read(&state_file).unwrap(),
+            b"BOARD_MOVES_TIMER_80",
+            "paused plugin state must remain untouched after returning from Text Viewer Help"
         );
 
         // 5. Verify long-press `POWER` (`>= 1.5s`) triggers `poweroff_requested` + `should_exit`

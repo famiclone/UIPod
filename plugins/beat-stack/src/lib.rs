@@ -30,36 +30,11 @@ const BEAT_STACK_HELP: PluginHelpContent = PluginHelpContent {
     title_en: "Beat Stack — Help",
     title_uk: "Біт Стек — Довідка",
     controls: &[
-        HelpControl {
-            key_en: "Left / Right",
-            key_uk: "Вліво / Вправо",
-            action_en: "Move & push single crate",
-            action_uk: "Рух і штовхання ящика",
-        },
-        HelpControl {
-            key_en: "B",
-            key_uk: "B",
-            action_en: "Jump vertically",
-            action_uk: "Вертикальний стрибок",
-        },
-        HelpControl {
-            key_en: "L1 / R1 or B+←/→",
-            key_uk: "L1 / R1 або B+←/→",
-            action_en: "Diagonal leap onto crate",
-            action_uk: "Діагональний стрибок",
-        },
-        HelpControl {
-            key_en: "L2 / R2",
-            key_uk: "L2 / R2",
-            action_en: "Previous / Next track",
-            action_uk: "Попередній / Наступний трек",
-        },
-        HelpControl {
-            key_en: "Start / Menu",
-            key_uk: "Start / Menu",
-            action_en: "Pause, sync & difficulty",
-            action_uk: "Пауза, синхр. та складність",
-        },
+        HelpControl::same_key("{LEFT} / {RIGHT}", "Move & push single crate", "Рух і штовхання ящика"),
+        HelpControl::same_key("{B}", "Jump vertically", "Вертикальний стрибок"),
+        HelpControl::new("{L1} / {R1} or {B}+{LEFT}/{RIGHT}", "{L1} / {R1} або {B}+{LEFT}/{RIGHT}", "Diagonal leap onto crate", "Діагональний стрибок"),
+        HelpControl::same_key("{L2} / {R2}", "Previous / Next track", "Попередній / Наступний трек"),
+        HelpControl::same_key("{START} / {MENU}", "Pause, sync & difficulty", "Пауза, синхр. та складність"),
     ],
     rules_en: &[
         "Push crates into 2×2+ matching color squares or a full 12-crate floor row.",

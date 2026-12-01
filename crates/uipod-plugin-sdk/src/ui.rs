@@ -5,8 +5,9 @@
 //! - [`draw_header`] / [`begin_screen`]: exact `1024x768` UIPod `Header` bar (`48px` SemiBold title,
 //!   left Play/Pause glyph, right SD/source + Battery icons, `(32, 112, 960, 4)` `fg1` divider).
 //! - [`draw_status_strip`]: single-row status strip directly below the header divider at main-app scale (`28px`).
-//! - [`PluginContextMenu`] & [`PluginHelpModal`]: native UIPod context menu (`START` / `MENU`) with
-//!   standardized `Continue`, `< inline cycle >` options, `New Game`, localized **`Help` (`Довідка`)**, and `Exit`.
+//! - [`PluginContextMenu`] & [`open_help_text`]: native UIPod context menu (`START` / `MENU`) with
+//!   standardized `Continue`, `< inline cycle >` options, `New Game`, universal **`Help` (`Довідка`)**
+//!   via `Text Viewer` (`{KEY}` inline button badges), and `Exit`.
 //! - [`NativeToastPopup`] & [`NativeConfirmPopup`] ([`NativePopup`]): exact visual twins of UIPod's
 //!   `VolumeBarPopup` / `HudStack` cards (`r = 16`, `4px` `fg2` inside border, crisp main-app typography,
 //!   and inverted `fg`/`bg` action pills).
@@ -14,8 +15,8 @@
 use crate::puzzle_kit::{NativeMenuDesc, NativeMenuRow, PluginCanvas};
 pub use crate::MenuDirOutcome;
 use crate::{
-    btn, FontWeight, HostContext, MenuItem, PluginTheme, TextAlign, CONTENT_TOP_Y, SCREEN_HEIGHT,
-    SCREEN_WIDTH,
+    btn, sanitize_cstring, FontWeight, HostContext, MenuItem, PluginTheme, TextAlign,
+    UIPodPluginApi, CONTENT_TOP_Y, SCREEN_HEIGHT, SCREEN_WIDTH,
 };
 
 /// Declarative layout and main-app typography tokens for all UIPod plugins (`1024x768`).
@@ -68,18 +69,6 @@ pub struct PluginUiLayoutSpec {
     pub popup_btn_radius: f32,
     pub popup_btn_stroke_w: f32,
     pub popup_btn_fsz: f32,
-    // Context-Menu `Help` Modal (`PluginHelpModal`)
-    pub help_card_x: f32,
-    pub help_card_y: f32,
-    pub help_card_w: f32,
-    pub help_card_h: f32,
-    pub help_pad_x: f32,
-    pub help_pad_y: f32,
-    pub help_row_h: f32,
-    pub help_visible_rows: usize,
-    pub help_section_fsz: f32,
-    pub help_key_fsz: f32,
-    pub help_text_fsz: f32,
 }
 
 pub const UI_SPEC: PluginUiLayoutSpec = PluginUiLayoutSpec {
@@ -126,17 +115,6 @@ pub const UI_SPEC: PluginUiLayoutSpec = PluginUiLayoutSpec {
     popup_btn_radius: 12.0,
     popup_btn_stroke_w: 2.5,
     popup_btn_fsz: 28.0,
-    help_card_x: 32.0,
-    help_card_y: 132.0,
-    help_card_w: 960.0,
-    help_card_h: 608.0,
-    help_pad_x: 28.0,
-    help_pad_y: 20.0,
-    help_row_h: 72.0,
-    help_visible_rows: 7,
-    help_section_fsz: 30.0,
-    help_key_fsz: 26.0,
-    help_text_fsz: 28.0,
 };
 
 #[inline]
@@ -826,7 +804,7 @@ pub fn draw_popup_pill_button(
 }
 
 /* ========================================================================== */
-/*  Built-In Context-Menu `Help` Screen / Modal (`PluginHelpModal`)           */
+/*  Universal `Text Viewer` `Help` Content (`PluginHelpContent`)              */
 /* ========================================================================== */
 
 /// Single localized button mapping row in [`PluginHelpContent`].
@@ -891,288 +869,91 @@ impl PluginHelpContent {
             format!("{} — Help", self.title_en)
         }
     }
-}
 
-#[derive(Clone, Copy)]
-enum HelpDisplayLine<'a> {
-    Section(&'a str),
-    Control { key: &'a str, action: &'a str },
-    Rule(&'a str),
-}
+    /// Formats localized `Controls` + `Rules` into structured `Text Viewer` Markdown
+    /// with `{KEY}` inline hardware keycap badge markup.
+    pub fn format_markdown(&self, uk: bool) -> String {
+        self.format_markdown_with_notes(uk, &[])
+    }
 
-fn collect_help_lines<'a>(content: &'a PluginHelpContent, uk: bool) -> Vec<HelpDisplayLine<'a>> {
-    let mut out = Vec::with_capacity(content.controls.len() + content.rules_en.len() + 2);
-    if !content.controls.is_empty() {
-        out.push(HelpDisplayLine::Section(if uk {
-            "Керування"
-        } else {
-            "Controls"
-        }));
-        for ctrl in content.controls {
-            out.push(HelpDisplayLine::Control {
-                key: if uk { ctrl.key_uk } else { ctrl.key_en },
-                action: if uk { ctrl.action_uk } else { ctrl.action_en },
+    /// Variant of [`PluginHelpContent::format_markdown`] appending optional live session bullets.
+    pub fn format_markdown_with_notes(&self, uk: bool, extra_notes: &[&str]) -> String {
+        let mut out = String::with_capacity(768);
+        if !self.controls.is_empty() {
+            out.push_str(if uk {
+                "## Керування\n\n"
+            } else {
+                "## Controls\n\n"
             });
+            for ctrl in self.controls {
+                let key = if uk { ctrl.key_uk } else { ctrl.key_en };
+                let action = if uk { ctrl.action_uk } else { ctrl.action_en };
+                out.push_str(key);
+                out.push_str("  ");
+                out.push_str(action);
+                out.push('\n');
+            }
         }
-    }
-    let rules = if uk {
-        content.rules_uk
-    } else {
-        content.rules_en
-    };
-    if !rules.is_empty() {
-        out.push(HelpDisplayLine::Section(if uk {
-            "Правила"
-        } else {
-            "Rules"
-        }));
-        for &r in rules {
-            out.push(HelpDisplayLine::Rule(r));
-        }
-    }
-    out
-}
-
-/// Scrollable native-styled `Help` (`Довідка`) screen/modal rendered in full main-app font size (`28px–30px`),
-/// dismissible with `B` or `A`.
-#[derive(Clone, Debug, Default)]
-pub struct PluginHelpModal {
-    pub open: bool,
-    pub scroll: usize,
-}
-
-/// Alias matching `TASK_SPEC` Section 2 `PluginHelpView`.
-pub type PluginHelpView = PluginHelpModal;
-
-impl PluginHelpModal {
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    pub fn open(&mut self) {
-        self.open = true;
-        self.scroll = 0;
-    }
-
-    pub fn close(&mut self) {
-        self.open = false;
-        self.scroll = 0;
-    }
-
-    /// Processes `Up`/`Down` (`L`/`R` page) scroll and dismisses cleanly on `B`, `A`, `START`, or `MENU`.
-    /// Returns `true` if the help modal consumed the input event.
-    pub fn handle_input(
-        &mut self,
-        pressed: u32,
-        content: &PluginHelpContent,
-        uk: bool,
-    ) -> bool {
-        if !self.open {
-            return false;
-        }
-        if (pressed & (btn::B | btn::A | btn::START | btn::MENU | 0x4000)) != 0 {
-            self.close();
-            return true;
-        }
-        let total = collect_help_lines(content, uk).len();
-        let max_scroll = total.saturating_sub(UI_SPEC.help_visible_rows);
-        if (pressed & btn::UP) != 0 {
-            self.scroll = self.scroll.saturating_sub(1);
-            return true;
-        }
-        if (pressed & btn::DOWN) != 0 {
-            self.scroll = (self.scroll + 1).min(max_scroll);
-            return true;
-        }
-        if (pressed & btn::L) != 0 {
-            self.scroll = self.scroll.saturating_sub(UI_SPEC.help_visible_rows);
-            return true;
-        }
-        if (pressed & btn::R) != 0 {
-            self.scroll = (self.scroll + UI_SPEC.help_visible_rows).min(max_scroll);
-            return true;
-        }
-        false
-    }
-
-    pub fn draw(
-        &self,
-        c: &mut dyn PluginCanvas,
-        t: PluginTheme,
-        content: &PluginHelpContent,
-        uk: bool,
-        audio_status: u32,
-    ) {
-        self.draw_w(
-            c,
-            t,
-            UI_SPEC.screen_w,
-            UI_SPEC.screen_h,
-            content,
-            uk,
-            audio_status,
-        );
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub fn draw_w(
-        &self,
-        c: &mut dyn PluginCanvas,
-        t: PluginTheme,
-        screen_w: f32,
-        screen_h: f32,
-        content: &PluginHelpContent,
-        uk: bool,
-        audio_status: u32,
-    ) {
-        if !self.open {
-            return;
-        }
-        let s = &UI_SPEC;
-        let hdr_title = content.header_title(uk);
-        draw_header(c, t, &hdr_title, audio_status);
-
-        let card_x = s.help_card_x;
-        let card_y = s.help_card_y;
-        let card_w = (screen_w - s.help_card_x * 2.0).max(400.0);
-        let card_h = (screen_h - card_y - 24.0).max(320.0);
-
-        // Full-content native card below the system header
-        c.fill_rect(0.0, s.header_band_h, screen_w, screen_h - s.header_band_h, 0.0, t.bg);
-        c.fill_rect(card_x, card_y, card_w, card_h, s.popup_radius, t.bg);
-        c.stroke_rect(
-            card_x,
-            card_y,
-            card_w,
-            card_h,
-            s.popup_radius,
-            s.popup_stroke_w,
-            t.fg2,
-        );
-
-        let lines = collect_help_lines(content, uk);
-        let visible = ((card_h - s.help_pad_y * 2.0) / s.help_row_h)
-            .floor()
-            .max(4.0) as usize;
-        let max_scroll = lines.len().saturating_sub(visible);
-        let start = self.scroll.min(max_scroll);
-        let end = (start + visible).min(lines.len());
-
-        let has_scroll = lines.len() > visible;
-        let inner_left = card_x + s.help_pad_x;
-        let inner_right = if has_scroll {
-            card_x + card_w - s.help_pad_x - 22.0
-        } else {
-            card_x + card_w - s.help_pad_x
-        };
-
-        for (slot, line) in lines[start..end].iter().enumerate() {
-            let row_top = card_y + s.help_pad_y + (slot as f32) * s.help_row_h;
-            let cy = row_top + s.help_row_h * 0.5;
-
-            match *line {
-                HelpDisplayLine::Section(heading) => {
-                    c.draw_text(
-                        inner_left,
-                        cy,
-                        heading,
-                        s.help_section_fsz,
-                        FontWeight::Bold,
-                        TextAlign::Left,
-                        t.fg,
-                    );
-                    let hw = c.measure_text(heading, s.help_section_fsz, FontWeight::Bold);
-                    let rule_x = inner_left + hw + 18.0;
-                    if inner_right > rule_x + 24.0 {
-                        c.fill_rect(rule_x, cy - 1.5, inner_right - rule_x, 3.0, 1.5, t.fg1);
-                    }
-                }
-                HelpDisplayLine::Control { key, action } => {
-                    // Key badge pill on the left (`fg2` pill with `bg` text) + crisp `28px` action label
-                    let kw = c.measure_text(key, s.help_key_fsz, FontWeight::Bold);
-                    let pill_w = (kw + 26.0).ceil().max(64.0);
-                    let pill_h = 44.0;
-                    let pill_y = cy - pill_h * 0.5;
-                    c.fill_rect(inner_left, pill_y, pill_w, pill_h, 10.0, t.fg2);
-                    c.draw_text(
-                        inner_left + pill_w * 0.5,
-                        cy,
-                        key,
-                        s.help_key_fsz,
-                        FontWeight::Bold,
-                        TextAlign::Center,
-                        t.bg,
-                    );
-                    c.draw_text(
-                        inner_left + pill_w + 20.0,
-                        cy,
-                        action,
-                        s.help_text_fsz,
-                        FontWeight::Medium,
-                        TextAlign::Left,
-                        t.fg,
-                    );
-                }
-                HelpDisplayLine::Rule(rule_text) => {
-                    c.fill_circle(inner_left + 8.0, cy, 5.0, t.fg2);
-                    c.draw_text(
-                        inner_left + 26.0,
-                        cy,
-                        rule_text,
-                        s.help_text_fsz,
-                        FontWeight::Medium,
-                        TextAlign::Left,
-                        t.fg,
-                    );
+        let rules = if uk { self.rules_uk } else { self.rules_en };
+        let has_notes = extra_notes.iter().any(|n| !n.trim().is_empty());
+        if !rules.is_empty() || has_notes {
+            if !out.is_empty() {
+                out.push('\n');
+            }
+            out.push_str(if uk {
+                "## Правила\n\n"
+            } else {
+                "## Rules\n\n"
+            });
+            for &rule in rules {
+                out.push_str("- ");
+                out.push_str(rule);
+                out.push('\n');
+            }
+            for &note in extra_notes {
+                let trimmed = note.trim();
+                if !trimmed.is_empty() {
+                    out.push_str("- ");
+                    out.push_str(trimmed);
+                    out.push('\n');
                 }
             }
         }
-
-        // Native 4-shade scrollbar when rows exceed 1 page
-        if has_scroll {
-            let sb_w = 10.0;
-            let sb_x = card_x + card_w - 22.0;
-            let sb_y = card_y + s.help_pad_y + 4.0;
-            let sb_h = (card_h - s.help_pad_y * 2.0 - 8.0).max(48.0);
-            c.fill_rect(sb_x, sb_y, sb_w, sb_h, 5.0, t.fg1);
-
-            let thumb_h = ((visible as f32 / lines.len() as f32) * sb_h)
-                .round()
-                .clamp(32.0, sb_h);
-            let travel = (sb_h - thumb_h).max(0.0);
-            let frac = if max_scroll > 0 {
-                (start as f32) / (max_scroll as f32)
-            } else {
-                0.0
-            };
-            c.fill_rect(sb_x, sb_y + travel * frac, sb_w, thumb_h, 5.0, t.fg);
-        }
+        out
     }
 }
 
-/// Runs the blocking `PluginHelpModal` loop on native `HostContext` plugins (`Tetris`, `Snake`, etc.).
-/// Returns `true` ONLY if a system `should_exit` interrupt occurred (Hold-`B` Home / USB / poweroff).
-pub fn run_help_modal(ctx: &mut HostContext<'_>, content: &PluginHelpContent) -> bool {
-    let mut modal = PluginHelpModal::new();
-    modal.open();
-    let mut repeat = crate::puzzle_kit::KeyRepeat::default();
-    while modal.open {
-        let uk = ctx.is_ukrainian();
-        let hdr_title = content.header_title(uk);
-        let (t, sw, sh) = begin_responsive_screen(ctx, &hdr_title);
-        let audio_st = ctx.audio_status();
-        modal.draw_w(ctx, t, sw, sh, content, uk, audio_st);
-        ctx.present();
-
-        let inp = ctx.poll_input(33);
-        if inp.should_exit {
-            return true;
-        }
-        let now_ms = ctx.ticks_ms();
-        let pressed = repeat.filter(inp.pressed, inp.held, now_ms, false);
-        modal.handle_input(pressed, content, uk);
+/// Opens an in-memory `Help` (`Довідка`) document inside UIPod's `Text Viewer` via `UIPodPluginApi`.
+///
+/// Returns `true` ONLY if a system `should_exit` interrupt occurred while inside `Text Viewer`
+/// (Hold-`B` Home, `POWER` long-press poweroff, `MENU+START` minimize, or quit); returns `false`
+/// when the user presses `B` or `Exit` to return cleanly to the paused plugin.
+pub fn open_help_text(api: &UIPodPluginApi, title: &str, body: &str) -> bool {
+    if api.api_version < 13 {
+        return false;
     }
-    false
+    let c_title = sanitize_cstring(title);
+    let c_body = sanitize_cstring(body);
+    unsafe { (api.open_text_viewer)(c_title.as_ptr(), c_body.as_ptr()) }
+}
+
+/// Formats `content` for the active UI language and opens it inside `Text Viewer`.
+pub fn open_help_content(ctx: &HostContext<'_>, content: &PluginHelpContent) -> bool {
+    open_help_content_with_notes(ctx, content, &[], &[])
+}
+
+/// Formats `content` plus optional dynamic session notes and opens it inside `Text Viewer`.
+pub fn open_help_content_with_notes(
+    ctx: &HostContext<'_>,
+    content: &PluginHelpContent,
+    notes_en: &[&str],
+    notes_uk: &[&str],
+) -> bool {
+    let uk = ctx.is_ukrainian();
+    let notes = if uk { notes_uk } else { notes_en };
+    let title = content.header_title(uk);
+    let body = content.format_markdown_with_notes(uk, notes);
+    open_help_text(ctx.raw_api(), &title, &body)
 }
 
 /* ========================================================================== */
@@ -1183,21 +964,21 @@ pub fn run_help_modal(ctx: &mut HostContext<'_>, content: &PluginHelpContent) ->
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ContextMenuEvent {
     None,
-    /// Selection moved or `Help` modal opened/scrolled/closed internally.
+    /// Selection moved inside the context menu.
     Handled,
+    /// User activated the `Help` (`Довідка`) row -> host should open `Text Viewer` help.
+    OpenHelp,
     /// Non-`Help` row `index` activated (`dir = 0` for `A`, `1` for `Right`, `-1` for `Left`).
     Activated { index: usize, dir: i32 },
     /// Menu closed via `B`, `START`, or `MENU` (`Continue`).
     Closed,
 }
 
-/// Stateful unified context menu (`START` / `MENU`) with built-in [`PluginHelpModal`] integration
-/// for shared state-machine plugins (`Sudoku`, `Chess`, `Solitaire`, `Nonograms`, `Mahjong`) and `uipod-wasm`.
+/// Stateful unified context menu (`START` / `MENU`) for shared state-machine plugins and `uipod-wasm`.
 #[derive(Clone, Debug, Default)]
 pub struct PluginContextMenu {
     pub open: bool,
     pub sel: usize,
-    pub help_modal: PluginHelpModal,
 }
 
 impl PluginContextMenu {
@@ -1208,10 +989,9 @@ impl PluginContextMenu {
     pub fn open(&mut self) {
         self.open = true;
         self.sel = 0;
-        self.help_modal.close();
     }
 
-    /// Opens the context menu idempotently, preserving selection and any open `Help` modal if already open.
+    /// Opens the context menu idempotently, preserving selection if already open.
     #[inline]
     pub fn open_idempotent(&mut self) {
         if !self.open {
@@ -1221,7 +1001,6 @@ impl PluginContextMenu {
 
     pub fn close(&mut self) {
         self.open = false;
-        self.help_modal.close();
     }
 
     #[inline]
@@ -1229,15 +1008,13 @@ impl PluginContextMenu {
         self.open
     }
 
-    #[inline]
-    pub fn is_help_open(&self) -> bool {
-        self.open && self.help_modal.open
-    }
-
-    /// Exports a [`NativeMenuDesc`] when the context menu list itself is active (`None` when closed
-    /// or while `PluginHelpModal` is covering the screen).
-    pub fn active_menu_desc(&self, title: impl Into<String>, rows: Vec<NativeMenuRow>) -> Option<NativeMenuDesc> {
-        if !self.open || self.help_modal.open {
+    /// Exports a [`NativeMenuDesc`] when the context menu list is active.
+    pub fn active_menu_desc(
+        &self,
+        title: impl Into<String>,
+        rows: Vec<NativeMenuRow>,
+    ) -> Option<NativeMenuDesc> {
+        if !self.open {
             return None;
         }
         let sel = if rows.is_empty() {
@@ -1252,27 +1029,20 @@ impl PluginContextMenu {
         })
     }
 
-    /// Processes input for both the context menu list AND its built-in `Help` (`Довідка`) modal.
-    /// `help_row_index` identifies the `Help` item in `rows` so pressing `A` opens `PluginHelpModal`
-    /// and pressing `B` inside `Help` returns cleanly to the menu (or closes it cleanly).
+    /// Processes input for the context menu list; returns [`ContextMenuEvent::OpenHelp`] when
+    /// `help_row_index` is selected via `A` or `Right` so the host opens `Text Viewer` while
+    /// keeping the paused menu selection intact underneath.
     pub fn handle_input(
         &mut self,
         pressed: u32,
         row_count: usize,
         help_row_index: usize,
-        help_content: &PluginHelpContent,
-        uk: bool,
+        _help_content: &PluginHelpContent,
+        _uk: bool,
     ) -> ContextMenuEvent {
         if !self.open {
             return ContextMenuEvent::None;
         }
-        if self.help_modal.open {
-            if self.help_modal.handle_input(pressed, help_content, uk) {
-                return ContextMenuEvent::Handled;
-            }
-            return ContextMenuEvent::None;
-        }
-
         if (pressed & (btn::B | btn::START | btn::MENU)) != 0 {
             self.close();
             return ContextMenuEvent::Closed;
@@ -1298,8 +1068,7 @@ impl PluginContextMenu {
         }
         if (pressed & btn::RIGHT) != 0 {
             if self.sel == help_row_index {
-                self.help_modal.open();
-                return ContextMenuEvent::Handled;
+                return ContextMenuEvent::OpenHelp;
             }
             return ContextMenuEvent::Activated {
                 index: self.sel,
@@ -1308,8 +1077,7 @@ impl PluginContextMenu {
         }
         if (pressed & btn::A) != 0 {
             if self.sel == help_row_index {
-                self.help_modal.open();
-                return ContextMenuEvent::Handled;
+                return ContextMenuEvent::OpenHelp;
             }
             return ContextMenuEvent::Activated {
                 index: self.sel,
@@ -1319,24 +1087,18 @@ impl PluginContextMenu {
         ContextMenuEvent::None
     }
 
-    /// Renders `PluginContextMenu` onto a standalone `PluginCanvas` (used by unit/snapshot tests
-    /// or fallback software canvases; native & WASM hosts render `NativeMenuDesc` via `UiEngine::render_list_to_fbo`
-    /// and call `self.help_modal.draw(...)` when `self.is_help_open()`).
+    /// Renders `PluginContextMenu` onto a standalone `PluginCanvas` (used by unit/snapshot tests).
     pub fn draw_canvas(
         &self,
         c: &mut dyn PluginCanvas,
         t: PluginTheme,
         title: &str,
         rows: &[NativeMenuRow],
-        help_content: &PluginHelpContent,
-        uk: bool,
+        _help_content: &PluginHelpContent,
+        _uk: bool,
         audio_status: u32,
     ) {
         if !self.open {
-            return;
-        }
-        if self.help_modal.open {
-            self.help_modal.draw(c, t, help_content, uk, audio_status);
             return;
         }
         let s = &UI_SPEC;
@@ -1417,8 +1179,8 @@ impl PluginContextMenu {
 }
 
 /// Runs a single `HostContext::show_menu_dir` step for native `HostContext` plugins (`Tetris`, `Snake`, etc.),
-/// automatically opening [`run_help_modal`] when `help_row_index` is selected and returning `None` so the
-/// caller's menu loop immediately re-presents the context menu cleanly!
+/// automatically opening `Text Viewer` via [`open_help_content`] when `help_row_index` is selected and returning
+/// `None` so the caller's menu loop immediately re-presents the paused context menu cleanly on `B`!
 pub fn show_context_menu_step(
     ctx: &mut HostContext<'_>,
     title: &str,
@@ -1432,7 +1194,7 @@ pub fn show_context_menu_step(
         MenuDirOutcome::Activated { index, dir } => {
             *sel = index;
             if index == help_row_index && dir >= 0 {
-                if run_help_modal(ctx, help_content) {
+                if open_help_content(ctx, help_content) {
                     return Some(MenuDirOutcome::ForceExit);
                 }
                 return None;
@@ -1614,12 +1376,12 @@ mod tests {
         title_en: "Sudoku",
         title_uk: "Судоку",
         controls: &[
-            HelpControl::same_key("D-Pad", "Move cursor", "Рух курсора"),
-            HelpControl::same_key("A", "Place digit", "Поставити цифру"),
-            HelpControl::new("Hold A + D-Pad", "Утр. A + D-Pad", "3x3 Quick-Dial", "Швидкий набір 3x3"),
-            HelpControl::same_key("L / R", "Prev / Next digit", "Попер. / Наст. цифра"),
-            HelpControl::same_key("X", "Toggle Ink / Notes", "Чорнило / Нотатки"),
-            HelpControl::same_key("Y", "Clear or Undo", "Очистити / Скасувати"),
+            HelpControl::same_key("{DPAD}", "Move cursor", "Рух курсора"),
+            HelpControl::same_key("{A}", "Place digit", "Поставити цифру"),
+            HelpControl::new("Hold {A} + {DPAD}", "Утр. {A} + {DPAD}", "3x3 Quick-Dial", "Швидкий набір 3x3"),
+            HelpControl::same_key("{L1} / {R1}", "Prev / Next digit", "Попер. / Наст. цифра"),
+            HelpControl::same_key("{X}", "Toggle Ink / Notes", "Чорнило / Нотатки"),
+            HelpControl::same_key("{Y}", "Clear or Undo", "Очистити / Скасувати"),
         ],
         rules_en: &[
             "Fill every row, column, and 3x3 box with digits 1-9.",
@@ -1678,7 +1440,7 @@ mod tests {
     }
 
     #[test]
-    fn context_menu_help_row_opens_scrollable_help_modal_and_closes_on_b() {
+    fn context_menu_help_row_emits_open_help_and_formats_key_badge_markdown() {
         let rows = vec![
             NativeMenuRow::action("Continue"),
             NativeMenuRow::submenu("New Game"),
@@ -1689,7 +1451,8 @@ mod tests {
         menu.open();
         assert!(menu.active_menu_desc("Sudoku", rows.clone()).is_some());
 
-        // Navigate down twice (`0 -> 1 -> 2` = `Help`) and press `A`
+        // Navigate down twice (`0 -> 1 -> 2` = `Help`) and press `A` -> emits `OpenHelp`
+        // while keeping menu open at `sel == 2` so returning from `Text Viewer` on `B` preserves state!
         assert_eq!(
             menu.handle_input(btn::DOWN, rows.len(), 2, &SAMPLE_HELP, false),
             ContextMenuEvent::Handled
@@ -1701,47 +1464,30 @@ mod tests {
         assert_eq!(menu.sel, 2);
         assert_eq!(
             menu.handle_input(btn::A, rows.len(), 2, &SAMPLE_HELP, false),
-            ContextMenuEvent::Handled
+            ContextMenuEvent::OpenHelp
         );
-        assert!(menu.is_help_open());
-        assert!(menu.active_menu_desc("Sudoku", rows.clone()).is_none());
-
-        // Render `PluginHelpModal` onto `SoftwareCanvas`: verify full main-app font scale (>= 26px) & scrollbar
-        let mut fb = SoftwareCanvas::new(TEST_THEME.bg);
-        menu.draw_canvas(&mut fb, TEST_THEME, "Sudoku", &rows, &SAMPLE_HELP, false, 0);
-        assert!(fb.texts.iter().any(|t| t.text == "Sudoku — Help" && t.font_size == 48.0));
-        assert!(fb.texts.iter().any(|t| t.text == "Controls" && t.font_size >= 28.0));
-        assert!(fb.texts.iter().all(|t| t.font_size >= 26.0));
-        // Scrollbar track (`fg1`) + thumb (`fg`) drawn at `x = 970..980` because total lines (11) > visible
-        assert!(fb.count_color_in_rect(970, 156, 10, 560, TEST_THEME.fg) > 200);
-        assert!(fb.count_color_in_rect(970, 156, 10, 560, TEST_THEME.fg1) > 100);
-
-        // Scroll down inside Help, verify `Rules` section becomes visible
-        assert_eq!(
-            menu.handle_input(btn::R, rows.len(), 2, &SAMPLE_HELP, false),
-            ContextMenuEvent::Handled
-        );
-        assert!(menu.help_modal.scroll > 0);
-        fb.clear(TEST_THEME.bg);
-        menu.draw_canvas(&mut fb, TEST_THEME, "Sudoku", &rows, &SAMPLE_HELP, false, 0);
-        assert!(fb.texts.iter().any(|t| t.text == "Rules"));
-
-        // Press `B` -> closes `PluginHelpModal` cleanly and restores `PluginContextMenu` at `sel == 2`!
-        assert_eq!(
-            menu.handle_input(btn::B, rows.len(), 2, &SAMPLE_HELP, false),
-            ContextMenuEvent::Handled
-        );
-        assert!(!menu.is_help_open());
         assert!(menu.open);
         assert_eq!(menu.sel, 2);
 
+        // Verify formatted Help markdown contains `{KEY}` badge tokens in both EN and UK
+        let md_en = SAMPLE_HELP.format_markdown(false);
+        assert!(md_en.contains("## Controls"));
+        assert!(md_en.contains("{DPAD}  Move cursor"));
+        assert!(md_en.contains("{L1} / {R1}  Prev / Next digit"));
+        let md_uk = SAMPLE_HELP.format_markdown(true);
+        assert!(md_uk.contains("## Керування"));
+        assert!(md_uk.contains("Утр. {A} + {DPAD}  Швидкий набір 3x3"));
+
         // Render context menu list: verify 48px SemiBold rows + inverted `fg` highlight bar
-        fb.clear(TEST_THEME.bg);
+        let mut fb = SoftwareCanvas::new(TEST_THEME.bg);
         menu.draw_canvas(&mut fb, TEST_THEME, "Sudoku", &rows, &SAMPLE_HELP, false, 0);
-        assert!(fb.texts.iter().any(|t| t.text == "Help" && t.font_size == 48.0 && t.rgb == TEST_THEME.bg));
+        assert!(fb
+            .texts
+            .iter()
+            .any(|t| t.text == "Help" && t.font_size == 48.0 && t.rgb == TEST_THEME.bg));
         assert!(fb.count_color_in_rect(32, 136, 960, 400, TEST_THEME.fg) > 20_000);
 
-        // Pressing `B` again closes the context menu itself
+        // Pressing `B` closes the context menu cleanly
         assert_eq!(
             menu.handle_input(btn::B, rows.len(), 2, &SAMPLE_HELP, false),
             ContextMenuEvent::Closed

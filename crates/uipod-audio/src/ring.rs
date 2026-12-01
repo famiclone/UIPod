@@ -103,6 +103,16 @@ impl SpscStereoRing {
         self.flush_epoch.0.load(Ordering::Acquire)
     }
 
+    #[inline]
+    pub fn total_read_frames(&self) -> u64 {
+        self.read_pos.0.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub fn total_written_frames(&self) -> u64 {
+        self.write_pos.0.load(Ordering::Acquire)
+    }
+
     /// Bump the atomic flush epoch (`O(1)`). Any unread pre-epoch frames in the ring are
     /// instantaneously invalidated for the RT consumer without locking or racing the producer!
     #[inline]

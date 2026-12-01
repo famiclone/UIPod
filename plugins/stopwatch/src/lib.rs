@@ -59,42 +59,12 @@ const STOPWATCH_HELP: PluginHelpContent = PluginHelpContent {
     title_en: "Stopwatch — Help",
     title_uk: "Секундомір — Довідка",
     controls: &[
-        HelpControl {
-            key_en: "A",
-            key_uk: "A",
-            action_en: "Start / Pause clock",
-            action_uk: "Старт / Пауза відліку",
-        },
-        HelpControl {
-            key_en: "X / Y",
-            key_uk: "X / Y",
-            action_en: "Record Lap or Reset",
-            action_uk: "Записати коло або скинути",
-        },
-        HelpControl {
-            key_en: "L1 / R1 / Select",
-            key_uk: "L1 / R1 / Select",
-            action_en: "Switch Stopwatch / Timer",
-            action_uk: "Секундомір / Таймер",
-        },
-        HelpControl {
-            key_en: "Up / Down",
-            key_uk: "Вгору / Вниз",
-            action_en: "Scroll laps / ±1 min Timer",
-            action_uk: "Прокрутка кіл / ±1 хв",
-        },
-        HelpControl {
-            key_en: "Start / Menu",
-            key_uk: "Start / Menu",
-            action_en: "Open menu & Help",
-            action_uk: "Відкрити меню та довідку",
-        },
-        HelpControl {
-            key_en: "B",
-            key_uk: "B",
-            action_en: "Exit",
-            action_uk: "Вихід",
-        },
+        HelpControl::same_key("{A}", "Start / Pause clock", "Старт / Пауза відліку"),
+        HelpControl::same_key("{X} / {Y}", "Record Lap or Reset", "Записати коло або скинути"),
+        HelpControl::same_key("{L1} / {R1} / {SELECT}", "Switch Stopwatch / Timer", "Секундомір / Таймер"),
+        HelpControl::same_key("{UP} / {DOWN}", "Scroll laps / ±1 min Timer", "Прокрутка кіл / ±1 хв"),
+        HelpControl::same_key("{START} / {MENU}", "Open menu & Help", "Відкрити меню та довідку"),
+        HelpControl::same_key("{B}", "Exit", "Вихід"),
     ],
     rules_en: &[
         "Stopwatch records split and cumulative lap times at 1/100s precision.",

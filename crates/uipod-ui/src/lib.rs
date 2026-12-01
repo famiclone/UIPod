@@ -10,12 +10,19 @@ pub mod icons;
 pub mod image_decode;
 pub mod layout;
 pub mod renderer;
+pub mod viz_bounce;
 pub mod viz_dsp;
 pub mod viz_gl;
 
 pub use hud::{HudCardPayload, HudExitMode, HudRenderItem, HudStack};
 pub use renderer::UiEngine;
-pub use viz_gl::{order_visualizer_palette, VizEngine, VizPresetInfo, VIZ_PRESETS};
+pub use viz_bounce::{
+    bounce_logo_bank, BounceAudioFrame, BounceBeatGrid, BounceLayoutSpec, BounceLogoBank,
+    BouncePaletteRole, BounceVisualizer, TrimmedBounceSprite, BOUNCE_SPEC, UIPOD_LOGO_SVG,
+};
+pub use viz_gl::{
+    order_visualizer_palette, VizEngine, VizPresetInfo, VIZ_PRESETS, VIZ_PRESET_DVD_BOUNCE_IDX,
+};
 
 /// Default `ui.figcraft` background color (`bg-color` = `#D6D8D5`).
 pub const DEFAULT_BG_RGB: u32 = 0xD6D8D5;

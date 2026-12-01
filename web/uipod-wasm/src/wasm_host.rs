@@ -97,6 +97,7 @@ pub struct WasmHost {
 
     pub outbound_cmds: Vec<String>,
     pub active_plugin: Option<ActivePlugin>,
+    pub help_overlay: Option<Box<crate::plugins::TextViewerApp>>,
     pub active_queue: Vec<TrackItem>,
     pub active_queue_idx: usize,
     pub active_queue_context: Option<String>,
@@ -193,6 +194,7 @@ impl WasmHost {
             dj_telemetry: uipod_dj::DjTelemetry::default(),
             outbound_cmds: Vec::new(),
             active_plugin: None,
+            help_overlay: None,
             active_queue: Vec::new(),
             active_queue_idx: 0,
             active_queue_context: None,
@@ -608,6 +610,14 @@ impl WasmHost {
     }
 
     pub fn sync_reader_persistence(&mut self) {
+        if let Some(ref mut help_tv) = self.help_overlay {
+            let (prefs, _, _) = help_tv.persistence_snapshot();
+            self.reader_prefs = prefs;
+            if let Some(ActivePlugin::TextViewer(ref mut tv)) = self.active_plugin {
+                tv.sync_external_prefs(prefs);
+            }
+            return;
+        }
         if let Some(ActivePlugin::TextViewer(ref mut tv)) = self.active_plugin {
             let (prefs, key_opt, off) = tv.persistence_snapshot();
             self.reader_prefs = prefs;
@@ -2325,7 +2335,7 @@ impl PlatformHost for WasmHost {
     }
 
     fn rescan_plugins(&mut self) -> usize {
-        16
+        17
     }
 
     fn wasm_plugin_launch(
@@ -2335,6 +2345,7 @@ impl PlatformHost for WasmHost {
         uk: bool,
     ) -> bool {
         self.sync_reader_persistence();
+        self.help_overlay = None;
         if let Some(p) = open_path {
             if let Some(book_idx) = self.user_books.iter().position(|b| b.path == p) {
                 if let Some(pl) = self.launch_user_book_by_idx(book_idx, uk) {
@@ -2401,6 +2412,7 @@ impl PlatformHost for WasmHost {
 
     fn wasm_plugin_launch_about(&mut self, uk: bool) -> bool {
         self.sync_reader_persistence();
+        self.help_overlay = None;
         let key = uipod_ebook::fnv1a_book_key("/tmp/uipod/about.txt");
         let saved = self.reader_bookmarks.get(&key).copied().unwrap_or(0);
         self.active_plugin = Some(ActivePlugin::TextViewer(
@@ -2418,12 +2430,20 @@ impl PlatformHost for WasmHost {
     }
 
     fn wasm_plugin_captures_b_button(&self) -> bool {
-        self.active_plugin
-            .as_ref()
-            .is_some_and(ActivePlugin::captures_b_button)
+        self.help_overlay.is_some()
+            || self
+                .active_plugin
+                .as_ref()
+                .is_some_and(ActivePlugin::captures_b_button)
     }
 
     fn wasm_plugin_open_context_menu(&mut self) -> bool {
+        if let Some(ref mut help_tv) = self.help_overlay {
+            if help_tv.is_reading_body() {
+                return help_tv.open_options_menu();
+            }
+            return false;
+        }
         if let Some(ActivePlugin::TextViewer(ref mut tv)) = self.active_plugin {
             if tv.is_reading_body() {
                 return tv.open_options_menu();
@@ -2433,6 +2453,9 @@ impl PlatformHost for WasmHost {
     }
 
     fn wasm_plugin_title(&self, uk: bool) -> String {
+        if let Some(ref help_tv) = self.help_overlay {
+            return help_tv.title(uk);
+        }
         self.active_plugin
             .as_ref()
             .map(|pl| pl.title(uk))
@@ -2448,6 +2471,43 @@ impl PlatformHost for WasmHost {
         sample_rate: u32,
         uk: bool,
     ) -> InProcessPluginStep {
+        if let Some(ref mut help_tv) = self.help_overlay {
+            let help_act = help_tv.update_help_overlay(dt_sec, pressed, held, uk);
+            self.sync_reader_persistence();
+            return match help_act {
+                PluginAction::Exit => {
+                    self.help_overlay = None;
+                    InProcessPluginStep::Click
+                }
+                PluginAction::Click => InProcessPluginStep::Click,
+                PluginAction::TogglePlayPause => {
+                    let next = !self.audio_playing;
+                    self.set_playing(next);
+                    InProcessPluginStep::Click
+                }
+                PluginAction::NextTrack => {
+                    let next = (self.current_track + 1) % self.tracks.len().max(1);
+                    self.emit_play_index_at(next, 0);
+                    if let Some(t) = self.tracks.get(next) {
+                        InProcessPluginStep::Toast(format!("» {} — {}", t.artist, t.title))
+                    } else {
+                        InProcessPluginStep::Continue
+                    }
+                }
+                PluginAction::PrevTrack => {
+                    let prev = (self.current_track + self.tracks.len().saturating_sub(1))
+                        % self.tracks.len().max(1);
+                    self.emit_play_index_at(prev, 0);
+                    if let Some(t) = self.tracks.get(prev) {
+                        InProcessPluginStep::Toast(format!("« {} — {}", t.artist, t.title))
+                    } else {
+                        InProcessPluginStep::Continue
+                    }
+                }
+                _ => InProcessPluginStep::Continue,
+            };
+        }
+
         let cur_title = self
             .tracks
             .get(self.current_track)
@@ -2470,9 +2530,21 @@ impl PlatformHost for WasmHost {
         match act {
             PluginAction::Exit => {
                 self.save_active_puzzle_if_any(true);
+                self.help_overlay = None;
                 self.active_plugin = None;
                 self.restore_pre_quiz_snapshot_if_any();
                 InProcessPluginStep::Exit
+            }
+            PluginAction::OpenHelp { title, body } => {
+                self.help_overlay = Some(Box::new(
+                    crate::plugins::TextViewerApp::new_help_markdown(
+                        title,
+                        body,
+                        self.reader_prefs,
+                        uk,
+                    ),
+                ));
+                InProcessPluginStep::Click
             }
             PluginAction::Click => {
                 self.save_active_puzzle_if_any(false);
@@ -2570,6 +2642,7 @@ impl PlatformHost for WasmHost {
                     r#"{{"type":"manualDjRelease","trackIndex":{},"posMs":{},"playing":{}}}"#,
                     self.current_track, pos_ms, playing
                 ));
+                self.help_overlay = None;
                 self.active_plugin = None;
                 InProcessPluginStep::Exit
             }
@@ -2586,12 +2659,17 @@ impl PlatformHost for WasmHost {
         win_w: u32,
         win_h: u32,
     ) {
+        if let Some(ref mut help_tv) = self.help_overlay {
+            help_tv.render_with_splash(ui, theme, header, uk, win_w, win_h);
+            return;
+        }
         if let Some(ref mut pl) = self.active_plugin {
             pl.render(ui, theme, header, uk, win_w, win_h);
         }
     }
 
     fn wasm_plugin_force_close(&mut self) {
+        self.help_overlay = None;
         self.sync_reader_persistence();
         self.save_active_puzzle_if_any(true);
         if let Some(ActivePlugin::DjMixer(ref d)) = self.active_plugin {
