@@ -2583,10 +2583,9 @@ impl DecodeWorker {
             AudioCmd::SeekMs { target_ms } => {
                 self.handle_seek(target_ms);
             }
-            AudioCmd::SetScrubbing { dir } => {
-                self.bridge
-                    .scrubbing_dir
-                    .store(dir as i32, Ordering::Release);
+            AudioCmd::SetScrubbing { .. } => {
+                // Handled synchronously and lock-free in `AudioEngine::set_scrubbing` via
+                // `SharedEngineBridge::scrubbing_dir` + `dsp_mailbox` without async replay races.
             }
             AudioCmd::SetNsfMuteMask { mask } => {
                 uipod_codecs::set_nsf_channel_mute_mask(mask);
