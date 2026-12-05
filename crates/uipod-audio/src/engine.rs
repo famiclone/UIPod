@@ -2995,6 +2995,11 @@ impl AudioEngine {
     }
 
     #[inline]
+    pub fn set_hp35_route_is_codec(&self, is_codec: bool) {
+        self.bridge.update_hp35_route_is_codec(is_codec);
+    }
+
+    #[inline]
     pub fn notify_nextui_settings_changed(&self) {
         self.sink.notify_external_mixer_changed();
     }
@@ -3494,5 +3499,379 @@ mod tests {
         assert!(!engine.audible_state().is_playing);
         assert_eq!(engine.ring_read_frames() - ring_after_brake, 0);
         assert_eq!(engine.deck_emitted_frames() - deck_after_brake, 0);
+    }
+
+    #[test]
+    fn simulated_hung_or_stalled_usb_sink_never_blocks_ui_control_methods_beyond_10ms() {
+        use std::time::Instant;
+
+        struct StalledUsbMockSink {
+            running: Arc<AtomicBool>,
+            want_vol_l: Arc<AtomicI32>,
+            want_vol_r: Arc<AtomicI32>,
+            want_direct: Arc<AtomicBool>,
+            worker_handle: Thread,
+            worker: Option<JoinHandle<()>>,
+        }
+
+        impl AudioSink for StalledUsbMockSink {
+            fn sample_rate(&self) -> u32 {
+                TEST_SR
+            }
+
+            fn hardware_latency_frames(&self) -> usize {
+                1024
+            }
+
+            fn set_volume_ddb(&self, vol_l_ddb: i32, vol_r_ddb: i32) {
+                self.want_vol_l.store(vol_l_ddb, Ordering::Release);
+                self.want_vol_r.store(vol_r_ddb, Ordering::Release);
+                self.worker_handle.unpark();
+            }
+
+            fn set_background_mode(&self, _background: bool) {
+                self.worker_handle.unpark();
+            }
+
+            fn supports_async_handoff(&self) -> bool {
+                false
+            }
+
+            fn adjust_background_volume_steps(&self, _delta_steps: i32) {
+                self.worker_handle.unpark();
+            }
+
+            fn set_direct_dac_hw0(&self, enabled: bool) {
+                self.want_direct.store(enabled, Ordering::Release);
+                self.worker_handle.unpark();
+            }
+
+            fn active_sink_kind(&self) -> i32 {
+                2 // UsbDac
+            }
+
+            fn shutdown(&mut self) {
+                self.running.store(false, Ordering::Release);
+                self.worker_handle.unpark();
+                if let Some(th) = self.worker.take() {
+                    let _ = th.join();
+                }
+            }
+        }
+
+        let wav = write_440hz_stereo_wav("hung_usb_sink", TEST_SR as usize * 4, false);
+        let hw_io_lock = Arc::new(Mutex::new(()));
+        let hw_io_lock_w = Arc::clone(&hw_io_lock);
+        let stall_entered = Arc::new(AtomicBool::new(false));
+        let stall_entered_w = Arc::clone(&stall_entered);
+
+        let engine = AudioEngine::new_with_sink_factory(TEST_SR, DEFAULT_RING_CAPACITY_FRAMES, move |mut rc, br| {
+            let running = Arc::new(AtomicBool::new(true));
+            let run_w = Arc::clone(&running);
+            let want_vol_l = Arc::new(AtomicI32::new(-120));
+            let want_vol_r = Arc::new(AtomicI32::new(-120));
+            let want_direct = Arc::new(AtomicBool::new(true));
+            let br_w = Arc::clone(&br);
+
+            let worker = thread::spawn(move || {
+                let mut f32_buf = [0.0f32; 1024 * 2];
+                // Simulate a 500 ms stalled USB-C DAC `open()` / `write()` holding its internal HW lock
+                {
+                    let _hw_guard = hw_io_lock_w.lock().unwrap();
+                    stall_entered_w.store(true, Ordering::Release);
+                    let deadline = Instant::now() + Duration::from_millis(500);
+                    while run_w.load(Ordering::Acquire) && Instant::now() < deadline {
+                        thread::sleep(Duration::from_millis(10));
+                    }
+                }
+                // After stall, simulate WouldBlock/Stalled non-blocking retries without hanging
+                while run_w.load(Ordering::Acquire) {
+                    rc.render_f32(&mut f32_buf, TEST_SR, 1024, crate::sink::monotonic_now_ms());
+                    br_w.wake_decode_worker();
+                    thread::park_timeout(Duration::from_millis(10));
+                }
+            });
+            let worker_handle = worker.thread().clone();
+            br.register_sink_thread(worker_handle.clone());
+            Ok(Box::new(StalledUsbMockSink {
+                running,
+                want_vol_l,
+                want_vol_r,
+                want_direct,
+                worker_handle,
+                worker: Some(worker),
+            }))
+        })
+        .expect("construct stalled mock sink engine");
+
+        // Wait until the sink worker is actively inside the 500 ms hardware open/write stall
+        let wait_start = Instant::now();
+        while !stall_entered.load(Ordering::Acquire)
+            && wait_start.elapsed() < Duration::from_millis(200)
+        {
+            thread::sleep(Duration::from_millis(1));
+        }
+        assert!(stall_entered.load(Ordering::Acquire));
+
+        let mut trk = QueueTrack::from_path(101, wav.0.to_string_lossy().to_string());
+        trk.duration_ms = 4_000;
+
+        let t0 = Instant::now();
+        engine.set_queue(vec![trk], false, 0);
+        assert!(
+            t0.elapsed() < Duration::from_millis(10),
+            "set_queue blocked UI for {:?}",
+            t0.elapsed()
+        );
+
+        let t_play = Instant::now();
+        engine.play_index(0, 0);
+        let play_dt = t_play.elapsed();
+        assert!(
+            play_dt < Duration::from_millis(10),
+            "play_index(0, 0) blocked UI for {play_dt:?} (>= 10 ms) while sink stalled!"
+        );
+
+        let t_pause = Instant::now();
+        engine.pause();
+        let pause_dt = t_pause.elapsed();
+        assert!(
+            pause_dt < Duration::from_millis(10),
+            "pause() blocked UI for {pause_dt:?} (>= 10 ms) while sink stalled!"
+        );
+
+        let t_resume = Instant::now();
+        engine.resume();
+        let resume_dt = t_resume.elapsed();
+        assert!(
+            resume_dt < Duration::from_millis(10),
+            "resume() blocked UI for {resume_dt:?} (>= 10 ms) while sink stalled!"
+        );
+
+        let t_vol = Instant::now();
+        engine.set_volume_ddb(-60, -60);
+        assert!(
+            t_vol.elapsed() < Duration::from_millis(10),
+            "set_volume_ddb blocked UI for {:?}",
+            t_vol.elapsed()
+        );
+
+        let t_dsp = Instant::now();
+        engine.apply_dsp(clean_base_dsp(), None);
+        assert!(
+            t_dsp.elapsed() < Duration::from_millis(10),
+            "apply_dsp blocked UI for {:?}",
+            t_dsp.elapsed()
+        );
+
+        let t_stop = Instant::now();
+        engine.stop();
+        assert!(
+            t_stop.elapsed() < Duration::from_millis(10),
+            "stop() blocked UI for {:?}",
+            t_stop.elapsed()
+        );
+    }
+
+    #[test]
+    fn usb_dac_cold_boot_paused_to_play_streams_continuous_idle_zeros_and_packs_s32_s24_s16() {
+        use crate::sink::{pack_f32_stereo_to_pcm_bytes, PcmSampleFormat};
+
+        // 1. Verify PCM sample packing for S32_LE, S24_3LE, S24_LE, and S16_LE
+        let silence_f32 = [0.0f32; 8];
+        for fmt in PcmSampleFormat::USB_DAC_CANDIDATES {
+            let mut out = vec![0xFFu8; 4 * fmt.bytes_per_stereo_frame()];
+            let mut rng = 0x1234_5678u32;
+            let (frames, all_zero) =
+                pack_f32_stereo_to_pcm_bytes(&silence_f32, &mut out, fmt, 1.0, 1.0, &mut rng);
+            assert_eq!(frames, 4);
+            assert!(all_zero, "{fmt:?} idle silence must be bit-zero");
+            assert!(out.iter().all(|&b| b == 0), "{fmt:?} emitted non-zero byte on silence");
+        }
+
+        // Full-scale +1.0 L / -1.0 R unity gain (`1.0`) packing verification
+        let full_scale_lr = [1.0f32, -1.0f32];
+        let mut rng = 0xA5A5_5A5Au32;
+
+        // S32_LE: +2147483647 (`0x7FFF_FFFF`), -2147483647 (`0x8000_0001`)
+        let mut s32_bytes = [0u8; 8];
+        let (n32, z32) = pack_f32_stereo_to_pcm_bytes(
+            &full_scale_lr,
+            &mut s32_bytes,
+            PcmSampleFormat::S32Le,
+            1.0,
+            1.0,
+            &mut rng,
+        );
+        assert_eq!(n32, 1);
+        assert!(!z32);
+        assert_eq!(
+            i32::from_le_bytes(s32_bytes[0..4].try_into().unwrap()),
+            2_147_483_647
+        );
+        assert_eq!(
+            i32::from_le_bytes(s32_bytes[4..8].try_into().unwrap()),
+            -2_147_483_647
+        );
+
+        // S24_3LE: +8388607 (`[0xFF, 0xFF, 0x7F]`), -8388607 (`[0x01, 0x00, 0x80]`)
+        let mut s24_3_bytes = [0u8; 6];
+        let (n24_3, z24_3) = pack_f32_stereo_to_pcm_bytes(
+            &full_scale_lr,
+            &mut s24_3_bytes,
+            PcmSampleFormat::S24_3Le,
+            1.0,
+            1.0,
+            &mut rng,
+        );
+        assert_eq!(n24_3, 1);
+        assert!(!z24_3);
+        assert_eq!(&s24_3_bytes[0..3], &[0xFF, 0xFF, 0x7F]);
+        assert_eq!(&s24_3_bytes[3..6], &[0x01, 0x00, 0x80]);
+
+        // S24_LE: 24-bit signed in low 3 bytes of 32-bit word (`0x007F_FFFF`, `0x0080_0001`)
+        let mut s24_bytes = [0u8; 8];
+        let (n24, z24) = pack_f32_stereo_to_pcm_bytes(
+            &full_scale_lr,
+            &mut s24_bytes,
+            PcmSampleFormat::S24Le,
+            1.0,
+            1.0,
+            &mut rng,
+        );
+        assert_eq!(n24, 1);
+        assert!(!z24);
+        assert_eq!(
+            u32::from_le_bytes(s24_bytes[0..4].try_into().unwrap()),
+            0x007F_FFFF
+        );
+        assert_eq!(
+            u32::from_le_bytes(s24_bytes[4..8].try_into().unwrap()),
+            0x0080_0001
+        );
+
+        // S16_LE: +32767 (`0x7FFF`), -32767 (`-32767i16`)
+        let mut s16_bytes = [0u8; 4];
+        let (n16, z16) = pack_f32_stereo_to_pcm_bytes(
+            &full_scale_lr,
+            &mut s16_bytes,
+            PcmSampleFormat::S16Le,
+            1.0,
+            1.0,
+            &mut rng,
+        );
+        assert_eq!(n16, 1);
+        assert!(!z16);
+        assert_eq!(i16::from_le_bytes([s16_bytes[0], s16_bytes[1]]), 32_767);
+        assert_eq!(i16::from_le_bytes([s16_bytes[2], s16_bytes[3]]), -32_767);
+
+        // 2. Cold-boot UsbDac continuous zero-fill while Stopped/Paused -> immediate Quantum 1 on Play & Resume
+        #[derive(Clone)]
+        struct UsbDacContinuousTestSink {
+            inner: Arc<Mutex<(RenderCore, SinkGainController, u32)>>,
+            bridge: Arc<SharedEngineBridge>,
+        }
+
+        impl AudioSink for UsbDacContinuousTestSink {
+            fn sample_rate(&self) -> u32 {
+                TEST_SR
+            }
+            fn hardware_latency_frames(&self) -> usize {
+                1024
+            }
+            fn set_volume_ddb(&self, vol_l_ddb: i32, vol_r_ddb: i32) {
+                let gl = crate::sink::ddb_to_linear_gain(vol_l_ddb);
+                let gr = crate::sink::ddb_to_linear_gain(vol_r_ddb);
+                if let Ok(mut g) = self.inner.lock() {
+                    g.1.set_steady_gain_immediate(false, gl, gr);
+                }
+            }
+            fn set_background_mode(&self, _background: bool) {}
+            fn adjust_background_volume_steps(&self, _delta_steps: i32) {}
+            fn set_direct_dac_hw0(&self, _enabled: bool) {}
+            fn active_sink_kind(&self) -> i32 {
+                2 // UsbDac
+            }
+            fn shutdown(&mut self) {}
+        }
+
+        impl UsbDacContinuousTestSink {
+            fn step_usb_quantum(&self, frames: usize, fmt: PcmSampleFormat) -> (Vec<u8>, bool) {
+                self.bridge.wait_producer_ready_for_test(frames);
+                let mut f32_buf = vec![0.0f32; frames * 2];
+                let mut out_bytes = vec![0u8; frames * fmt.bytes_per_stereo_frame()];
+                let mut guard = self.inner.lock().unwrap();
+                let (ref mut rc, ref mut gain_ctl, ref mut dither_rng) = *guard;
+                rc.render_f32(&mut f32_buf, TEST_SR, 1024, crate::sink::monotonic_now_ms());
+                self.bridge.wake_decode_worker();
+                gain_ctl.set_sample_rate(TEST_SR);
+                let (_, all_zero) = gain_ctl.pack_f32_to_pcm_bytes_with_envelope(
+                    &f32_buf,
+                    &mut out_bytes,
+                    fmt,
+                    dither_rng,
+                );
+                (out_bytes, all_zero)
+            }
+        }
+
+        let wav = write_440hz_stereo_wav("usb_cold_boot_play", TEST_SR as usize * 4, false);
+        let mut captured_sink: Option<UsbDacContinuousTestSink> = None;
+        let engine = AudioEngine::new_with_sink_factory(TEST_SR, DEFAULT_RING_CAPACITY_FRAMES, |rc, br| {
+            let mut gain_ctl = SinkGainController::new(TEST_SR);
+            gain_ctl.set_steady_gain_immediate(false, 1.0, 1.0);
+            let s = UsbDacContinuousTestSink {
+                inner: Arc::new(Mutex::new((rc, gain_ctl, 0xA5A5_5A5Au32))),
+                bridge: br,
+            };
+            captured_sink = Some(s.clone());
+            Ok(Box::new(s))
+        })
+        .expect("init UsbDac engine");
+        let usb_sink = captured_sink.unwrap();
+
+        assert_eq!(engine.active_sink_kind(), 2);
+        engine.apply_dsp(clean_base_dsp(), None);
+        engine.set_volume_ddb(0, 0); // Unity 0 dB
+
+        // Cold-boot `Stopped`: USB stream continuously drains pure bit-zero `S24_3LE` frames (not parked!)
+        for _ in 0..6 {
+            let (bytes, all_zero) = usb_sink.step_usb_quantum(1024, PcmSampleFormat::S24_3Le);
+            assert!(all_zero);
+            assert!(bytes.iter().all(|&b| b == 0));
+        }
+
+        // Load queue, press Play (`play_index(0, 0)`) -> frames MUST flow immediately on Quantum 1!
+        let mut trk = QueueTrack::from_path(202, wav.0.to_string_lossy().to_string());
+        trk.duration_ms = 4_000;
+        engine.set_queue(vec![trk], false, 0);
+        engine.play_index(0, 0);
+        engine.sync_commands();
+
+        let (q1_bytes, q1_zero) = usb_sink.step_usb_quantum(1024, PcmSampleFormat::S24_3Le);
+        assert!(
+            !q1_zero && q1_bytes.iter().any(|&b| b != 0),
+            "USB-C DAC must emit decoded non-zero PCM immediately on Quantum 1 after Play!"
+        );
+
+        // Pause mid-track -> drains cleanly to continuous bit-zero silence (never parks/drops USB stream)
+        engine.pause();
+        engine.sync_commands();
+        let _ = usb_sink.step_usb_quantum(1024, PcmSampleFormat::S24_3Le); // cosine pause ramp
+        for _ in 0..4 {
+            let (paused_bytes, paused_zero) =
+                usb_sink.step_usb_quantum(1024, PcmSampleFormat::S24_3Le);
+            assert!(paused_zero);
+            assert!(paused_bytes.iter().all(|&b| b == 0));
+        }
+
+        // Press Play (`resume()`) from Paused -> decoded audio flows immediately on Quantum 1!
+        engine.resume();
+        engine.sync_commands();
+        let (res_bytes, res_zero) = usb_sink.step_usb_quantum(1024, PcmSampleFormat::S24_3Le);
+        assert!(
+            !res_zero && res_bytes.iter().any(|&b| b != 0),
+            "USB-C DAC must emit decoded non-zero PCM immediately on Quantum 1 after Resume!"
+        );
     }
 }

@@ -52,8 +52,292 @@ pub struct PolledInputBatch {
     pub held_mask: u32,
     pub jack_unplugged_pause: bool,
     pub remote_play_pause: bool,
+    pub remote_play: bool,
+    pub remote_pause: bool,
     pub remote_next: bool,
     pub remote_prev: bool,
+}
+
+// Linux `<linux/input-event-codes.h>` & SDL2 USB HID media key constants (shared across Linux & tests)
+pub const KEY_PAUSE_CODE: u16 = 119;
+pub const KEY_NEXTSONG_CODE: u16 = 163;
+pub const KEY_PLAYPAUSE_CODE: u16 = 164;
+pub const KEY_PREVIOUSSONG_CODE: u16 = 165;
+pub const KEY_PLAYCD_CODE: u16 = 200;
+pub const KEY_PAUSECD_CODE: u16 = 201;
+pub const KEY_PLAY_CODE: u16 = 207;
+
+pub const SDL_SCANCODE_PAUSE_MEDIA: i32 = 72;
+pub const SDL_SCANCODE_AUDIONEXT_MEDIA: i32 = 258;
+pub const SDL_SCANCODE_AUDIOPREV_MEDIA: i32 = 259;
+pub const SDL_SCANCODE_AUDIOPLAY_MEDIA: i32 = 261;
+
+/// Cross-source deduplication window (`evdev` vs `SDL2` vs secondary composite HID interfaces).
+pub const MEDIA_KEY_CROSS_SOURCE_DEDUP_MS: u64 = 250;
+const STALE_MEDIA_HOLD_TIMEOUT_MS: u64 = 5_000;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MediaKeyAction {
+    TogglePlayPause,
+    Play,
+    Pause,
+    NextTrack,
+    PrevTrack,
+}
+
+impl MediaKeyAction {
+    #[inline]
+    pub fn apply_to_batch(self, out: &mut PolledInputBatch) {
+        match self {
+            Self::TogglePlayPause => out.remote_play_pause = true,
+            Self::Play => out.remote_play = true,
+            Self::Pause => out.remote_pause = true,
+            Self::NextTrack => out.remote_next = true,
+            Self::PrevTrack => out.remote_prev = true,
+        }
+    }
+
+    #[inline]
+    const fn dedup_slot(self) -> usize {
+        match self {
+            Self::TogglePlayPause | Self::Play | Self::Pause => 0,
+            Self::NextTrack => 1,
+            Self::PrevTrack => 2,
+        }
+    }
+
+    #[inline]
+    const fn bit_index(self) -> u8 {
+        match self {
+            Self::TogglePlayPause => 1 << 0,
+            Self::Play => 1 << 1,
+            Self::Pause => 1 << 2,
+            Self::NextTrack => 1 << 3,
+            Self::PrevTrack => 1 << 4,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MediaKeySource {
+    None,
+    Evdev(u32),
+    SdlKeyboard,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct SourceHeldEntry {
+    source: MediaKeySource,
+    held_bits: u8,
+    last_down_ms: u64,
+}
+
+impl Default for SourceHeldEntry {
+    fn default() -> Self {
+        Self {
+            source: MediaKeySource::None,
+            held_bits: 0,
+            last_down_ms: 0,
+        }
+    }
+}
+
+/// Edge-triggered, zero-repeat, cross-source deduplicated USB HID media transport key tracker.
+#[derive(Debug, Clone)]
+pub struct MediaKeyTracker {
+    held_sources: [SourceHeldEntry; 8],
+    last_dispatch: [(MediaKeySource, u64, bool); 3],
+}
+
+impl Default for MediaKeyTracker {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl MediaKeyTracker {
+    pub const fn new() -> Self {
+        Self {
+            held_sources: [SourceHeldEntry {
+                source: MediaKeySource::None,
+                held_bits: 0,
+                last_down_ms: 0,
+            }; 8],
+            last_dispatch: [(MediaKeySource::None, 0, false); 3],
+        }
+    }
+
+    pub fn reset_held(&mut self) {
+        self.held_sources = [SourceHeldEntry::default(); 8];
+    }
+
+    pub fn clear_source(&mut self, src: MediaKeySource) {
+        for slot in &mut self.held_sources {
+            if slot.source == src {
+                *slot = SourceHeldEntry::default();
+            }
+        }
+    }
+
+    #[inline]
+    pub const fn map_evdev_code(code: u16) -> Option<MediaKeyAction> {
+        match code {
+            KEY_PLAYPAUSE_CODE => Some(MediaKeyAction::TogglePlayPause),
+            KEY_PLAY_CODE | KEY_PLAYCD_CODE => Some(MediaKeyAction::Play),
+            KEY_PAUSE_CODE | KEY_PAUSECD_CODE => Some(MediaKeyAction::Pause),
+            KEY_NEXTSONG_CODE => Some(MediaKeyAction::NextTrack),
+            KEY_PREVIOUSSONG_CODE => Some(MediaKeyAction::PrevTrack),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    pub const fn map_sdl_scancode(scancode: i32) -> Option<MediaKeyAction> {
+        match scancode {
+            SDL_SCANCODE_AUDIOPLAY_MEDIA => Some(MediaKeyAction::TogglePlayPause),
+            SDL_SCANCODE_PAUSE_MEDIA => Some(MediaKeyAction::Pause),
+            SDL_SCANCODE_AUDIONEXT_MEDIA => Some(MediaKeyAction::NextTrack),
+            SDL_SCANCODE_AUDIOPREV_MEDIA => Some(MediaKeyAction::PrevTrack),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    pub const fn is_media_scancode(scancode: i32) -> bool {
+        Self::map_sdl_scancode(scancode).is_some()
+    }
+
+    /// Process a Linux `evdev` `EV_KEY` event (`value == 1` press, `value == 2` kernel repeat, `value == 0` release).
+    /// Fires **strictly** on initial physical press (`value == 1`), ignoring `value == 2` auto-repeats and `value == 0` releases.
+    pub fn on_evdev_key(
+        &mut self,
+        dev_idx: u32,
+        code: u16,
+        value: i32,
+        now_ms: u64,
+    ) -> Option<MediaKeyAction> {
+        let act = Self::map_evdev_code(code)?;
+        let src = MediaKeySource::Evdev(dev_idx);
+        if value == 0 {
+            self.release_bit(src, act.bit_index());
+            return None;
+        }
+        if value != 1 {
+            // Explicitly ignore kernel `EV_REP` auto-repeat (`value == 2`)!
+            return None;
+        }
+        self.accept_rising_edge(src, act, now_ms)
+    }
+
+    /// Process an SDL2 keyboard event (`SDL_KEYDOWN` / `SDL_KEYUP`).
+    /// Fires **strictly** on initial physical press (`is_down && !is_repeat`), ignoring repeats and key-up.
+    pub fn on_sdl_key(
+        &mut self,
+        scancode: i32,
+        is_down: bool,
+        is_repeat: bool,
+        now_ms: u64,
+    ) -> Option<MediaKeyAction> {
+        let act = Self::map_sdl_scancode(scancode)?;
+        let src = MediaKeySource::SdlKeyboard;
+        if !is_down {
+            self.release_bit(src, act.bit_index());
+            return None;
+        }
+        if is_repeat {
+            return None;
+        }
+        self.accept_rising_edge(src, act, now_ms)
+    }
+
+    fn release_bit(&mut self, src: MediaKeySource, bit: u8) {
+        for slot in &mut self.held_sources {
+            if slot.source == src {
+                slot.held_bits &= !bit;
+                if slot.held_bits == 0 {
+                    slot.source = MediaKeySource::None;
+                }
+                return;
+            }
+        }
+    }
+
+    fn accept_rising_edge(
+        &mut self,
+        src: MediaKeySource,
+        act: MediaKeyAction,
+        now_ms: u64,
+    ) -> Option<MediaKeyAction> {
+        let bit = act.bit_index();
+        let mut target_idx = None;
+        let mut empty_idx = None;
+        let mut oldest_idx = 0usize;
+        let mut oldest_ms = u64::MAX;
+
+        for (i, slot) in self.held_sources.iter().enumerate() {
+            if slot.source == src {
+                target_idx = Some(i);
+                break;
+            }
+            if slot.source == MediaKeySource::None && empty_idx.is_none() {
+                empty_idx = Some(i);
+            }
+            if slot.last_down_ms < oldest_ms {
+                oldest_ms = slot.last_down_ms;
+                oldest_idx = i;
+            }
+        }
+
+        if let Some(i) = target_idx {
+            let slot = &mut self.held_sources[i];
+            if (slot.held_bits & bit) != 0
+                && now_ms.saturating_sub(slot.last_down_ms) < STALE_MEDIA_HOLD_TIMEOUT_MS
+            {
+                // Already physically held down on this source without an intervening release!
+                return None;
+            }
+            slot.held_bits |= bit;
+            slot.last_down_ms = now_ms;
+        } else {
+            let idx = empty_idx.unwrap_or(oldest_idx);
+            self.held_sources[idx] = SourceHeldEntry {
+                source: src,
+                held_bits: bit,
+                last_down_ms: now_ms,
+            };
+        }
+
+        let d_slot = act.dedup_slot();
+        let (prev_src, prev_ms, valid) = self.last_dispatch[d_slot];
+        if valid
+            && prev_src != src
+            && now_ms.saturating_sub(prev_ms) <= MEDIA_KEY_CROSS_SOURCE_DEDUP_MS
+        {
+            return None;
+        }
+        self.last_dispatch[d_slot] = (src, now_ms, true);
+        Some(act)
+    }
+}
+
+/// Returns `true` if a `96`-byte `EVIOCGBIT(EV_KEY, 96)` capability bitmap exposes any supported
+/// USB HID media transport key (`KEY_PLAYPAUSE`, `KEY_PLAY`, `KEY_PAUSE`, `KEY_PLAYCD`, `KEY_PAUSECD`,
+/// `KEY_NEXTSONG`, `KEY_PREVIOUSSONG`).
+pub fn evdev_key_cap_has_media_key(key_cap: &[u8; 96]) -> bool {
+    const CODES: [u16; 7] = [
+        KEY_PLAYPAUSE_CODE,
+        KEY_PLAY_CODE,
+        KEY_PAUSE_CODE,
+        KEY_PLAYCD_CODE,
+        KEY_PAUSECD_CODE,
+        KEY_NEXTSONG_CODE,
+        KEY_PREVIOUSSONG_CODE,
+    ];
+    CODES.iter().any(|&code| {
+        let byte_idx = (code as usize) / 8;
+        let bit_idx = (code as usize) % 8;
+        byte_idx < key_cap.len() && (key_cap[byte_idx] & (1u8 << bit_idx)) != 0
+    })
 }
 
 // ============================================================================
@@ -135,9 +419,6 @@ mod raw_sdl {
     pub const SDL_SCANCODE_MENU: i32 = 118;
     pub const SDL_SCANCODE_VOLUMEUP: i32 = 128;
     pub const SDL_SCANCODE_VOLUMEDOWN: i32 = 129;
-    pub const SDL_SCANCODE_AUDIONEXT: i32 = 258;
-    pub const SDL_SCANCODE_AUDIOPREV: i32 = 259;
-    pub const SDL_SCANCODE_AUDIOPLAY: i32 = 261;
     pub const SDL_SCANCODE_AC_BACK: i32 = 270;
 
     #[repr(C, align(8))]
@@ -562,10 +843,6 @@ mod linux_hw_watch {
     const SW_HEADPHONE_INSERT: u16 = 0x02;
     const BUS_USB: u16 = 0x03;
 
-    const KEY_NEXTSONG: u16 = 163;
-    const KEY_PLAYPAUSE: u16 = 164;
-    const KEY_PREVIOUSSONG: u16 = 165;
-
     const IN_MODIFY: u32 = 0x0000_0002;
     const IN_CLOSE_WRITE: u32 = 0x0000_0008;
     const IN_MOVED_TO: u32 = 0x0000_0080;
@@ -630,8 +907,6 @@ mod linux_hw_watch {
         inotify_fd: c_int,
         settings_wd: c_int,
         dev_input_wd: c_int,
-        playpause_taps: u8,
-        last_playpause_ms: u64,
     }
 
     impl LinuxForegroundWatcher {
@@ -642,8 +917,6 @@ mod linux_hw_watch {
                 inotify_fd: -1,
                 settings_wd: -1,
                 dev_input_wd: -1,
-                playpause_taps: 0,
-                last_playpause_ms: 0,
             };
             w.setup_inotify();
             w.rescan_evdev();
@@ -743,12 +1016,9 @@ mod linux_hw_watch {
                             && ioctl(fd, EVIOCGBIT_EV_4, ev_cap.as_mut_ptr()) >= 0
                             && (ev_cap[0] & (1u8 << EV_ABS)) == 0
                             && ioctl(fd, EVIOCGBIT_KEY_96, key_cap.as_mut_ptr()) >= 0
+                            && evdev_key_cap_has_media_key(&key_cap)
                         {
-                            let pp_byte = (KEY_PLAYPAUSE as usize) / 8;
-                            let pp_bit = (KEY_PLAYPAUSE as usize) % 8;
-                            if (key_cap[pp_byte] & (1u8 << pp_bit)) != 0 {
-                                keep = true;
-                            }
+                            keep = true;
                         }
                     }
 
@@ -761,7 +1031,12 @@ mod linux_hw_watch {
             }
         }
 
-        pub fn poll(&mut self, now_ms: u64, out: &mut PolledInputBatch) {
+        pub fn poll(
+            &mut self,
+            now_ms: u64,
+            media_keys: &mut MediaKeyTracker,
+            out: &mut PolledInputBatch,
+        ) {
             // 1. Poll `msettings.bin` changes & `/dev/input` hotplug via `inotify` (zero 3s open loops!)
             if self.inotify_fd >= 0 {
                 let mut buf = [0u8; 512];
@@ -814,9 +1089,9 @@ mod linux_hw_watch {
                 }
             }
 
-            // 2. Poll `SW_HEADPHONE_INSERT` and USB-C inline media keys
+            // 2. Poll `SW_HEADPHONE_INSERT` and USB-C HID media keys (rising-edge only, zero repeat!)
             let mut dead = Vec::new();
-            for (slot, &(_, fd)) in self.ev_fds.iter().enumerate() {
+            for (slot, &(dev_idx, fd)) in self.ev_fds.iter().enumerate() {
                 loop {
                     let mut ev: InputEvent = unsafe { zeroed() };
                     let nr = unsafe {
@@ -842,39 +1117,23 @@ mod linux_hw_watch {
                         if was_plugged && !inserted {
                             out.jack_unplugged_pause = true;
                         }
-                    } else if ev.type_ == EV_KEY && ev.value == 1 {
-                        match ev.code {
-                            KEY_PLAYPAUSE => {
-                                if self.playpause_taps > 0
-                                    && now_ms.saturating_sub(self.last_playpause_ms) <= 320
-                                {
-                                    self.playpause_taps = (self.playpause_taps + 1).min(3);
-                                } else {
-                                    self.playpause_taps = 1;
-                                }
-                                self.last_playpause_ms = now_ms;
+                    } else if ev.type_ == EV_KEY {
+                        if let Some(act) =
+                            media_keys.on_evdev_key(dev_idx, ev.code, ev.value, now_ms)
+                        {
+                            if !out.hold_locked {
+                                act.apply_to_batch(out);
                             }
-                            KEY_NEXTSONG => out.remote_next = true,
-                            KEY_PREVIOUSSONG => out.remote_prev = true,
-                            _ => {}
                         }
                     }
                 }
             }
             for s in dead.into_iter().rev() {
-                let (_, fd) = self.ev_fds.remove(s);
+                let (dev_idx, fd) = self.ev_fds.remove(s);
+                media_keys.clear_source(MediaKeySource::Evdev(dev_idx));
                 unsafe {
                     let _ = close(fd);
                 }
-            }
-
-            if self.playpause_taps > 0 && now_ms.saturating_sub(self.last_playpause_ms) > 320 {
-                match self.playpause_taps {
-                    1 => out.remote_play_pause = true,
-                    2 => out.remote_next = true,
-                    _ => out.remote_prev = true,
-                }
-                self.playpause_taps = 0;
             }
         }
     }
@@ -950,9 +1209,14 @@ pub struct SdlDisplayContext {
     // Volume rocker repeat when held
     vol_held_dir: i32,
     last_vol_repeat_ms: u64,
+    media_keys: MediaKeyTracker,
 
     #[cfg(test)]
     queued_power_events: std::collections::VecDeque<bool>,
+    #[cfg(test)]
+    queued_evdev_media_events: std::collections::VecDeque<(u32, u16, i32)>,
+    #[cfg(test)]
+    queued_sdl_media_events: std::collections::VecDeque<(i32, bool, bool)>,
 
     #[cfg(all(not(test), target_os = "linux", not(target_os = "android")))]
     fg_watcher: Option<linux_hw_watch::LinuxForegroundWatcher>,
@@ -1002,8 +1266,13 @@ impl SdlDisplayContext {
             minimize_chord_latched: false,
             vol_held_dir: 0,
             last_vol_repeat_ms: 0,
+            media_keys: MediaKeyTracker::new(),
             #[cfg(test)]
             queued_power_events: std::collections::VecDeque::new(),
+            #[cfg(test)]
+            queued_evdev_media_events: std::collections::VecDeque::new(),
+            #[cfg(test)]
+            queued_sdl_media_events: std::collections::VecDeque::new(),
             #[cfg(all(not(test), target_os = "linux", not(target_os = "android")))]
             fg_watcher: None,
         }
@@ -1254,6 +1523,7 @@ impl SdlDisplayContext {
         self.analog_axes = [0; 4];
         self.vol_held_dir = 0;
         self.minimize_chord_latched = false;
+        self.media_keys.reset_held();
         set_analog_sticks_atomic(0, 0, 0, 0);
     }
 
@@ -1292,6 +1562,18 @@ impl SdlDisplayContext {
     pub(crate) fn queue_test_power_short_press(&mut self) {
         self.queued_power_events.push_back(true);
         self.queued_power_events.push_back(false);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn queue_test_evdev_media_key(&mut self, dev_idx: u32, code: u16, value: i32) {
+        self.queued_evdev_media_events
+            .push_back((dev_idx, code, value));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn queue_test_sdl_media_key(&mut self, scancode: i32, is_down: bool, repeat: bool) {
+        self.queued_sdl_media_events
+            .push_back((scancode, is_down, repeat));
     }
 
     /// Tears down the SDL2 Window, GLES3 context, `UiEngine`, `VizEngine`, and foreground `evdev`
@@ -1502,7 +1784,16 @@ impl SdlDisplayContext {
 
         #[cfg(all(not(test), target_os = "linux", not(target_os = "android")))]
         if let Some(ref mut fw) = self.fg_watcher {
-            fw.poll(now_ms, &mut batch);
+            fw.poll(now_ms, &mut self.media_keys, &mut batch);
+        }
+
+        #[cfg(test)]
+        while let Some((dev_idx, code, value)) = self.queued_evdev_media_events.pop_front() {
+            if let Some(act) = self.media_keys.on_evdev_key(dev_idx, code, value, now_ms) {
+                if !batch.hold_locked {
+                    act.apply_to_batch(&mut batch);
+                }
+            }
         }
 
         #[cfg(all(not(test), any(target_os = "linux", target_os = "android")))]
@@ -1590,12 +1881,13 @@ impl SdlDisplayContext {
                                 self.vol_held_dir = -1;
                                 self.last_vol_repeat_ms = now_ms;
                             }
-                        } else if sc == SDL_SCANCODE_AUDIOPLAY && !repeat && !batch.hold_locked {
-                            batch.remote_play_pause = true;
-                        } else if sc == SDL_SCANCODE_AUDIONEXT && !repeat && !batch.hold_locked {
-                            batch.remote_next = true;
-                        } else if sc == SDL_SCANCODE_AUDIOPREV && !repeat && !batch.hold_locked {
-                            batch.remote_prev = true;
+                        } else if MediaKeyTracker::is_media_scancode(sc) {
+                            if let Some(act) = self.media_keys.on_sdl_key(sc, true, repeat, now_ms)
+                            {
+                                if !batch.hold_locked {
+                                    act.apply_to_batch(&mut batch);
+                                }
+                            }
                         } else if !repeat {
                             self.kbd_mask |= map_scancode_to_btn(sc);
                         }
@@ -1606,6 +1898,8 @@ impl SdlDisplayContext {
                             self.handle_power_key_up(now_ms, defer_power_blank, &mut batch);
                         } else if sc == SDL_SCANCODE_VOLUMEUP || sc == SDL_SCANCODE_VOLUMEDOWN {
                             self.vol_held_dir = 0;
+                        } else if MediaKeyTracker::is_media_scancode(sc) {
+                            let _ = self.media_keys.on_sdl_key(sc, false, false, now_ms);
                         } else {
                             self.kbd_mask &= !map_scancode_to_btn(sc);
                         }
@@ -1719,6 +2013,15 @@ impl SdlDisplayContext {
                         }
                     }
                     _ => {}
+                }
+            }
+        }
+
+        #[cfg(test)]
+        while let Some((sc, is_down, repeat)) = self.queued_sdl_media_events.pop_front() {
+            if let Some(act) = self.media_keys.on_sdl_key(sc, is_down, repeat, now_ms) {
+                if !batch.hold_locked {
+                    act.apply_to_batch(&mut batch);
                 }
             }
         }

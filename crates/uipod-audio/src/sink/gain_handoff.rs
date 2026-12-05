@@ -17,6 +17,156 @@ use std::f32::consts::PI;
 
 use crate::sink::ddb_to_linear_gain;
 
+/// Hardware ALSA / UAC PCM sample formats negotiated for internal codecs & external USB-C DACs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PcmSampleFormat {
+    /// `SND_PCM_FORMAT_S16_LE = 2`: signed 16-bit LE (`2` bytes/sample, `4` bytes/stereo frame).
+    S16Le,
+    /// `SND_PCM_FORMAT_S24_LE = 6`: signed 24-bit LE in low 3 bytes of 32-bit word (`4` bytes/sample, `8` bytes/stereo frame).
+    S24Le,
+    /// `SND_PCM_FORMAT_S24_3LE = 32`: packed 3-byte signed 24-bit LE (`3` bytes/sample, `6` bytes/stereo frame).
+    S24_3Le,
+    /// `SND_PCM_FORMAT_S32_LE = 10`: signed 32-bit LE (`4` bytes/sample, `8` bytes/stereo frame).
+    S32Le,
+}
+
+impl PcmSampleFormat {
+    /// Preferred negotiation order for external UAC1/UAC2 USB-C DACs (highest dynamic range first).
+    pub const USB_DAC_CANDIDATES: [Self; 4] = [
+        Self::S32Le,
+        Self::S24_3Le,
+        Self::S24Le,
+        Self::S16Le,
+    ];
+
+    #[inline]
+    pub const fn alsa_format_code(self) -> i32 {
+        match self {
+            Self::S16Le => 2,
+            Self::S24Le => 6,
+            Self::S24_3Le => 32,
+            Self::S32Le => 10,
+        }
+    }
+
+    #[inline]
+    pub const fn bytes_per_sample(self) -> usize {
+        match self {
+            Self::S16Le => 2,
+            Self::S24_3Le => 3,
+            Self::S24Le | Self::S32Le => 4,
+        }
+    }
+
+    #[inline]
+    pub const fn bytes_per_stereo_frame(self) -> usize {
+        self.bytes_per_sample() * 2
+    }
+}
+
+#[inline]
+fn write_one_sample_le(dst: &mut [u8], fmt: PcmSampleFormat, sample: f32, gain: f32, dither: f32) {
+    if !sample.is_finite() || !gain.is_finite() || gain == 0.0 || sample == 0.0 {
+        dst.fill(0);
+        return;
+    }
+    match fmt {
+        PcmSampleFormat::S16Le => {
+            let d = if (gain - 1.0).abs() < 1e-7 { 0.0 } else { dither };
+            let v = (sample * gain * 32_767.0 + d)
+                .round()
+                .clamp(-32_767.0, 32_767.0) as i16;
+            dst.copy_from_slice(&v.to_le_bytes());
+        }
+        PcmSampleFormat::S24_3Le => {
+            let d = if (gain - 1.0).abs() < 1e-7 {
+                0.0
+            } else {
+                dither as f64
+            };
+            let v = ((sample as f64) * (gain as f64) * 8_388_607.0 + d)
+                .round()
+                .clamp(-8_388_607.0, 8_388_607.0) as i32;
+            dst[0] = v as u8;
+            dst[1] = (v >> 8) as u8;
+            dst[2] = (v >> 16) as u8;
+        }
+        PcmSampleFormat::S24Le => {
+            let d = if (gain - 1.0).abs() < 1e-7 {
+                0.0
+            } else {
+                dither as f64
+            };
+            let v = ((sample as f64) * (gain as f64) * 8_388_607.0 + d)
+                .round()
+                .clamp(-8_388_607.0, 8_388_607.0) as i32;
+            let u = (v as u32) & 0x00FF_FFFF;
+            dst.copy_from_slice(&u.to_le_bytes());
+        }
+        PcmSampleFormat::S32Le => {
+            let v = ((sample as f64) * (gain as f64) * 2_147_483_647.0)
+                .round()
+                .clamp(-2_147_483_647.0, 2_147_483_647.0) as i32;
+            dst.copy_from_slice(&v.to_le_bytes());
+        }
+    }
+}
+
+/// Pack interleaved stereo `f32` (`[-1.0, 1.0]`) with `32-bit float` `(gain_l, gain_r)` scaling
+/// (exact bit-perfect unity when `gain == 1.0`, exact bit-zero `0` when `gain == 0.0` or `sample == 0.0`)
+/// into `dst_bytes` using `fmt`, returning `(frames_packed, all_zero)`.
+pub fn pack_f32_stereo_to_pcm_bytes(
+    src_interleaved: &[f32],
+    dst_bytes: &mut [u8],
+    fmt: PcmSampleFormat,
+    gain_l: f32,
+    gain_r: f32,
+    rng_state: &mut u32,
+) -> (usize, bool) {
+    let bpf = fmt.bytes_per_stereo_frame();
+    let bps = fmt.bytes_per_sample();
+    let frames = (src_interleaved.len() / 2).min(dst_bytes.len() / bpf);
+    if (gain_l == 0.0 && gain_r == 0.0) || frames == 0 {
+        dst_bytes[..frames * bpf].fill(0);
+        return (frames, true);
+    }
+    let mut rng = if *rng_state == 0 {
+        0x9E37_79B9
+    } else {
+        *rng_state
+    };
+    let mut all_zero = true;
+    for i in 0..frames {
+        let in_l = src_interleaved[i * 2];
+        let in_r = src_interleaved[i * 2 + 1];
+        let base = i * bpf;
+        if in_l == 0.0 && in_r == 0.0 {
+            dst_bytes[base..base + bpf].fill(0);
+            continue;
+        }
+        rng ^= rng << 13;
+        rng ^= rng >> 17;
+        rng ^= rng << 5;
+        let r1 = ((rng & 0xFFFF) as f32) * (1.0 / 65_535.0);
+        let r2 = ((rng >> 16) as f32) * (1.0 / 65_535.0);
+        let tpdf = (r1 - r2) * 0.5;
+
+        write_one_sample_le(&mut dst_bytes[base..base + bps], fmt, in_l, gain_l, tpdf);
+        write_one_sample_le(
+            &mut dst_bytes[base + bps..base + bpf],
+            fmt,
+            in_r,
+            gain_r,
+            -tpdf,
+        );
+        if all_zero && dst_bytes[base..base + bpf].iter().any(|&b| b != 0) {
+            all_zero = false;
+        }
+    }
+    *rng_state = rng;
+    (frames, all_zero)
+}
+
 /// Default Step 1 fade-out duration in milliseconds (`288` frames @ `48 kHz`).
 pub const HANDOFF_FADE_OUT_MS: u32 = 6;
 /// Default Step 5 fade-in duration in milliseconds (`960` frames @ `48 kHz`).
@@ -40,6 +190,116 @@ pub fn compute_bg_sw_gains_ddb(
     let ul = ddb_to_linear_gain(fg_vol_l_ddb.clamp(-600, 0));
     let ur = ddb_to_linear_gain(fg_vol_r_ddb.clamp(-600, 0));
     ((ul * trim).clamp(0.0, 1.0), (ur * trim).clamp(0.0, 1.0))
+}
+
+/// Compute route-aware linear software gains `(gain_l, gain_r)`:
+/// - On external `UsbDac` (`is_usb_dac == true`), internal `dmix` `bg_trim_ddb` is **never**
+///   applied — foreground and minimized background modes produce identical full-scale gain
+///   (`1.0` exact `0 dBFS` unity at `0 ddb` / `100%` volume).
+/// - On shared internal `dmix` (`!is_usb_dac && background_mode`), applies `user_vol * bg_trim`.
+#[inline]
+pub fn compute_route_sw_gains_ddb(
+    is_usb_dac: bool,
+    background_mode: bool,
+    fg_vol_l_ddb: i32,
+    fg_vol_r_ddb: i32,
+    bg_trim_ddb: i32,
+) -> (f32, f32) {
+    let vl = fg_vol_l_ddb.clamp(-600, 0);
+    let vr = fg_vol_r_ddb.clamp(-600, 0);
+    if is_usb_dac || !background_mode {
+        (ddb_to_linear_gain(vl), ddb_to_linear_gain(vr))
+    } else {
+        compute_bg_sw_gains_ddb(vl, vr, bg_trim_ddb)
+    }
+}
+
+/// Returns `true` when an ALSA Simple Mixer (`snd_mixer_selem`) element on an external USB card
+/// (`hw:<card>`, `card >= 1`) is a playback output control that should be unmuted and set to
+/// `0 dB` digital unity — while strictly excluding microphone, capture, sidetone, or loopback paths.
+pub fn should_init_usb_playback_selem(name: &str) -> bool {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let lc = trimmed.to_ascii_lowercase();
+    const BLOCKLIST: &[&str] = &[
+        "mic",
+        "capture",
+        "sidetone",
+        "side tone",
+        "loopback",
+        "monitor",
+        "boost",
+        "line in",
+        "aux in",
+        "iec958 in",
+        "spdif in",
+    ];
+    !BLOCKLIST.iter().any(|bad| lc.contains(bad))
+}
+
+/// Target hardware volume setting for an external USB UAC ALSA playback mixer element.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UsbUnityVolumeTarget {
+    /// Set to `0 dB` (`0` in ALSA `0.01 dB` units), clamping out any `+dB` digital boost `> 0 dB`.
+    DbZero,
+    /// Set to `100%` of raw integer `min..max` (`max_dB <= 0` or no dB TLV table reported).
+    RawMax(i64),
+}
+
+/// Resolve the safe `0 dB` unity target for an ALSA UAC playback mixer element:
+/// - When dB range `(min_db, max_db)` is reported (`max_db > min_db`) and `max_db > 0`, clamps at
+///   `0 dB` (`DbZero`) so positive digital boost above `0 dB` never clips.
+/// - When `max_db == 0`, returns `DbZero` (which also equals `100%` of raw `min..max`).
+/// - When `max_db < 0` or dB range is unavailable, falls back to `100%` of `raw_min..raw_max`.
+#[inline]
+pub fn resolve_usb_selem_unity_target(
+    db_range_centidb: Option<(i64, i64)>,
+    raw_range: Option<(i64, i64)>,
+) -> Option<UsbUnityVolumeTarget> {
+    if let Some((min_db, max_db)) = db_range_centidb {
+        if max_db > min_db {
+            if max_db >= 0 {
+                return Some(UsbUnityVolumeTarget::DbZero);
+            }
+            if let Some((raw_min, raw_max)) = raw_range {
+                if raw_max > raw_min {
+                    return Some(UsbUnityVolumeTarget::RawMax(raw_max));
+                }
+            }
+        }
+    }
+    if let Some((raw_min, raw_max)) = raw_range {
+        if raw_max > raw_min {
+            return Some(UsbUnityVolumeTarget::RawMax(raw_max));
+        }
+    }
+    None
+}
+
+/// Proportional raw step fallback (`<= 0 dB`) if `snd_mixer_selem_set_playback_dB_all` rejects `0`.
+#[inline]
+pub fn compute_usb_raw_zero_db_fallback(
+    min_db: i64,
+    max_db: i64,
+    raw_min: i64,
+    raw_max: i64,
+) -> i64 {
+    if raw_max <= raw_min {
+        return raw_max;
+    }
+    if max_db <= 0 || max_db <= min_db {
+        return raw_max;
+    }
+    if min_db >= 0 {
+        return raw_min;
+    }
+    let span_db = (max_db - min_db) as i128;
+    let zero_off = (0i64 - min_db) as i128;
+    let span_raw = (raw_max - raw_min) as i128;
+    let step = raw_min as i128 + (zero_off * span_raw) / span_db;
+    (step as i64).clamp(raw_min, raw_max)
 }
 
 #[inline]
@@ -531,6 +791,68 @@ impl SinkGainController {
         }
     }
 
+    /// Fill `frames` stereo frames of `dst_bytes` (`frames * fmt.bytes_per_stereo_frame()`) with
+    /// bit-exact `0u8` silence while advancing `SilentDrain` -> `ReadyToSwitchDevice`.
+    pub fn fill_silent_drain_bytes(&mut self, dst_bytes: &mut [u8], frames: usize, fmt: PcmSampleFormat) {
+        let bpf = fmt.bytes_per_stereo_frame();
+        let n = frames.min(dst_bytes.len() / bpf);
+        dst_bytes[..n * bpf].fill(0);
+        for _ in 0..n {
+            let _ = self.step_frame_gains();
+        }
+    }
+
+    /// Pack interleaved stereo `f32` (`[-1.0, 1.0]`) into `dst_bytes` using `fmt` (`S32_LE`,
+    /// `S24_3LE`, `S24_LE`, or `S16_LE`) with sample-by-sample `32-bit float` gain ramping,
+    /// returning `(frames_packed, all_zero)`.
+    pub fn pack_f32_to_pcm_bytes_with_envelope(
+        &mut self,
+        src_interleaved: &[f32],
+        dst_bytes: &mut [u8],
+        fmt: PcmSampleFormat,
+        rng_state: &mut u32,
+    ) -> (usize, bool) {
+        let bpf = fmt.bytes_per_stereo_frame();
+        let bps = fmt.bytes_per_sample();
+        let frames = (src_interleaved.len() / 2).min(dst_bytes.len() / bpf);
+        let mut rng = if *rng_state == 0 {
+            0x9E37_79B9
+        } else {
+            *rng_state
+        };
+        let mut all_zero = true;
+        for i in 0..frames {
+            let (gl, gr) = self.step_frame_gains();
+            let in_l = src_interleaved[i * 2];
+            let in_r = src_interleaved[i * 2 + 1];
+            let base = i * bpf;
+            if (gl == 0.0 && gr == 0.0) || (in_l == 0.0 && in_r == 0.0) {
+                dst_bytes[base..base + bpf].fill(0);
+                continue;
+            }
+            rng ^= rng << 13;
+            rng ^= rng >> 17;
+            rng ^= rng << 5;
+            let r1 = ((rng & 0xFFFF) as f32) * (1.0 / 65_535.0);
+            let r2 = ((rng >> 16) as f32) * (1.0 / 65_535.0);
+            let tpdf = (r1 - r2) * 0.5;
+
+            write_one_sample_le(&mut dst_bytes[base..base + bps], fmt, in_l, gl, tpdf);
+            write_one_sample_le(
+                &mut dst_bytes[base + bps..base + bpf],
+                fmt,
+                in_r,
+                gr,
+                -tpdf,
+            );
+            if all_zero && dst_bytes[base..base + bpf].iter().any(|&b| b != 0) {
+                all_zero = false;
+            }
+        }
+        *rng_state = rng;
+        (frames, all_zero)
+    }
+
     /// Quantize interleaved stereo `f32` (`[-1.0, 1.0]`) to `S16_LE` with sample-by-sample gain
     /// ramping and TPDF dither (emitting bit-exact `0i16` whenever instantaneous gain is `0.0`).
     pub fn quantize_f32_to_s16_with_envelope(
@@ -885,5 +1207,285 @@ mod tests {
         ctl.begin_handoff(true, 7, false, HW0_PERIOD);
         assert!(ctl.is_ready_to_switch_device());
         assert_eq!(ctl.current_gains(), (0.0, 0.0));
+    }
+
+    #[test]
+    fn usb_dac_full_scale_1khz_sine_packing_reaches_0dbfs_across_all_formats() {
+        // 1. Feed a 0 dBFS (1.0f32 peak) 1 kHz sine wave at 48 kHz through RenderCore in UsbDac
+        //    mode (hp35_route_is_codec = false even with 3.5mm jack inserted, flat/default DSP)
+        //    and pack at 100% Brick volume (0 ddb) across S32_LE, S24_LE, S24_3LE, and S16_LE.
+        let frames = 960usize; // 20 ms = 20 complete 1 kHz cycles @ 48 kHz
+        let (engine, null_sink) = crate::AudioEngine::new_with_null_sink(SR, 1024);
+        engine.set_hp35_jack(true);
+        // Simulate UsbDac active route (`hp35_route_is_codec = false`): 3.5mm warmth shelf must NOT cut headroom!
+        engine.set_hp35_route_is_codec(false);
+
+        let mut cfg = uipod_core::config::DspConfig::default();
+        cfg.direct_dac_hw0 = true;
+        engine.apply_dsp(cfg, None);
+        engine.set_volume_ddb(0, 0);
+
+        // Write a full-scale 0 dBFS 1 kHz stereo WAV and render end-to-end through AudioEngine -> RenderCore
+        let tmp_wav = std::env::temp_dir().join(format!(
+            "uipod_usbdac_0dbfs_1khz_{}.wav",
+            std::process::id()
+        ));
+        {
+            let wav_frames = frames * 4;
+            let data_bytes = (wav_frames * 4) as u32;
+            let mut wav = Vec::with_capacity(44 + data_bytes as usize);
+            wav.extend_from_slice(b"RIFF");
+            wav.extend_from_slice(&(36 + data_bytes).to_le_bytes());
+            wav.extend_from_slice(b"WAVEfmt ");
+            wav.extend_from_slice(&16u32.to_le_bytes());
+            wav.extend_from_slice(&1u16.to_le_bytes()); // PCM
+            wav.extend_from_slice(&2u16.to_le_bytes()); // Stereo
+            wav.extend_from_slice(&SR.to_le_bytes());
+            wav.extend_from_slice(&(SR * 4).to_le_bytes());
+            wav.extend_from_slice(&4u16.to_le_bytes());
+            wav.extend_from_slice(&16u16.to_le_bytes());
+            wav.extend_from_slice(b"data");
+            wav.extend_from_slice(&data_bytes.to_le_bytes());
+            for i in 0..wav_frames {
+                let s = (2.0 * PI * 1_000.0 * (i as f32) / (SR as f32)).sin();
+                let v = (s * 32_767.0).round().clamp(-32_767.0, 32_767.0) as i16;
+                wav.extend_from_slice(&v.to_le_bytes());
+                wav.extend_from_slice(&(-v).to_le_bytes());
+            }
+            std::fs::write(&tmp_wav, &wav).expect("write test 1khz wav");
+        }
+        engine.set_queue(
+            vec![crate::decoder::QueueTrack::from_path(
+                1,
+                tmp_wav.to_string_lossy().into_owned(),
+            )],
+            false,
+            0,
+        );
+        engine.play_index(0, 0);
+        let engine_rendered = null_sink.render_frames(frames * 2, 256);
+        let _ = std::fs::remove_file(&tmp_wav);
+        let engine_peak = engine_rendered[frames * 2..]
+            .iter()
+            .fold(0.0f32, |acc, &x| acc.max(x.abs()));
+        assert!(
+            engine_peak >= 0.999,
+            "AudioEngine RenderCore peak in UsbDac mode had hidden attenuation: {engine_peak}"
+        );
+
+        // Also feed exact 1.0f32 0 dBFS 1 kHz stereo sine wave into all 4 PCM packers
+        let mut src_sine = vec![0.0f32; frames * 2];
+        for i in 0..frames {
+            let phase = 2.0 * PI * 1_000.0 * (i as f32) / (SR as f32);
+            let s = phase.sin();
+            src_sine[i * 2] = s;
+            src_sine[i * 2 + 1] = -s;
+        }
+        let mut dsp = crate::dsp::DspChain::new(SR);
+        dsp.apply_config(&cfg, None, true);
+        dsp.eq_spatial.set_hp35_route_state(true, false);
+        dsp.process_post_speed_in_place(&mut src_sine);
+        drop(null_sink);
+        drop(engine);
+
+        let (gain_fg_l, gain_fg_r) = compute_route_sw_gains_ddb(true, false, 0, 0, -280);
+        assert_eq!((gain_fg_l, gain_fg_r), (1.0, 1.0));
+
+        // --- S32_LE (`[-2_147_483_647, +2_147_483_647]`) ---
+        let mut ctl_s32 = SinkGainController::new(SR);
+        ctl_s32.set_steady_gain_immediate(false, gain_fg_l, gain_fg_r);
+        let mut bytes_s32 = vec![0u8; frames * PcmSampleFormat::S32Le.bytes_per_stereo_frame()];
+        let mut rng = 0x1234_5678u32;
+        let (packed_s32, zero_s32) = ctl_s32.pack_f32_to_pcm_bytes_with_envelope(
+            &src_sine,
+            &mut bytes_s32,
+            PcmSampleFormat::S32Le,
+            &mut rng,
+        );
+        assert_eq!(packed_s32, frames);
+        assert!(!zero_s32);
+        let mut max_s32 = i32::MIN;
+        let mut min_s32 = i32::MAX;
+        for chunk in bytes_s32.chunks_exact(4) {
+            let v = i32::from_le_bytes(chunk.try_into().unwrap());
+            max_s32 = max_s32.max(v);
+            min_s32 = min_s32.min(v);
+        }
+        assert!(
+            (max_s32 as f64) >= 0.99 * (i32::MAX as f64),
+            "S32_LE positive peak too low: {max_s32} (expected >= 99% of {})",
+            i32::MAX
+        );
+        assert!(
+            (min_s32 as f64) <= -0.99 * (i32::MAX as f64),
+            "S32_LE negative peak too high: {min_s32}"
+        );
+
+        // --- S24_LE (`[-8_388_607, +8_388_607]` in low 24 bits of 32-bit word) ---
+        let mut ctl_s24 = SinkGainController::new(SR);
+        ctl_s24.set_steady_gain_immediate(false, gain_fg_l, gain_fg_r);
+        let mut bytes_s24 = vec![0u8; frames * PcmSampleFormat::S24Le.bytes_per_stereo_frame()];
+        let (packed_s24, zero_s24) = ctl_s24.pack_f32_to_pcm_bytes_with_envelope(
+            &src_sine,
+            &mut bytes_s24,
+            PcmSampleFormat::S24Le,
+            &mut rng,
+        );
+        assert_eq!(packed_s24, frames);
+        assert!(!zero_s24);
+        let mut max_s24 = i32::MIN;
+        let mut min_s24 = i32::MAX;
+        for chunk in bytes_s24.chunks_exact(4) {
+            assert_eq!(chunk[3], 0, "S24_LE top pad byte must be 0x00");
+            let raw = u32::from_le_bytes(chunk.try_into().unwrap());
+            let signed24 = ((raw << 8) as i32) >> 8;
+            max_s24 = max_s24.max(signed24);
+            min_s24 = min_s24.min(signed24);
+        }
+        assert!(
+            (max_s24 as f64) >= 0.99 * 8_388_607.0,
+            "S24_LE positive peak too low: {max_s24}"
+        );
+        assert!(
+            (min_s24 as f64) <= -0.99 * 8_388_607.0,
+            "S24_LE negative peak too high: {min_s24}"
+        );
+
+        // --- S24_3LE (`[-8_388_607, +8_388_607]` packed 3-byte LE) ---
+        let mut ctl_s24_3 = SinkGainController::new(SR);
+        ctl_s24_3.set_steady_gain_immediate(false, gain_fg_l, gain_fg_r);
+        let mut bytes_s24_3 =
+            vec![0u8; frames * PcmSampleFormat::S24_3Le.bytes_per_stereo_frame()];
+        let (packed_s24_3, zero_s24_3) = ctl_s24_3.pack_f32_to_pcm_bytes_with_envelope(
+            &src_sine,
+            &mut bytes_s24_3,
+            PcmSampleFormat::S24_3Le,
+            &mut rng,
+        );
+        assert_eq!(packed_s24_3, frames);
+        assert!(!zero_s24_3);
+        let mut max_s24_3 = i32::MIN;
+        let mut min_s24_3 = i32::MAX;
+        for chunk in bytes_s24_3.chunks_exact(3) {
+            let raw = (chunk[0] as u32) | ((chunk[1] as u32) << 8) | ((chunk[2] as u32) << 16);
+            let signed24 = ((raw << 8) as i32) >> 8;
+            max_s24_3 = max_s24_3.max(signed24);
+            min_s24_3 = min_s24_3.min(signed24);
+        }
+        assert!(
+            (max_s24_3 as f64) >= 0.99 * 8_388_607.0,
+            "S24_3LE positive peak too low: {max_s24_3}"
+        );
+        assert!(
+            (min_s24_3 as f64) <= -0.99 * 8_388_607.0,
+            "S24_3LE negative peak too high: {min_s24_3}"
+        );
+
+        // --- S16_LE (`[-32_767, +32_767]`) ---
+        let mut ctl_s16 = SinkGainController::new(SR);
+        ctl_s16.set_steady_gain_immediate(false, gain_fg_l, gain_fg_r);
+        let mut bytes_s16 = vec![0u8; frames * PcmSampleFormat::S16Le.bytes_per_stereo_frame()];
+        let (packed_s16, zero_s16) = ctl_s16.pack_f32_to_pcm_bytes_with_envelope(
+            &src_sine,
+            &mut bytes_s16,
+            PcmSampleFormat::S16Le,
+            &mut rng,
+        );
+        assert_eq!(packed_s16, frames);
+        assert!(!zero_s16);
+        let mut max_s16 = i16::MIN;
+        let mut min_s16 = i16::MAX;
+        for chunk in bytes_s16.chunks_exact(2) {
+            let v = i16::from_le_bytes(chunk.try_into().unwrap());
+            max_s16 = max_s16.max(v);
+            min_s16 = min_s16.min(v);
+        }
+        assert!(
+            (max_s16 as f64) >= 0.99 * 32_767.0,
+            "S16_LE positive peak too low: {max_s16}"
+        );
+        assert!(
+            (min_s16 as f64) <= -0.99 * 32_767.0,
+            "S16_LE negative peak too high: {min_s16}"
+        );
+    }
+
+    #[test]
+    fn usb_dac_gain_ignores_bg_trim_across_foreground_and_background_modes() {
+        // Even with heavy -28 dB (`-280 ddb`) or mute `-480 ddb` internal `dmix` background trim,
+        // `UsbDac` software gain MUST remain identical in foreground and minimized background mode!
+        for &vol_ddb in &[0, -60, -180] {
+            for &bg_trim_ddb in &[-240, -300, -480] {
+                let fg_gains = compute_route_sw_gains_ddb(true, false, vol_ddb, vol_ddb, bg_trim_ddb);
+                let bg_gains = compute_route_sw_gains_ddb(true, true, vol_ddb, vol_ddb, bg_trim_ddb);
+                assert_eq!(
+                    fg_gains, bg_gains,
+                    "UsbDac gain changed between foreground and background (vol_ddb={vol_ddb}, bg_trim_ddb={bg_trim_ddb})"
+                );
+                let expected = ddb_to_linear_gain(vol_ddb);
+                assert!((fg_gains.0 - expected).abs() < 1e-6);
+
+                // Internal speaker `dmix` still applies `bg_trim_ddb` in background mode
+                let spk_bg = compute_route_sw_gains_ddb(false, true, vol_ddb, vol_ddb, bg_trim_ddb);
+                assert!(spk_bg.0 < fg_gains.0);
+            }
+        }
+
+        // Verify SinkGainController slewing into background mode on UsbDac preserves exact 0 dBFS peak
+        let frames = 512usize;
+        let mut src = vec![0.0f32; frames * 2];
+        for i in 0..frames {
+            let s = (2.0 * PI * 1_000.0 * (i as f32) / (SR as f32)).sin();
+            src[i * 2] = s;
+            src[i * 2 + 1] = s;
+        }
+        let mut ctl = SinkGainController::new(SR);
+        let (fg_l, fg_r) = compute_route_sw_gains_ddb(true, false, 0, 0, -300);
+        ctl.set_steady_gain_immediate(false, fg_l, fg_r);
+
+        let mut fg_bytes = vec![0u8; frames * 8];
+        let mut rng_a = 0xCAFE_BABEu32;
+        ctl.pack_f32_to_pcm_bytes_with_envelope(
+            &src,
+            &mut fg_bytes,
+            PcmSampleFormat::S32Le,
+            &mut rng_a,
+        );
+
+        let (bg_l, bg_r) = compute_route_sw_gains_ddb(true, true, 0, 0, -300);
+        ctl.set_bg_mode_and_slew(true, bg_l, bg_r);
+        let mut bg_bytes = vec![0u8; frames * 8];
+        let mut rng_b = 0xCAFE_BABEu32;
+        ctl.pack_f32_to_pcm_bytes_with_envelope(
+            &src,
+            &mut bg_bytes,
+            PcmSampleFormat::S32Le,
+            &mut rng_b,
+        );
+        assert_eq!(fg_bytes, bg_bytes);
+
+        // Verify USB UAC ALSA mixer unity target clamps >0 dB boost to 0 dB and falls back to 100% raw when max_dB <= 0
+        assert_eq!(
+            resolve_usb_selem_unity_target(Some((-6000, 1200)), Some((0, 100))),
+            Some(UsbUnityVolumeTarget::DbZero)
+        );
+        assert_eq!(
+            resolve_usb_selem_unity_target(Some((-6000, 0)), Some((0, 120))),
+            Some(UsbUnityVolumeTarget::DbZero)
+        );
+        assert_eq!(
+            resolve_usb_selem_unity_target(Some((-6000, -50)), Some((0, 255))),
+            Some(UsbUnityVolumeTarget::RawMax(255))
+        );
+        assert_eq!(
+            resolve_usb_selem_unity_target(None, Some((0, 64))),
+            Some(UsbUnityVolumeTarget::RawMax(64))
+        );
+        assert!(should_init_usb_playback_selem("PCM"));
+        assert!(should_init_usb_playback_selem("Headphone"));
+        assert!(should_init_usb_playback_selem("FiiO KA15"));
+        assert!(!should_init_usb_playback_selem("Mic"));
+        assert!(!should_init_usb_playback_selem("Sidetone"));
+        assert!(!should_init_usb_playback_selem("PCM Capture"));
     }
 }

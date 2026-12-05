@@ -1,6 +1,6 @@
 # UIPod — User Manual & About
 
-Version: v0.13.3
+Version: v0.13.4
 Target: TrimUI Brick / Hammer (tg5040, NextUI) & Android Handhelds (arm64-v8a)
 Repository: github.com/famiclone/UIPod
 
@@ -24,6 +24,7 @@ UIPod is an iPod Mini-inspired offline, Navidrome, and Jellyfin media player pow
 • L2 / R2 — Previous / Next chapter in .m4b audiobooks & cuesheets; switch visualizer presets; skip tracks in Text Viewer, Beat Stack, Sound Racer & Pulsar Vanguard
 • POWER / Hold POWER — Short-press blanks or wakes the screen while keeping background music playing (inside games & plugins, automatically flushes state to disk and pauses on the plugin context menu); holding POWER (>= 1.5s) flushes state and powers off safely
 • Side Switch — Input Hold / Lock (volume rocker stays active without waking the screen)
+• USB-C DAC / Headset Media Keys — Physical Play/Pause, Play, Pause, Next Track, and Previous Track buttons on external USB-C DACs & headsets work across foreground menus, plugins, and minimized background mode
 
 ## 2. Media Library & Sources
 
@@ -68,7 +69,7 @@ Open Settings -> Sound for studio-grade 32-bit DSP processing:
 • SoundFont — Select the built-in Mobile_0100_base.sf2 or any custom .sf2 SoundFont for MIDI synthesis.
 • Headphone Warmth & Direct DAC — Optional wired headphone bass shelf compensation (Off, Subtle +2.5 dB, Warm +4.0 dB, Deep +6.0 dB) for AC-coupled 3.5mm jacks, plus Direct DAC (hw:0,0) hardware ALSA output bypassing software dmix.
 • Balance & Menu Click — L/R channel balance (-100%..+100%) and authentic iPod-style tactile click sound when scrolling menus and adjusting inline settings.
-• Audio Outputs — Automatic hot-switching between internal speaker, 3.5mm headphone jack, USB-C DACs, and Bluetooth A2DP headphones (paired in NextUI).
+• Audio Outputs — Automatic hot-switching between internal speaker, 3.5mm headphone jack, external USB-C DACs (with automatic 0 dB UAC hardware mixer unity and native S32_LE / S24_3LE / S24_LE / S16_LE full-scale output), and Bluetooth A2DP headphones (paired in NextUI).
 
 ## 5. Extras & Native Plugins (.uipod)
 

@@ -22,6 +22,8 @@ pub enum DaemonCmd {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HeadlessChordAction {
     TogglePlayPause,
+    Play,
+    Pause,
     NextTrack,
     PrevTrack,
     AdjustBgTrimDdb(i32),
@@ -861,9 +863,6 @@ mod linux_impl {
     const KEY_UP: u16 = 103;
     const KEY_DOWN: u16 = 108;
     const KEY_MENU: u16 = 139;
-    const KEY_NEXTSONG: u16 = 163;
-    const KEY_PLAYPAUSE: u16 = 164;
-    const KEY_PREVIOUSSONG: u16 = 165;
 
     const BTN_X: u16 = 0x133;
     const BTN_Y: u16 = 0x134;
@@ -1293,7 +1292,9 @@ mod linux_impl {
                 let bit_idx = (code as usize) % 8;
                 byte_idx < key_bits.len() && (key_bits[byte_idx] & (1u8 << bit_idx)) != 0
             };
-            has_key(BTN_MODE) || has_key(KEY_MENU) || has_key(KEY_PLAYPAUSE)
+            has_key(BTN_MODE)
+                || has_key(KEY_MENU)
+                || crate::sdl_sys::evdev_key_cap_has_media_key(&key_bits)
         }
     }
 
@@ -1358,6 +1359,7 @@ mod linux_impl {
         r2_axis_active: bool,
         hat_y: i32,
         last_vol_repeat_ms: u64,
+        media_keys: crate::sdl_sys::MediaKeyTracker,
     }
 
     impl Default for HeadlessChordPoller {
@@ -1375,6 +1377,7 @@ mod linux_impl {
                 r2_axis_active: false,
                 hat_y: 0,
                 last_vol_repeat_ms: 0,
+                media_keys: crate::sdl_sys::MediaKeyTracker::new(),
             }
         }
     }
@@ -1421,6 +1424,7 @@ mod linux_impl {
             self.l2_axis_active = false;
             self.r2_axis_active = false;
             self.hat_y = 0;
+            self.media_keys.reset_held();
         }
 
         pub fn poll_actions(&mut self, now_ms: u64) -> Vec<HeadlessChordAction> {
@@ -1441,7 +1445,7 @@ mod linux_impl {
             let mut actions = Vec::new();
             let mut dead_indices = Vec::new();
 
-            for (slot_idx, &(_, fd)) in self.fds.iter().enumerate() {
+            for (slot_idx, &(dev_idx, fd)) in self.fds.iter().enumerate() {
                 loop {
                     let mut ev: InputEvent = unsafe { zeroed() };
                     let nr = unsafe {
@@ -1459,6 +1463,34 @@ mod linux_impl {
                     }
 
                     if ev.type_ == EV_KEY {
+                        if crate::sdl_sys::MediaKeyTracker::map_evdev_code(ev.code).is_some() {
+                            if let Some(m_act) =
+                                self.media_keys
+                                    .on_evdev_key(dev_idx, ev.code, ev.value, now_ms)
+                            {
+                                if !suppressed {
+                                    actions.push(match m_act {
+                                        crate::sdl_sys::MediaKeyAction::TogglePlayPause => {
+                                            HeadlessChordAction::TogglePlayPause
+                                        }
+                                        crate::sdl_sys::MediaKeyAction::Play => {
+                                            HeadlessChordAction::Play
+                                        }
+                                        crate::sdl_sys::MediaKeyAction::Pause => {
+                                            HeadlessChordAction::Pause
+                                        }
+                                        crate::sdl_sys::MediaKeyAction::NextTrack => {
+                                            HeadlessChordAction::NextTrack
+                                        }
+                                        crate::sdl_sys::MediaKeyAction::PrevTrack => {
+                                            HeadlessChordAction::PrevTrack
+                                        }
+                                    });
+                                }
+                            }
+                            continue;
+                        }
+
                         let down = ev.value == 1;
                         let up = ev.value == 0;
                         if !down && !up {
@@ -1490,15 +1522,6 @@ mod linux_impl {
                                     self.last_vol_repeat_ms = now_ms;
                                     actions.push(HeadlessChordAction::AdjustBgTrimDdb(-20));
                                 }
-                            }
-                            KEY_PLAYPAUSE if down && !suppressed => {
-                                actions.push(HeadlessChordAction::TogglePlayPause);
-                            }
-                            KEY_NEXTSONG if down && !suppressed => {
-                                actions.push(HeadlessChordAction::NextTrack);
-                            }
-                            KEY_PREVIOUSSONG if down && !suppressed => {
-                                actions.push(HeadlessChordAction::PrevTrack);
                             }
                             _ => {}
                         }
@@ -1540,7 +1563,9 @@ mod linux_impl {
             }
 
             for idx in dead_indices.into_iter().rev() {
-                let (_, fd) = self.fds.remove(idx);
+                let (dev_idx, fd) = self.fds.remove(idx);
+                self.media_keys
+                    .clear_source(crate::sdl_sys::MediaKeySource::Evdev(dev_idx));
                 unsafe {
                     let _ = close(fd);
                 }

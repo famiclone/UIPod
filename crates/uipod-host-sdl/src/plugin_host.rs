@@ -615,15 +615,7 @@ unsafe fn park_while_screen_blanked(ctx: &mut ActivePluginCtx) {
                 eng.pause();
             }
         }
-        if batch.remote_play_pause {
-            api_audio_toggle_play_pause();
-        }
-        if batch.remote_next {
-            api_audio_next();
-        }
-        if batch.remote_prev {
-            api_audio_prev();
-        }
+        dispatch_plugin_remote_media(&batch);
         if !batch.hold_locked && batch.volume_delta_steps != 0 {
             ctx.volume_step = (ctx.volume_step + batch.volume_delta_steps).clamp(0, 40);
             let ddb = (((ctx.volume_step - 40) as f32 * 1.5).round() as i32) * 10;
@@ -1079,15 +1071,7 @@ extern "C" fn api_poll_input(timeout_ms: u32) -> PluginInput {
                         eng.pause();
                     }
                 }
-                if batch.remote_play_pause {
-                    api_audio_toggle_play_pause();
-                }
-                if batch.remote_next {
-                    api_audio_next();
-                }
-                if batch.remote_prev {
-                    api_audio_prev();
-                }
+                dispatch_plugin_remote_media(&batch);
 
                 // Short-press `POWER` inside an active plugin:
                 // Dispatch 1 synchronous pre-sleep tick carrying `UIPOD_INPUT_SUSPEND_MENU` so the
@@ -1259,15 +1243,7 @@ unsafe extern "C" fn api_show_menu(
                         eng.pause();
                     }
                 }
-                if batch.remote_play_pause {
-                    api_audio_toggle_play_pause();
-                }
-                if batch.remote_next {
-                    api_audio_next();
-                }
-                if batch.remote_prev {
-                    api_audio_prev();
-                }
+                dispatch_plugin_remote_media(&batch);
                 if sdl.screen_blanked {
                     b_down_ms = None;
                     rep_dir = 0;
@@ -1476,6 +1452,12 @@ unsafe extern "C" fn api_keyboard_input(
                     ctx.force_exit = true;
                     return Some(false);
                 }
+                if batch.jack_unplugged_pause {
+                    if let Some(eng) = active_engine() {
+                        eng.pause();
+                    }
+                }
+                dispatch_plugin_remote_media(&batch);
                 if sdl.screen_blanked {
                     park_while_screen_blanked(ctx);
                     if ctx.force_exit {
@@ -1658,6 +1640,32 @@ extern "C" fn api_audio_status() -> u32 {
         Some(PlaybackStatus::Playing) => 1,
         Some(PlaybackStatus::Paused) => 2,
         _ => 0,
+    }
+}
+
+fn dispatch_plugin_remote_media(batch: &crate::sdl_sys::PolledInputBatch) {
+    if batch.remote_pause {
+        if let Some(eng) = active_engine() {
+            if eng.audible_state().status == PlaybackStatus::Playing {
+                eng.pause();
+            }
+        }
+    } else if batch.remote_play {
+        if let Some(eng) = active_engine() {
+            match eng.audible_state().status {
+                PlaybackStatus::Playing => {}
+                PlaybackStatus::Paused => eng.resume(),
+                PlaybackStatus::Stopped => api_audio_toggle_play_pause(),
+            }
+        }
+    } else if batch.remote_play_pause {
+        api_audio_toggle_play_pause();
+    }
+    if batch.remote_next {
+        api_audio_next();
+    }
+    if batch.remote_prev {
+        api_audio_prev();
     }
 }
 

@@ -1,6 +1,6 @@
 {
   "name": "UIPod",
-  "version": "v0.13.3",
+  "version": "v0.13.4",
   "type": "TOOL",
   "description": "An iPod-inspired offline, Navidrome & Jellyfin media player for the TrimUI Brick/Hammer with GPU UI and visualizations.",
   "author": "famiclone",
@@ -13,6 +13,7 @@
     "tg5040"
   ],
   "changelog": {
+    "v0.13.4": "- Fixed external USB-C DAC and inline headset Play/Pause buttons spontaneously unpausing ~1 second after pressing Pause, adding rising-edge media transport key handling, auto-repeat suppression, 250ms cross-source deduplication, and discrete Play / Pause support across foreground UI, plugins, and background mode\n- Restored full-scale 0 dBFS output loudness on external USB-C DACs by initializing ALSA UAC hardware playback mixers to 0 dB unity, bypassing internal speaker background trim and 3.5mm shelf attenuation on USB audio routes, and packing exact S32_LE / S24_3LE / S24_LE / S16_LE samples\n- Hardened real-time playback telemetry synchronization across concurrent audio worker updates",
     "v0.13.3": "- Fixed pause buzz/hum, spontaneous unpausing when enabling Tape Mode while paused, and slow/distorted audio when disabling Tape Mode during playback or spin-down, plus added quiet internal ALSA codec idle parking on TrimUI Brick\n- Added beat-synced DVD Bounce 4-shade UIPod logo visualizer (11 presets total) with corner shockwaves and Hold A Now Playing context menu access inside visualizers\n- Upgraded Chess pieces and Solitaire card suit pips with crisp 4x supersampled dual-polarity 4-shade SVG sprites adapting live across all 38 themes\n- Unified all plugin Help screens around the Markdown Text Viewer with inline hardware button keycap badges, synced 1:1 across TrimUI Brick, Android, and the WebAssembly simulator",
     "v0.13.2": "- Fixed POWER screen-sleep / wake freeze inside plugins on TrimUI Brick by unifying the 2-phase display wake handshake, parking OpenGL rendering while the panel is dark, and clamping post-wake frame deltas\n- Added immediate crash-safe atomic state auto-save (board state, bookmarks, undo history, and sub-second timers) plus idempotent context-menu pause whenever POWER or START / MENU is pressed inside plugins\n- Eliminated volume spikes and clicks when minimizing to background (MENU + START) or re-attaching UI between Direct DAC (hw:0,0) and shared dmix audio output",
     "v0.13.1": "- Unified visual chrome across all 17 native plugins with the standard UIPod system header, full main-app Geologica typography, and clean single-line status strips\n- Centered large crisp playfields in Sudoku, Chess, Solitaire, Nonograms, Mahjong, 2048, Snake, Brick Breaker, and Tetris, eliminating sidebars, outer frames, and micro-font clutter\n- Replaced all on-screen button hint footers with a localized Help (Controls & Rules) screen inside every plugin's START / MENU context menu\n- Unified Game Over, Victory, Pawn Promotion, Quick-Dial, and launch prompts around native UIPod floating HUD toast & confirmation popups, synced 1:1 across TrimUI Brick, Android, and the WebAssembly simulator",

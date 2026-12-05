@@ -4,7 +4,7 @@
 //! between the real-time audio render callback and the 60/120 Hz UI thread.
 
 use std::cell::UnsafeCell;
-use std::sync::atomic::{fence, AtomicU32, Ordering};
+use std::sync::atomic::{fence, AtomicBool, AtomicU32, Ordering};
 
 use uipod_dj::DjTelemetry;
 
@@ -43,12 +43,13 @@ struct CacheAlignedSeq(AtomicU32);
 /// - Odd `seq`: writer is updating the payload in place.
 pub struct SeqLock<T: Copy> {
     seq: CacheAlignedSeq,
+    writer_lock: AtomicBool,
     data: UnsafeCell<T>,
 }
 
-// SAFETY: `T: Copy + Send`. Single writer mutates `data` strictly while `seq` is odd
-// bracketed by Release/Acquire fences; concurrent readers copy `T` by value and retry
-// if `seq` was odd or changed across the read.
+// SAFETY: `T: Copy + Send`. Writers serialize via `writer_lock` and mutate `data` strictly
+// while `seq` is odd bracketed by Release/Acquire fences; concurrent readers copy `T` by value
+// wait-free and retry if `seq` was odd or changed across the read.
 unsafe impl<T: Copy + Send> Send for SeqLock<T> {}
 unsafe impl<T: Copy + Send> Sync for SeqLock<T> {}
 
@@ -56,23 +57,32 @@ impl<T: Copy> SeqLock<T> {
     pub const fn new(initial: T) -> Self {
         Self {
             seq: CacheAlignedSeq(AtomicU32::new(0)),
+            writer_lock: AtomicBool::new(false),
             data: UnsafeCell::new(initial),
         }
     }
 
-    /// Publish a new snapshot from the single writer (RT render callback or command anchor).
+    /// Publish a new snapshot (safe across concurrent writers; readers remain 100% wait-free).
     #[inline]
     pub fn write(&self, val: T) {
+        while self
+            .writer_lock
+            .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .is_err()
+        {
+            std::hint::spin_loop();
+        }
         let s0 = self.seq.0.load(Ordering::Relaxed);
         let odd = s0.wrapping_add(1) | 1;
         self.seq.0.store(odd, Ordering::Release);
         fence(Ordering::AcqRel);
-        // SAFETY: Exclusive writer holds odd `seq`.
+        // SAFETY: `writer_lock` guarantees exclusive writer ownership while `seq` is odd.
         unsafe {
             std::ptr::write_volatile(self.data.get(), val);
         }
         fence(Ordering::Release);
         self.seq.0.store(odd.wrapping_add(1), Ordering::Release);
+        self.writer_lock.store(false, Ordering::Release);
     }
 
     /// Wait-free optimistic read for UI / telemetry consumers.

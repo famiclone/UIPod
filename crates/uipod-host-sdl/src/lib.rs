@@ -190,7 +190,7 @@ pub unsafe fn run_native_app(argc: c_int, argv: *mut *mut c_char) -> c_int {
                 host.set_playing(false);
             }
 
-            // Poll `/dev/input/event*` non-exclusive media chords (`MENU + START/Y/R2/L2/Up/Down`)
+            // Poll `/dev/input/event*` non-exclusive media chords (`MENU + START/Y/R2/L2/Up/Down`) & USB HID media keys
             for act in chord_poller.poll_actions(now_ms) {
                 match act {
                     HeadlessChordAction::TogglePlayPause => {
@@ -198,6 +198,8 @@ pub unsafe fn run_native_app(argc: c_int, argv: *mut *mut c_char) -> c_int {
                             host.audio_engine().audible_state().status == PlaybackStatus::Playing;
                         host.set_playing(!playing);
                     }
+                    HeadlessChordAction::Play => host.set_playing(true),
+                    HeadlessChordAction::Pause => host.set_playing(false),
                     HeadlessChordAction::NextTrack => host.next_track(false),
                     HeadlessChordAction::PrevTrack => host.prev_track(),
                     HeadlessChordAction::AdjustBgTrimDdb(ddb) => {
@@ -320,16 +322,7 @@ pub unsafe fn run_native_app(argc: c_int, argv: *mut *mut c_char) -> c_int {
         if batch.jack_unplugged_pause {
             host.set_playing(false);
         }
-        if batch.remote_play_pause {
-            let playing = host.audio_engine().audible_state().status == PlaybackStatus::Playing;
-            host.set_playing(!playing);
-        }
-        if batch.remote_next {
-            host.next_track(false);
-        }
-        if batch.remote_prev {
-            host.prev_track();
-        }
+        dispatch_remote_media_batch(&batch, &mut host);
 
         let had_input = batch.pressed_mask != 0
             || batch.released_mask != 0
@@ -609,6 +602,26 @@ pub unsafe fn run_native_app(argc: c_int, argv: *mut *mut c_char) -> c_int {
         hw_safe_poweroff();
     }
     0
+}
+
+pub(crate) fn dispatch_remote_media_batch(
+    batch: &crate::sdl_sys::PolledInputBatch,
+    host: &mut SdlNativeHost,
+) {
+    if batch.remote_pause {
+        host.set_playing(false);
+    } else if batch.remote_play {
+        host.set_playing(true);
+    } else if batch.remote_play_pause {
+        let playing = host.audio_engine().audible_state().status == PlaybackStatus::Playing;
+        host.set_playing(!playing);
+    }
+    if batch.remote_next {
+        host.next_track(false);
+    }
+    if batch.remote_prev {
+        host.prev_track();
+    }
 }
 
 fn enter_headless_mode(
@@ -2037,6 +2050,174 @@ mod tests {
         assert_eq!(
             detailed,
             vec![("Hydroponic Garden", 2003, 2), ("World of Sleepers", 2006, 1)]
+        );
+
+        drop(host);
+        shutdown_active_engine();
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn usb_dac_hid_playpause_hold_repeat_and_cross_source_dedup_never_auto_unpauses() {
+        use crate::sdl_sys::{
+            KEY_PAUSE_CODE, KEY_PLAYPAUSE_CODE, KEY_PLAY_CODE, SDL_SCANCODE_AUDIOPLAY_MEDIA,
+            SDL_SCANCODE_PAUSE_MEDIA,
+        };
+        use uipod_core::TrackItem;
+
+        let _guard = TEST_STUB_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let tmp = std::env::temp_dir().join(format!(
+            "uipod_host_sdl_usbdac_media_key_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        let paths = HostPaths::for_root(&tmp);
+        let music_dir = paths.sdcard_root.join("Music");
+        fs::create_dir_all(&music_dir).unwrap();
+
+        let wav_path = music_dir.join("DacHoldTest.wav");
+        write_test_wav_pcm16_tone(&wav_path, 48_000, 10_000, 440.0);
+
+        let mut sdl = SdlDisplayContext::new_uninitialized(paths.rb_dir.join("fonts/none.ttf"));
+        let mut host = SdlNativeHost::new(paths);
+        let mut app = UIPodApp::from_host(&mut host);
+
+        let tracks = vec![TrackItem {
+            id: wav_path.to_string_lossy().into_owned(),
+            uri: wav_path.to_string_lossy().into_owned(),
+            title: "DacHoldTest".to_string(),
+            duration_ms: 10_000,
+            ..Default::default()
+        }];
+        host.play_queue(&tracks, 0, 0);
+        host.audio_engine().sync_commands();
+        let _ = runtime_state::test_step_audio_ms(40);
+        assert_eq!(
+            host.audio_engine().audible_state().status,
+            PlaybackStatus::Playing,
+            "precondition: track must be actively Playing before DAC Play/Pause press"
+        );
+
+        // Base monotonic test clock (non-zero)
+        let t0_ms: u64 = 10_000;
+
+        // 1. t = 0 ms: Simulate USB-C DAC physical `KEY_PLAYPAUSE` press (`evdev` value=1)
+        //    simultaneously observed by SDL2 (`SDL_SCANCODE_AUDIOPLAY`, repeat=false).
+        sdl.queue_test_evdev_media_key(2, KEY_PLAYPAUSE_CODE, 1);
+        sdl.queue_test_sdl_media_key(SDL_SCANCODE_AUDIOPLAY_MEDIA, true, false);
+
+        let batch0 = sdl.poll_input(t0_ms, false);
+        assert!(
+            batch0.remote_play_pause,
+            "t=0ms rising edge must fire remote_play_pause immediately"
+        );
+        assert_eq!(
+            batch0.pressed_mask, 0,
+            "media keys must never enter UI held/pressed button masks"
+        );
+        assert_eq!(batch0.held_mask, 0);
+        dispatch_remote_media_batch(&batch0, &mut host);
+        app.sync_held_buttons(batch0.held_mask, &mut host);
+        app.step_headless(0.016, &mut host);
+        let _ = runtime_state::test_step_audio_ms(16);
+
+        assert_eq!(
+            host.audio_engine().audible_state().status,
+            PlaybackStatus::Paused,
+            "transport must transition Playing -> Paused immediately at t=0ms"
+        );
+
+        // 2. Hold `KEY_PLAYPAUSE` down across t = 16 ..= 1500 ms:
+        //    - Kernel `EV_REP` (`value = 2`) & SDL2 `repeat = true` fire from 400 ms ..= 1200 ms
+        //    - Duplicate cross-source SDL2 press within 250 ms (`t = 48 ms`) is also suppressed
+        //    - Physical key release (`value = 0` + `SDL_KEYUP`) arrives at `t = 1200 ms`
+        //    - Idle USB DAC zero-fill streaming & `tick_maintenance()` continue through `t = 1500 ms`
+        let mut rel_ms: u64 = 16;
+        let mut released_sent = false;
+        while rel_ms <= 1_500 {
+            let now_ms = t0_ms + rel_ms;
+            if rel_ms == 48 {
+                // Delayed cross-source SDL2 delivery (< 250 ms) from the same physical press
+                sdl.queue_test_sdl_media_key(SDL_SCANCODE_AUDIOPLAY_MEDIA, true, false);
+            }
+            if (400..1_200).contains(&rel_ms) && (rel_ms % 80 == 0) {
+                sdl.queue_test_evdev_media_key(2, KEY_PLAYPAUSE_CODE, 2);
+                sdl.queue_test_sdl_media_key(SDL_SCANCODE_AUDIOPLAY_MEDIA, true, true);
+                // Even if a buggy USB HID descriptor re-sends value=1 while held without release:
+                sdl.queue_test_evdev_media_key(2, KEY_PLAYPAUSE_CODE, 1);
+            }
+            if rel_ms >= 1_200 && !released_sent {
+                released_sent = true;
+                sdl.queue_test_evdev_media_key(2, KEY_PLAYPAUSE_CODE, 0);
+                sdl.queue_test_sdl_media_key(SDL_SCANCODE_AUDIOPLAY_MEDIA, false, false);
+            }
+
+            let batch = sdl.poll_input(now_ms, false);
+            assert!(
+                !batch.remote_play_pause && !batch.remote_play && !batch.remote_pause,
+                "spurious media transport trigger at t=+{rel_ms}ms: {batch:?}"
+            );
+            dispatch_remote_media_batch(&batch, &mut host);
+            host.tick_maintenance();
+            if batch.pressed_mask != 0 {
+                app.button_down(batch.pressed_mask, &host);
+            }
+            if batch.released_mask != 0 {
+                app.button_up(batch.released_mask, &mut host);
+            }
+            app.sync_held_buttons(batch.held_mask, &mut host);
+            app.step_headless(0.016, &mut host);
+            let _ = runtime_state::test_step_audio_ms(16);
+
+            assert_eq!(
+                host.audio_engine().audible_state().status,
+                PlaybackStatus::Paused,
+                "playback spontaneously unpaused at t=+{rel_ms}ms!"
+            );
+            rel_ms += 16;
+        }
+
+        // 3. Discrete `KEY_PAUSE` while already Paused must be idempotent (stay Paused)
+        let t_pause_ms = t0_ms + 2_000;
+        sdl.queue_test_evdev_media_key(2, KEY_PAUSE_CODE, 1);
+        sdl.queue_test_sdl_media_key(SDL_SCANCODE_PAUSE_MEDIA, true, false);
+        let b_pause = sdl.poll_input(t_pause_ms, false);
+        assert!(b_pause.remote_pause && !b_pause.remote_play_pause);
+        dispatch_remote_media_batch(&b_pause, &mut host);
+        sdl.queue_test_evdev_media_key(2, KEY_PAUSE_CODE, 0);
+        sdl.queue_test_sdl_media_key(SDL_SCANCODE_PAUSE_MEDIA, false, false);
+        let _ = sdl.poll_input(t_pause_ms + 40, false);
+        assert_eq!(
+            host.audio_engine().audible_state().status,
+            PlaybackStatus::Paused
+        );
+
+        // 4. Discrete `KEY_PLAY` resumes (`Paused -> Playing`) even if SDL2 maps it to `AUDIOPLAY`,
+        //    and a second discrete `KEY_PLAY` while already Playing is idempotent (stays Playing)!
+        let t_play_ms = t0_ms + 2_500;
+        sdl.queue_test_evdev_media_key(2, KEY_PLAY_CODE, 1);
+        sdl.queue_test_sdl_media_key(SDL_SCANCODE_AUDIOPLAY_MEDIA, true, false);
+        let b_play = sdl.poll_input(t_play_ms, false);
+        assert!(b_play.remote_play && !b_play.remote_play_pause);
+        dispatch_remote_media_batch(&b_play, &mut host);
+        let _ = runtime_state::test_step_audio_ms(20);
+        assert_eq!(
+            host.audio_engine().audible_state().status,
+            PlaybackStatus::Playing
+        );
+        sdl.queue_test_evdev_media_key(2, KEY_PLAY_CODE, 0);
+        sdl.queue_test_sdl_media_key(SDL_SCANCODE_AUDIOPLAY_MEDIA, false, false);
+        let _ = sdl.poll_input(t_play_ms + 40, false);
+
+        let t_play2_ms = t0_ms + 3_000;
+        sdl.queue_test_evdev_media_key(2, KEY_PLAY_CODE, 1);
+        let b_play2 = sdl.poll_input(t_play2_ms, false);
+        dispatch_remote_media_batch(&b_play2, &mut host);
+        let _ = runtime_state::test_step_audio_ms(20);
+        assert_eq!(
+            host.audio_engine().audible_state().status,
+            PlaybackStatus::Playing,
+            "discrete KEY_PLAY while Playing must never pause"
         );
 
         drop(host);

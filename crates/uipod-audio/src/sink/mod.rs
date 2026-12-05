@@ -14,16 +14,18 @@ use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 pub use gain_handoff::{
-    compute_bg_sw_gains_ddb, HandoffPhase, SinkGainController, HANDOFF_FADE_IN_MS,
+    compute_bg_sw_gains_ddb, compute_route_sw_gains_ddb, compute_usb_raw_zero_db_fallback,
+    pack_f32_stereo_to_pcm_bytes, resolve_usb_selem_unity_target, should_init_usb_playback_selem,
+    HandoffPhase, PcmSampleFormat, SinkGainController, UsbUnityVolumeTarget, HANDOFF_FADE_IN_MS,
     HANDOFF_FADE_OUT_MS, STEADY_SLEW_MS,
 };
 pub use sink_null::NullTestSink;
 
 #[cfg(all(target_os = "linux", not(target_os = "android")))]
 pub use sink_alsa::{
-    discover_usb_dac_card, parse_alsa_db_mdb, parse_amixer_usb_control, parse_bt_mac_from_asoundrc,
-    read_brick_shared_sink_offset, AlsaRouteKind, AlsaSink, SHM_AUDIOSINK_OFFSET,
-    TRIMPOD_SINK_BT, TRIMPOD_SINK_SPEAKER, TRIMPOD_SINK_USB,
+    discover_usb_audio_card, discover_usb_dac_card, parse_alsa_db_mdb, parse_amixer_usb_control,
+    parse_bt_mac_from_asoundrc, read_brick_shared_sink_offset, AlsaRouteKind, AlsaSink,
+    SHM_AUDIOSINK_OFFSET, TRIMPOD_SINK_BT, TRIMPOD_SINK_SPEAKER, TRIMPOD_SINK_USB,
 };
 
 #[cfg(target_os = "android")]
